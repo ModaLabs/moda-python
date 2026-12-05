@@ -689,3 +689,51 @@ async def test_ids_given_to_the_runner_are_the_scope_of_an_async_run(exporter):
     for span in option_spans(exporter):
         assert span.attributes["moda.conversation_id"] == "c-9"
         assert json.loads(span.attributes["moda.exposures"])[0]["key"] == "support-agent"
+
+
+
+def test_ids_given_to_the_runner_do_not_claim_a_span_that_is_already_open(exporter):
+    """A handler for one conversation runs an experiment for another. The
+    handler's span keeps its own identity and gets none of that decision."""
+    from traceloop.sdk.decorators import workflow
+
+    @moda.option("support-agent", "v1")
+    def agent_v1() -> str:
+        return "v1"
+
+    runtime.configure(experiments=False)
+    moda.conversation_id = "c_1"
+    moda.user_id = "u_1"
+
+    @workflow(name="handler")
+    def handler():
+        return moda.experiment("support-agent", default=agent_v1, conversation="c_2", user="u_2").run()
+
+    assert handler() == "v1"
+    assert (moda.conversation_id, moda.user_id) == ("c_1", "u_1")
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert "moda.exposures" not in spans["handler.workflow"].attributes
+    option = spans["moda.experiment.option"]
+    assert option.attributes["moda.conversation_id"] == "c_2"
+    assert json.loads(option.attributes["moda.exposures"])[0]["key"] == "support-agent"
+
+
+@pytest.mark.asyncio
+async def test_async_runner_ids_do_not_claim_a_span_that_is_already_open(exporter):
+    from traceloop.sdk.decorators import workflow
+
+    @moda.option("support-agent", "v1")
+    async def agent_v1() -> str:
+        return "v1"
+
+    runtime.configure(experiments=False)
+    moda.conversation_id = "c_1"
+
+    @workflow(name="handler")
+    async def handler():
+        return await moda.experiment("support-agent", default=agent_v1, conversation="c_2").arun()
+
+    assert await handler() == "v1"
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert "moda.exposures" not in spans["handler.workflow"].attributes
+    assert spans["moda.experiment.option"].attributes["moda.conversation_id"] == "c_2"

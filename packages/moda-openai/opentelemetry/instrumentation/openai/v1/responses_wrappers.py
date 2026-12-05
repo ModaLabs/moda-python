@@ -288,6 +288,21 @@ def prepare_kwargs_for_shared_attributes(kwargs):
     return prepared_kwargs
 
 
+def _drop_span_attribute(span: Span, name: str) -> None:
+    """Take an attribute off a span that has not ended. OpenTelemetry has no
+    call for it, so fall back to an empty list, which ingest reads as nothing."""
+    try:
+        attributes = getattr(span, "attributes", None)
+        if not attributes or name not in attributes:
+            return
+        try:
+            del span._attributes[name]  # type: ignore[attr-defined]
+        except Exception:
+            span.set_attribute(name, "[]")
+    except Exception:
+        pass
+
+
 def _set_conversation_attributes(traced_response: TracedData, span: Span) -> None:
     """moda.conversation_id and moda.user_id, as the chat wrapper sets them, so a
     Responses turn joins its conversation instead of one derived by ingest."""
@@ -312,9 +327,15 @@ def _set_conversation_attributes(traced_response: TracedData, span: Span) -> Non
     user_id = traced_response.conversation_ids.get("user_id")
     if user_id:
         _set_span_attribute(span, "moda.user_id", user_id)
-    exposures = traced_response.conversation_ids.get("exposures")
-    if exposures:
-        _set_span_attribute(span, "moda.exposures", exposures)
+    if "exposures" in traced_response.conversation_ids:
+        # What was captured with the request is the whole answer, also when it
+        # is nothing: this span may be created while another conversation is
+        # current, whose decisions the span processor has just written on it.
+        exposures = traced_response.conversation_ids.get("exposures")
+        if exposures:
+            _set_span_attribute(span, "moda.exposures", exposures)
+        else:
+            _drop_span_attribute(span, "moda.exposures")
     prompt_key = traced_response.conversation_ids.get("prompt_key")
     prompt_version_id = traced_response.conversation_ids.get("prompt_version_id")
     if prompt_key and prompt_version_id:

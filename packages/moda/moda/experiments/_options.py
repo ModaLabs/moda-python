@@ -428,10 +428,12 @@ class ExperimentRunner(Generic[P, R]):
 
         For an `async def` option this returns its awaitable; `arun` awaits it.
         """
-        with self._scope():
-            decision = self._decide(self._wait_for_rules)
-            result: R = self._call(decision, args, kwargs)
-            return result
+        # Decided before the runner's IDs become current: a span that is
+        # already open belongs to whoever opened it, and must not be handed a
+        # decision made for someone else. `_call` scopes the run itself.
+        decision = self._decide(self._wait_for_rules)
+        result: R = self._call(decision, args, kwargs)
+        return result
 
     async def arun(self: "ExperimentRunner[P, Awaitable[S]]", *args: P.args, **kwargs: P.kwargs) -> S:
         """`run` for asyncio code: awaits the chosen function.
@@ -441,12 +443,11 @@ class ExperimentRunner(Generic[P, R]):
         """
         if self._wait_for_rules:
             await runtime.wait_async(self._wait_for_rules)
-        with self._scope():
-            decision = self._decide(None)
-            result = self._call(decision, args, kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-            return result  # type: ignore[no-any-return]
+        decision = self._decide(None)
+        result = self._call(decision, args, kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return result  # type: ignore[no-any-return]
 
 
 @overload

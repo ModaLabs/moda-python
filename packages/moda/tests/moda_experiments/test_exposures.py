@@ -800,3 +800,74 @@ def test_a_decision_for_a_user_does_not_ride_on_another_users_spans_in_one_trace
     first, second = spans_named(exporter, "turn.workflow")
     assert exposures_on(first)[0]["unit_id"] == "user-1"
     assert ATTRIBUTE not in second.attributes
+
+
+
+def test_an_open_span_is_judged_by_its_own_ids_not_by_the_context(exporter):
+    """The span says whose it is. A decision for another conversation, made
+    after the context moved on, is not written on it."""
+    from moda.experiments._options import _tracer
+
+    with _tracer().start_as_current_span("llm-call") as span:
+        span.set_attribute("moda.conversation_id", "c_1")
+        moda.conversation_id = "c_2"
+        moda.decide("support-agent", default="v1")
+    assert ATTRIBUTE not in spans_named(exporter, "llm-call")[0].attributes
+
+
+def _responses_turn(captured):
+    from opentelemetry.instrumentation.openai.v1.responses_wrappers import TracedData
+
+    return TracedData.model_construct(
+        start_time=0, response_id="resp", tools=None, instructions=None, usage=None, input="Hi",
+        output_blocks={}, output_text="Hello.", response_model=None, request_model=None,
+        request_reasoning_summary=None, request_reasoning_effort=None, response_reasoning_effort=None,
+        request_service_tier=None, response_service_tier=None, conversation_ids=captured,
+    )
+
+
+def test_a_responses_request_with_no_decisions_gets_none_from_whoever_collects_it(exporter):
+    """A background response is created for c_1, which decided nothing, and
+    collected later while c_2, which did decide, is current. The span is
+    c_1's and carries no decision."""
+    from opentelemetry.instrumentation.openai.v1.responses_wrappers import (
+        _capture_conversation_ids,
+        set_data_attributes,
+    )
+    from moda.experiments._options import _tracer
+
+    moda.conversation_id = "c_1"
+    captured = _capture_conversation_ids()
+    assert captured["exposures"] is None
+
+    moda.conversation_id = "c_2"
+    moda.decide("support-agent", default="v1")
+    span = _tracer().start_span("openai.response")  # the span processor stamps c_2's decision
+    assert ATTRIBUTE in span.attributes
+    set_data_attributes(_responses_turn(captured), span)
+    span.end()
+
+    (finished,) = spans_named(exporter, "openai.response")
+    assert finished.attributes["moda.conversation_id"] == "c_1"
+    assert ATTRIBUTE not in finished.attributes
+
+
+def test_a_responses_request_keeps_its_own_decisions_over_the_collectors(exporter):
+    from opentelemetry.instrumentation.openai.v1.responses_wrappers import (
+        _capture_conversation_ids,
+        set_data_attributes,
+    )
+    from moda.experiments._options import _tracer
+
+    moda.conversation_id = "c_1"
+    moda.decide("support-agent", default="v1")
+    captured = _capture_conversation_ids()
+
+    moda.conversation_id = "c_2"
+    moda.decide("no-such-experiment", default="control")
+    span = _tracer().start_span("openai.response")
+    set_data_attributes(_responses_turn(captured), span)
+    span.end()
+
+    (finished,) = spans_named(exporter, "openai.response")
+    assert [(e["key"], e["unit_id"]) for e in exposures_on(finished)] == [("support-agent", "c_1")]

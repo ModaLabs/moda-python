@@ -133,6 +133,27 @@ def _here(span: Any = None) -> Tuple[Optional[str], Optional[str], Optional[int]
     return get_conversation_id(), get_user_id(), _trace_id(span)
 
 
+def _owner(span: Any) -> Tuple[Optional[str], Optional[str], Optional[int]]:
+    """Who an already-open span belongs to.
+
+    What the span itself says comes first: its own `moda.conversation_id` and
+    `moda.user_id`, written when it started. The context may have moved on to
+    another conversation since.
+    """
+    conversation_id, user_id, trace_id = _here(span)
+    try:
+        attributes = span.attributes or {}
+        own_conversation = attributes.get("moda.conversation_id")
+        if isinstance(own_conversation, str) and own_conversation:
+            conversation_id = own_conversation
+        own_user = attributes.get("moda.user_id")
+        if isinstance(own_user, str) and own_user:
+            user_id = own_user
+    except Exception:
+        pass
+    return conversation_id, user_id, trace_id
+
+
 def _entry(payload: Any, conversation_id: Optional[str], user_id: Optional[str], key: str) -> Optional[_Entry]:
     """An entry for a decision made now, or None when it belongs to nothing."""
     entry = _Entry(
@@ -184,7 +205,7 @@ def record_exposure(
         # span processor did not see it.
         span = trace.get_current_span()
         if span.is_recording():
-            value = scope.encoded(_here(span))
+            value = scope.encoded(_owner(span))
             if value:
                 span.set_attribute(EXPOSURES_ATTRIBUTE, value)
     except Exception:
