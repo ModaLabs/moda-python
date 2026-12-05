@@ -737,3 +737,83 @@ async def test_async_runner_ids_do_not_claim_a_span_that_is_already_open(exporte
     spans = {span.name: span for span in exporter.get_finished_spans()}
     assert "moda.exposures" not in spans["handler.workflow"].attributes
     assert spans["moda.experiment.option"].attributes["moda.conversation_id"] == "c_2"
+
+
+class _AsyncCallable:
+    """An option that is an object with an async `__call__`."""
+
+    def __init__(self, name, seen, fail=False):
+        self.name, self.seen, self.fail = name, seen, fail
+
+    async def __call__(self, message):
+        await asyncio.sleep(0.01)
+        self.seen.append((self.name, moda.conversation_id))
+        if self.fail:
+            raise RuntimeError(f"{self.name} is broken")
+        return f"{self.name} says {message}"
+
+
+def _returning_a_coroutine(name, seen, fail=False):
+    """An option that is a plain function handing back a coroutine."""
+    inner = _AsyncCallable(name, seen, fail)
+
+    def wrapper(message):
+        return inner(message)
+
+    return wrapper
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make", [_AsyncCallable, _returning_a_coroutine], ids=["callable instance", "wrapper"])
+async def test_an_awaitable_an_option_returns_is_awaited_inside_its_scope_and_span(rules, exporter, make):
+    seen = []
+    v1 = moda.option("support-agent", "v1")(make("v1", seen))
+    v2 = moda.option("support-agent", "v2")(make("v2", seen, fail=True))
+    rules["experiments"]["support-agent"]["policy"]["split"] = [{"option": "v2", "size": 10000}]
+    runtime.set_rules(rules)
+    moda.conversation_id = "ambient"
+
+    # The error is the option's: recorded on its span, which covers the awaited work.
+    runner = moda.experiment("support-agent", default="v1", options=[v1, v2], conversation="c-9")
+    with pytest.raises(RuntimeError, match="v2 is broken"):
+        await runner.arun("hi")
+    assert seen == [("v2", "c-9")]  # the runner's conversation, not the ambient one
+    (span,) = option_spans(exporter)
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == "RuntimeError"
+    assert span.end_time - span.start_time >= 10_000_000
+    assert moda.conversation_id == "ambient"
+
+    # And fallback_on_error applies to it like to any other option.
+    seen.clear()
+    exporter.clear()
+    rescued = moda.experiment(
+        "support-agent", default="v1", options=[v1, v2], conversation="c-9", fallback_on_error=True
+    )
+    assert await rescued.arun("hi") == "v1 says hi"
+    assert await rescued.run("again") == "v1 says again"
+    assert seen == [("v2", "c-9"), ("v1", "c-9"), ("v2", "c-9"), ("v1", "c-9")]
+    failed, fallback = option_spans(exporter)[:2]
+    assert failed.status.status_code == StatusCode.ERROR
+    assert fallback.attributes["moda.experiment_fallback"] is True
+    assert fallback.attributes["moda.experiment_option"] == "v1"
+    assert fallback.status.status_code == StatusCode.UNSET
+    assert fallback.end_time - fallback.start_time >= 10_000_000
+
+
+@pytest.mark.asyncio
+async def test_spans_started_while_awaiting_a_returned_coroutine_are_children_of_the_option_span(exporter):
+    from traceloop.sdk.decorators import task
+
+    @task(name="lookup")
+    async def lookup():
+        return "found"
+
+    def wrapper():
+        return lookup()
+
+    agent = moda.option("support-agent", "v1")(wrapper)
+    runtime.configure(experiments=False)
+    assert await moda.experiment("support-agent", default=agent, conversation="c-1").arun() == "found"
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert spans["lookup.task"].parent.span_id == spans["moda.experiment.option"].context.span_id

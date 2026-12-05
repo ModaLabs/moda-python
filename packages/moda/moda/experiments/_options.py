@@ -235,38 +235,60 @@ def _tracer() -> Tracer:
     return trace.get_tracer("moda.experiments")
 
 
+def _start_option_span(decision: "Decision[Any]", name: Optional[str], fallback: bool) -> Span:
+    """Start the span for one option's run. `_running` makes it current and ends it."""
+    span = _tracer().start_span(OPTION_SPAN_NAME)
+    try:
+        span.set_attribute(EXPERIMENT_KEY_ATTRIBUTE, decision.key)
+        if name:
+            span.set_attribute(EXPERIMENT_OPTION_ATTRIBUTE, name)
+        span.set_attribute(EXPERIMENT_REASON_ATTRIBUTE, decision.reason)
+        if fallback:
+            span.set_attribute(EXPERIMENT_FALLBACK_ATTRIBUTE, True)
+        conversation_id = get_conversation_id()
+        if conversation_id:
+            span.set_attribute("moda.conversation_id", conversation_id)
+        user_id = get_user_id()
+        if user_id:
+            span.set_attribute("moda.user_id", user_id)
+        stamp_exposures(span)
+    except Exception:
+        pass
+    return span
+
+
 @contextmanager
-def _option_span(decision: "Decision[Any]", name: Optional[str], fallback: bool) -> Iterator[Span]:
-    """The span around one option's run. Its duration and its error belong to the option."""
-    with _tracer().start_as_current_span(
-        OPTION_SPAN_NAME, record_exception=False, set_status_on_exception=False
-    ) as span:
-        try:
-            span.set_attribute(EXPERIMENT_KEY_ATTRIBUTE, decision.key)
-            if name:
-                span.set_attribute(EXPERIMENT_OPTION_ATTRIBUTE, name)
-            span.set_attribute(EXPERIMENT_REASON_ATTRIBUTE, decision.reason)
-            if fallback:
-                span.set_attribute(EXPERIMENT_FALLBACK_ATTRIBUTE, True)
-            conversation_id = get_conversation_id()
-            if conversation_id:
-                span.set_attribute("moda.conversation_id", conversation_id)
-            user_id = get_user_id()
-            if user_id:
-                span.set_attribute("moda.user_id", user_id)
-            stamp_exposures(span)
-        except Exception:
-            pass
-        try:
+def _running(span: Span, end: bool = True) -> Iterator[Span]:
+    """Make an option's span current while its code runs.
+
+    An error is recorded on the span, ends it, and is raised again. Without an
+    error the span ends here unless `end` is false: the option returned
+    something still to be awaited, and whoever awaits it ends the span.
+    """
+    failed = False
+    try:
+        with trace.use_span(span, end_on_exit=False, record_exception=False, set_status_on_exception=False):
             yield span
-        except Exception as error:
+    except BaseException as error:
+        failed = True
+        if isinstance(error, Exception):
             try:
                 span.record_exception(error)
                 span.set_attribute("error.type", type(error).__qualname__)
                 span.set_status(Status(StatusCode.ERROR, str(error)))
             except Exception:
                 pass
-            raise
+        raise
+    finally:
+        if end or failed:
+            span.end()
+
+
+@contextmanager
+def _option_span(decision: "Decision[Any]", name: Optional[str], fallback: bool) -> Iterator[Span]:
+    """The span around one option's run. Its duration and its error belong to the option."""
+    with _running(_start_option_span(decision, name, fallback)) as span:
+        yield span
 
 
 class ExperimentRunner(Generic[P, R]):
@@ -390,16 +412,67 @@ class ExperimentRunner(Generic[P, R]):
         if inspect.iscoroutinefunction(inspect.unwrap(function)):
             return self._call_async(decision, args, kwargs)
         with self._scope():
+            span = _start_option_span(decision, decision.option, False)
             try:
-                with _option_span(decision, decision.option, False):
-                    return function(*args, **kwargs)
+                with _running(span, end=False):
+                    result = function(*args, **kwargs)
             except Exception:
                 fallback = self._fallback(function)
                 if fallback is None:
                     raise
-            default_name, default = fallback
-            with _option_span(decision, default_name, True):
-                return default(*args, **kwargs)
+                return self._call_default(decision, fallback, args, kwargs)
+            if inspect.isawaitable(result):
+                # An object with an async `__call__`, or a plain function that
+                # returns a coroutine: the work has not happened yet. It is
+                # awaited inside the same scope and span, with the same
+                # fallback, as an `async def` option.
+                return self._finish(decision, function, result, span, args, kwargs)
+            span.end()
+            return result
+
+    def _call_default(
+        self,
+        decision: "Decision[Any]",
+        fallback: Tuple[Optional[str], Callable[..., Any]],
+        args: Any,
+        kwargs: Any,
+    ) -> Any:
+        """Run the default after the chosen option raised. Its own error is final."""
+        default_name, default = fallback
+        span = _start_option_span(decision, default_name, True)
+        with _running(span, end=False):
+            result = default(*args, **kwargs)
+        if inspect.isawaitable(result):
+            return self._finish(decision, None, result, span, args, kwargs)
+        span.end()
+        return result
+
+    async def _finish(
+        self,
+        decision: "Decision[Any]",
+        function: Any,
+        awaitable: Any,
+        span: Span,
+        args: Any,
+        kwargs: Any,
+    ) -> Any:
+        """Await what an option returned, inside the option's scope and span.
+
+        `function` is the option that returned it, or None when it was already
+        the default running as the fallback.
+        """
+        with self._scope():
+            try:
+                with _running(span):
+                    return await awaitable
+            except Exception:
+                fallback = self._fallback(function) if function is not None else None
+                if fallback is None:
+                    raise
+            result = self._call_default(decision, fallback, args, kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
 
     async def _call_async(self, decision: "Decision[Any]", args: Any, kwargs: Any) -> Any:
         with self._scope():
@@ -410,12 +483,10 @@ class ExperimentRunner(Generic[P, R]):
                 fallback = self._fallback(decision.value)
                 if fallback is None:
                     raise
-            default_name, default = fallback
-            with _option_span(decision, default_name, True):
-                result = default(*args, **kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
-                return result
+            result = self._call_default(decision, fallback, args, kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
 
     def run(self, *args: P.args, **kwargs: P.kwargs) -> R:
         """Run the chosen function with these arguments and return what it returns.
