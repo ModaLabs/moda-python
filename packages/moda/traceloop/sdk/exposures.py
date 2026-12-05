@@ -19,7 +19,11 @@ same thing:
 
 - the conversation it was made for, when there is one;
 - otherwise the user it was made for;
-- and always the trace it was made in.
+- or, when the span has no conversation or user to compare with, or the
+  decision has neither, the trace it was made in.
+
+Sharing a trace never overrides a known mismatch: a batch job that handles
+several conversations under one trace keeps each one's decisions apart.
 
 A decision made with none of the three cannot be attached to anything. It is
 not written, and the SDK says so once per experiment.
@@ -70,11 +74,15 @@ class _Entry:
         self.trace_id = trace_id
 
     def belongs(self, conversation_id: Optional[str], user_id: Optional[str], trace_id: Optional[int]) -> bool:
-        if self.trace_id is not None and self.trace_id == trace_id:
-            return True
+        # Who the decision was made for comes first. The trace only answers
+        # when there is nobody to compare: it must never put one
+        # conversation's decision on another conversation's span.
         if self.conversation_id is not None:
-            return self.conversation_id == conversation_id
-        return self.user_id is not None and self.user_id == user_id
+            if conversation_id is not None:
+                return self.conversation_id == conversation_id
+        elif self.user_id is not None and user_id is not None:
+            return self.user_id == user_id
+        return self.trace_id is not None and self.trace_id == trace_id
 
 
 class _Scope:
@@ -242,6 +250,22 @@ def stamp_prompt_version(span: Any) -> None:
         span.set_attribute(PROMPT_VERSION_ID_ATTRIBUTE, scope.prompt.payload[1])
     except Exception:
         pass
+
+
+def prompt_version_attributes() -> Optional[Tuple[str, str]]:
+    """The prompt key and version ID a model call made now is attributed to, or None.
+
+    For a span that is created after the request it describes: capture this
+    with the request, and write the pair as `moda.prompt_key` and
+    `moda.prompt_version_id` when the span exists. Never raises.
+    """
+    try:
+        scope = _scope_var.get()
+        if scope is None or scope.prompt is None or not scope.prompt.belongs(*_here()):
+            return None
+        return scope.prompt.payload[0], scope.prompt.payload[1]
+    except Exception:
+        return None
 
 
 def get_exposures() -> List[Dict[str, Any]]:

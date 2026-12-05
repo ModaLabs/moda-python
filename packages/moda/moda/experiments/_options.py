@@ -24,10 +24,15 @@ from typing import (
 from opentelemetry import trace
 from opentelemetry.trace import Span, Status, StatusCode, Tracer
 
-from traceloop.sdk.conversation import get_conversation_id, get_user_id
+from traceloop.sdk.conversation import (
+    _conversation_id_var,
+    _user_id_var,
+    get_conversation_id,
+    get_user_id,
+)
 from traceloop.sdk.exposures import stamp_exposures
 
-from moda.experiments import _registry
+from moda.experiments import _contract, _registry
 from moda.experiments._decide import make_decision
 from moda.experiments._registry import RegisteredOption, check_key, check_name
 from moda.experiments._runtime import expose, resolve, runtime
@@ -340,36 +345,77 @@ class ExperimentRunner(Generic[P, R]):
         """Decide without running anything. `value` is the function that `run` would call."""
         return self._decide(self._wait_for_rules)
 
-    def _is_default(self, decision: "Decision[Any]") -> bool:
-        return decision.reason not in ("experiment", "override")
+    @contextmanager
+    def _scope(self) -> Iterator[None]:
+        """The IDs given to the runner, as the current conversation and user.
+
+        The decision was made for them, so the option's span, and every span
+        the option's code starts, must belong to them too. What was current
+        before is restored afterwards.
+        """
+        tokens = []
+        try:
+            conversation = _contract.normalize_unit_id(self._conversation)
+            if conversation is not None:
+                tokens.append((_conversation_id_var, _conversation_id_var.set(conversation)))
+            user = _contract.normalize_unit_id(self._user)
+            if user is not None:
+                tokens.append((_user_id_var, _user_id_var.set(user)))
+        except Exception:
+            pass
+        try:
+            yield
+        finally:
+            for variable, token in reversed(tokens):
+                try:
+                    variable.reset(token)
+                except Exception:
+                    pass
+
+    def _fallback(self, function: Any) -> Optional[Tuple[Optional[str], Callable[..., Any]]]:
+        """The default to run after `function` raised, or None to let the error out.
+
+        Never the function that just raised: when the split itself chose the
+        default, running it again would repeat its side effects.
+        """
+        if not self._fallback_on_error:
+            return None
+        _, default_name, default = self._functions()
+        if function is default:
+            return None
+        return default_name, default
 
     def _call(self, decision: "Decision[Any]", args: Any, kwargs: Any) -> Any:
         function = decision.value
         if inspect.iscoroutinefunction(inspect.unwrap(function)):
             return self._call_async(decision, args, kwargs)
-        try:
-            with _option_span(decision, decision.option, False):
-                return function(*args, **kwargs)
-        except Exception:
-            if not self._fallback_on_error or self._is_default(decision):
-                raise
-        _, default_name, default = self._functions()
-        with _option_span(decision, default_name, True):
-            return default(*args, **kwargs)
+        with self._scope():
+            try:
+                with _option_span(decision, decision.option, False):
+                    return function(*args, **kwargs)
+            except Exception:
+                fallback = self._fallback(function)
+                if fallback is None:
+                    raise
+            default_name, default = fallback
+            with _option_span(decision, default_name, True):
+                return default(*args, **kwargs)
 
     async def _call_async(self, decision: "Decision[Any]", args: Any, kwargs: Any) -> Any:
-        try:
-            with _option_span(decision, decision.option, False):
-                return await decision.value(*args, **kwargs)
-        except Exception:
-            if not self._fallback_on_error or self._is_default(decision):
-                raise
-        _, default_name, default = self._functions()
-        with _option_span(decision, default_name, True):
-            result = default(*args, **kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-            return result
+        with self._scope():
+            try:
+                with _option_span(decision, decision.option, False):
+                    return await decision.value(*args, **kwargs)
+            except Exception:
+                fallback = self._fallback(decision.value)
+                if fallback is None:
+                    raise
+            default_name, default = fallback
+            with _option_span(decision, default_name, True):
+                result = default(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
 
     def run(self, *args: P.args, **kwargs: P.kwargs) -> R:
         """Run the chosen function with these arguments and return what it returns.
@@ -382,9 +428,10 @@ class ExperimentRunner(Generic[P, R]):
 
         For an `async def` option this returns its awaitable; `arun` awaits it.
         """
-        decision = self._decide(self._wait_for_rules)
-        result: R = self._call(decision, args, kwargs)
-        return result
+        with self._scope():
+            decision = self._decide(self._wait_for_rules)
+            result: R = self._call(decision, args, kwargs)
+            return result
 
     async def arun(self: "ExperimentRunner[P, Awaitable[S]]", *args: P.args, **kwargs: P.kwargs) -> S:
         """`run` for asyncio code: awaits the chosen function.
@@ -394,11 +441,12 @@ class ExperimentRunner(Generic[P, R]):
         """
         if self._wait_for_rules:
             await runtime.wait_async(self._wait_for_rules)
-        decision = self._decide(None)
-        result = self._call(decision, args, kwargs)
-        if inspect.isawaitable(result):
-            result = await result
-        return result  # type: ignore[no-any-return]
+        with self._scope():
+            decision = self._decide(None)
+            result = self._call(decision, args, kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result  # type: ignore[no-any-return]
 
 
 @overload

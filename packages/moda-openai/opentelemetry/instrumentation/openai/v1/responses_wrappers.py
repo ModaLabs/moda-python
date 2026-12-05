@@ -173,6 +173,17 @@ def _capture_conversation_ids() -> dict[str, Optional[str]]:
         ids["exposures"] = exposures_attribute()
     except ImportError:  # a Moda SDK without experiments
         pass
+    try:
+        # The prompt version chosen by moda.prompt, captured for the same
+        # reason. The span is not an LLM span when it starts, so the SDK's
+        # span processor does not attribute it either.
+        from traceloop.sdk.exposures import prompt_version_attributes
+
+        prompt = prompt_version_attributes()
+        if prompt:
+            ids["prompt_key"], ids["prompt_version_id"] = prompt
+    except ImportError:
+        pass
     return ids
 
 
@@ -304,6 +315,11 @@ def _set_conversation_attributes(traced_response: TracedData, span: Span) -> Non
     exposures = traced_response.conversation_ids.get("exposures")
     if exposures:
         _set_span_attribute(span, "moda.exposures", exposures)
+    prompt_key = traced_response.conversation_ids.get("prompt_key")
+    prompt_version_id = traced_response.conversation_ids.get("prompt_version_id")
+    if prompt_key and prompt_version_id:
+        _set_span_attribute(span, "moda.prompt_key", prompt_key)
+        _set_span_attribute(span, "moda.prompt_version_id", prompt_version_id)
 
 
 def set_data_attributes(traced_response: TracedData, span: Span):

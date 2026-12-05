@@ -1,6 +1,7 @@
 """`moda.decide`, typed definitions, wrapped functions and the prompt form."""
 
 import asyncio
+import json
 import copy
 from dataclasses import dataclass
 from typing import TypedDict
@@ -605,3 +606,86 @@ def user_for_prompt_in(experiment, option):
 def test_an_option_that_is_not_a_prompt_version_is_not_served():
     chosen = moda.prompt("support-agent", conversation="c-1", default_value="pv_6f1d2c")
     assert (chosen.version_id, chosen.reason, chosen.option) == ("pv_6f1d2c", "invalid_value", None)
+
+
+def test_a_default_the_split_chose_is_never_run_twice(rules, agents):
+    """The reason is `experiment`, and the function is still the default:
+    running it again would repeat whatever it did before it raised."""
+    rules["experiments"]["support-agent"]["policy"]["split"] = [{"option": "v3", "size": 10000}]
+    runtime.set_rules(rules)
+    for default in (agents["v3"], "v3"):
+        agents["calls"].clear()
+        runner = moda.experiment("support-agent", default=default, conversation="c-1", fallback_on_error=True)
+        assert runner.decide().reason == "experiment"
+        with pytest.raises(RuntimeError):
+            runner.run("hi")
+        assert agents["calls"] == ["v3"]
+
+
+@pytest.mark.asyncio
+async def test_an_async_default_the_split_chose_is_never_run_twice(rules):
+    calls = []
+
+    @moda.option("support-agent", "v1")
+    async def agent_v1() -> str:
+        calls.append("v1")
+        raise RuntimeError("v1 is broken")
+
+    rules["experiments"]["support-agent"]["policy"]["split"] = [{"option": "v1", "size": 10000}]
+    runtime.set_rules(rules)
+    runner = moda.experiment("support-agent", default=agent_v1, conversation="c-1", fallback_on_error=True)
+    with pytest.raises(RuntimeError):
+        await runner.arun()
+    assert calls == ["v1"]
+
+
+def test_ids_given_to_the_runner_are_the_scope_of_the_run(agents, exporter):
+    """With nothing set in context and no span open, the IDs passed to
+    `experiment` still reach the option's span and the spans inside it."""
+    from traceloop.sdk.decorators import task
+
+    seen = {}
+
+    @moda.option("support-agent", "v1")
+    def agent_v1(message):
+        @task(name="lookup")
+        def lookup():
+            seen["ids"] = (moda.conversation_id, moda.user_id)
+            return message
+
+        return lookup()
+
+    runtime.configure(experiments=False)
+    reply = moda.experiment("support-agent", default=agent_v1, conversation="c-9", user="u-9").run("hi")
+
+    assert reply == "hi"
+    assert seen["ids"] == ("c-9", "u-9")
+    assert (moda.conversation_id, moda.user_id) == (None, None)  # restored afterwards
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    for name in ("moda.experiment.option", "lookup.task"):
+        exposures = json.loads(spans[name].attributes["moda.exposures"])
+        assert [exposure["key"] for exposure in exposures] == ["support-agent"], name
+    assert spans["moda.experiment.option"].attributes["moda.conversation_id"] == "c-9"
+    assert spans["moda.experiment.option"].attributes["moda.user_id"] == "u-9"
+
+
+@pytest.mark.asyncio
+async def test_ids_given_to_the_runner_are_the_scope_of_an_async_run(exporter):
+    seen = []
+
+    @moda.option("support-agent", "v1")
+    async def agent_v1() -> str:
+        await asyncio.sleep(0)
+        seen.append((moda.conversation_id, moda.user_id))
+        return "v1"
+
+    runtime.configure(experiments=False)
+    moda.conversation_id = "ambient"
+    runner = moda.experiment("support-agent", default=agent_v1, conversation="c-9", user="u-9")
+    assert await runner.arun() == "v1"
+    assert await runner.run() == "v1"  # the awaitable `run` returns carries the scope too
+    assert seen == [("c-9", "u-9"), ("c-9", "u-9")]
+    assert (moda.conversation_id, moda.user_id) == ("ambient", None)
+    for span in option_spans(exporter):
+        assert span.attributes["moda.conversation_id"] == "c-9"
+        assert json.loads(span.attributes["moda.exposures"])[0]["key"] == "support-agent"

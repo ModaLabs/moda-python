@@ -557,6 +557,9 @@ def test_path_openai_responses(decided, exporter, providers):
     (span,) = spans_named(exporter, "openai.response")
     assert exposures_on(span) == EXPECTED
     assert span.attributes["moda.conversation_id"] == "c_1"
+    # The prompt form attributes this model call too, as it does a chat completion.
+    assert span.attributes["moda.prompt_key"] == "support.triage"
+    assert span.attributes["moda.prompt_version_id"] == "pv_6f1d2c"
 
 
 def test_path_anthropic_messages(decided, exporter, providers):
@@ -737,3 +740,63 @@ def test_stamping_never_raises():
     stamp_exposures(Hostile())
     stamp_exposures(None)
     assert trace.get_current_span() is not None
+
+
+def test_sharing_a_trace_does_not_move_a_decision_to_another_conversation(exporter):
+    """A batch job handles several conversations under one trace. Each span
+    carries only the decisions made for its own conversation."""
+
+    @workflow(name="batch")
+    def batch():
+        moda.conversation_id = "c_1"
+        moda.decide("support-agent", conversation="c_2", default="v1")  # for another conversation
+        moda.prompt("support.triage", user="user-1", conversation="c_2", default_value="pv_6f1d2c")
+        turn()
+        moda.conversation_id = "c_2"
+        turn()
+
+    batch()
+
+    outer = spans_named(exporter, "batch.workflow")[0]
+    first, second = spans_named(exporter, "turn.workflow")
+    assert first.context.trace_id == second.context.trace_id == outer.context.trace_id
+    assert ATTRIBUTE not in first.attributes  # c_1's span, c_2's decisions
+    assert ATTRIBUTE not in outer.attributes  # it was c_1's span when they were made
+    assert {exposure["key"] for exposure in exposures_on(second)} == {"support-agent", "support.triage"}
+
+
+def test_sharing_a_trace_does_not_move_a_prompt_version_to_another_conversation(exporter):
+    from moda.experiments._options import _tracer
+
+    def model_call():
+        _tracer().start_span("custom.chat", attributes={"llm.request.type": "chat"}).end()
+
+    @workflow(name="batch")
+    def batch():
+        moda.conversation_id = "c_1"
+        moda.user_id = "user-1"
+        moda.prompt("support.triage", default_value="pv_6f1d2c")
+        model_call()
+        moda.conversation_id = "c_2"
+        model_call()
+
+    batch()
+    first, second = spans_named(exporter, "custom.chat")
+    assert first.attributes["moda.prompt_version_id"] == "pv_6f1d2c"
+    assert "moda.prompt_version_id" not in second.attributes
+    assert ATTRIBUTE not in second.attributes
+
+
+def test_a_decision_for_a_user_does_not_ride_on_another_users_spans_in_one_trace(exporter):
+    @workflow(name="batch")
+    def batch():
+        moda.user_id = "user-1"
+        moda.decide("support-agent.config", attributes={"plan": "pro"})
+        turn()
+        moda.user_id = "user-9"
+        turn()
+
+    batch()
+    first, second = spans_named(exporter, "turn.workflow")
+    assert exposures_on(first)[0]["unit_id"] == "user-1"
+    assert ATTRIBUTE not in second.attributes
