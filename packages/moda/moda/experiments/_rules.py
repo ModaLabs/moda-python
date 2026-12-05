@@ -29,6 +29,18 @@ from moda.experiments._contract import SCHEMA_VERSION
 
 logger = logging.getLogger("moda.experiments")
 
+
+
+def _user_agent() -> str:
+    try:
+        from importlib.metadata import version
+
+        return f"moda-ai-python/{version('moda-ai')}"
+    except Exception:
+        return "moda-ai-python"
+
+
+USER_AGENT = _user_agent()
 DEFAULT_REFRESH_INTERVAL = 30.0
 DEFAULT_ENVIRONMENT = "production"
 #: The server's `max-age` and `Retry-After` are followed within these bounds, in seconds.
@@ -288,6 +300,9 @@ class RulesClient:
         try:
             headers = dict(self._headers)
             headers.setdefault("Accept", "application/json")
+            # Python's own "Python-urllib/3.x" is refused by Cloudflare, in front
+            # of Moda's ingest, before the request reaches the rules endpoint.
+            headers.setdefault("User-Agent", USER_AGENT)
             if loaded.etag:
                 headers["If-None-Match"] = loaded.etag
             request = urllib.request.Request(self.url or "", headers=headers, method="GET")

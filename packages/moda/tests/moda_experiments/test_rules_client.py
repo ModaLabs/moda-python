@@ -62,6 +62,9 @@ def test_downloads_the_rules_with_the_api_key_and_the_schema_it_reads(stub, exam
     assert request["path"] == "/v1/rules?environment=production&schemaVersion=1"
     assert request["headers"]["Authorization"] == "Bearer test-key"
     assert request["headers"]["Accept"] == "application/json"
+    # Moda's ingest sits behind Cloudflare, which refuses Python's default
+    # "Python-urllib" agent with a 403 before the endpoint sees the request.
+    assert request["headers"]["User-Agent"].startswith("moda-ai-python")
     assert "If-None-Match" not in request["headers"]
     client.stop()
 
