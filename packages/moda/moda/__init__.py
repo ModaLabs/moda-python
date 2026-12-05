@@ -65,7 +65,7 @@ from moda.experiments import (
 )
 from moda.experiments._rules import RulesSource
 from moda.experiments._runtime import runtime as _experiments_runtime
-from moda.experiments._runtime import environment_of as _experiments_environment_of
+from moda.experiments._runtime import trace_environment as _trace_environment
 
 # Module-level instance for convenience
 _moda_instance: Moda | None = None
@@ -146,7 +146,6 @@ def init(
         resource_attributes = dict(resource_attributes or {})
         resource_attributes.setdefault(_ENVIRONMENT_ATTRIBUTE, environment)
         kwargs["resource_attributes"] = resource_attributes
-    rules_environment = _environment_of(resource_attributes)
 
     # Only pass api_endpoint if explicitly provided (don't override default with None)
     init_kwargs = {
@@ -160,6 +159,10 @@ def init(
         init_kwargs["api_endpoint"] = endpoint
 
     _moda_instance.init(**init_kwargs)
+
+    # The rules used are those of the environment the spans carry. The tracer's
+    # resource is built at the first init, so that is where it is read from.
+    rules_environment = _trace_environment(resource_attributes)
 
     # Experiments. Nothing is downloaded here unless asked for: see `experiments`.
     _experiments_runtime.configure(
@@ -185,11 +188,6 @@ def init(
 
 
 _ENVIRONMENT_ATTRIBUTE = "deployment.environment"
-
-
-def _environment_of(resource_attributes: Any) -> str | None:
-    """The environment the traces carry: what ingest reads to attribute them."""
-    return _experiments_environment_of(resource_attributes)
 
 
 def _rules_headers(headers: Any) -> dict[str, str] | None:

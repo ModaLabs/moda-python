@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import urllib.parse
 from typing import Any, Dict, Iterable, Mapping, Optional, Set, Tuple
 
 from traceloop.sdk.conversation import get_conversation_id, get_user_id
@@ -152,7 +153,7 @@ class _Runtime:
                 return None, None
             # The rules must be those of the environment the traces carry,
             # here too: `configure` never ran to say which.
-            self._environment = _trace_environment()
+            self._environment = trace_environment()
         url = self._rules_url or os.getenv("MODA_RULES_URL") or rules_url_for(endpoint)
         if headers:
             return url, headers
@@ -222,10 +223,11 @@ ENVIRONMENT_ATTRIBUTE = "deployment.environment"
 
 
 def environment_of(resource_attributes: Any) -> Optional[str]:
-    """The environment the traces carry: what ingest reads to attribute them.
-
-    `deployment.environment` in the resource attributes given to init, else in
+    """The environment named by the resource attributes given to init, else by
     OTEL_RESOURCE_ATTRIBUTES. None when neither names one.
+
+    The variable's values are percent-encoded, and OpenTelemetry decodes them
+    for the resource the spans carry, so they are decoded here too, once.
     """
     try:
         value = (resource_attributes or {}).get(ENVIRONMENT_ATTRIBUTE)
@@ -233,20 +235,34 @@ def environment_of(resource_attributes: Any) -> Optional[str]:
             for pair in (os.getenv("OTEL_RESOURCE_ATTRIBUTES") or "").split(","):
                 name, _, candidate = pair.partition("=")
                 if name.strip() == ENVIRONMENT_ATTRIBUTE and candidate.strip():
-                    value = candidate.strip()
+                    value = urllib.parse.unquote(candidate.strip())
         return str(value) if value else None
     except Exception:
         return None
 
 
-def _trace_environment() -> Optional[str]:
-    """The environment of an SDK that was initialized with `Moda.init` directly."""
+def trace_environment(resource_attributes: Any = None) -> Optional[str]:
+    """The environment the spans of this process carry: the one to download rules for.
+
+    Read from the resource the tracer exports with. That resource is built
+    once, at the first init, so a later init with other attributes changes
+    neither the spans nor, therefore, the rules. Before there is a tracer, it
+    is what `resource_attributes` (those given to init) and the environment
+    would make it.
+    """
     try:
         from traceloop.sdk.tracing.tracing import TracerWrapper
 
-        return environment_of(TracerWrapper.resource_attributes)
+        instance = getattr(TracerWrapper, "instance", None)
+        resource = getattr(instance, "_TracerWrapper__resource", None)
+        if resource is not None:
+            value = resource.attributes.get(ENVIRONMENT_ATTRIBUTE)
+            return str(value) if value else None
+        if resource_attributes is None:
+            resource_attributes = TracerWrapper.resource_attributes
     except Exception:
-        return environment_of(None)
+        pass
+    return environment_of(resource_attributes)
 
 
 runtime = _Runtime()

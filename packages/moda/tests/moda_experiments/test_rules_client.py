@@ -789,3 +789,97 @@ def test_moda_init_called_directly_takes_the_environment_from_the_traces_too(stu
     )
     assert run("") == ("/v1/rules?environment=production&schemaVersion=1", "None")
 
+
+
+@pytest.mark.parametrize("entry", ["moda.init", "Moda.init"])
+def test_a_percent_encoded_environment_is_decoded_once_like_the_spans(stub, entry):
+    """OTEL_RESOURCE_ATTRIBUTES values are percent-encoded. OpenTelemetry
+    decodes them for the span resource, so the rules request names the same
+    environment, not the encoded text encoded again."""
+    call = (
+        'moda.init("test-key", endpoint=RULES_BASE, exporter=exporter, disable_batch=True)'
+        if entry == "moda.init"
+        else 'Moda.init(api_key="test-key", api_endpoint=RULES_BASE, exporter=exporter, disable_batch=True)'
+    )
+    script = """
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from traceloop.sdk import Moda
+        from traceloop.sdk.decorators import workflow
+
+        exporter = InMemorySpanExporter()
+        CALL
+
+        @workflow(name="turn")
+        def turn():
+            moda.decide("support-agent", conversation="c-1", default="v1", wait_for_rules=10)
+
+        turn()
+        print(exporter.get_finished_spans()[0].resource.attributes.get("deployment.environment"))
+        """.replace("CALL", call).replace("RULES_BASE", repr(stub.base))
+
+    def run(value):
+        stub.requests.clear()
+        done = run_script(script, OTEL_RESOURCE_ATTRIBUTES=f"team=a,deployment.environment={value}")
+        assert done.returncode == 0, done.stderr
+        return stub.requests[0]["path"], done.stdout.strip().splitlines()[-1]
+
+    assert run("staging%2Dblue") == ("/v1/rules?environment=staging-blue&schemaVersion=1", "staging-blue")
+    assert run("blue%20green") == ("/v1/rules?environment=blue+green&schemaVersion=1", "blue green")
+
+
+DIRECT = "Moda.init(api_key=KEY, api_endpoint=BASE, {}, **exporting)"
+MODULE = "moda.init(KEY, endpoint=BASE, {}, **exporting)"
+STAGING = 'resource_attributes={"deployment.environment": "staging"}'
+PRODUCTION = 'resource_attributes={"deployment.environment": "production"}'
+
+
+@pytest.mark.parametrize("decide_between", [False, True], ids=["decides after", "decides before and after"])
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        pytest.param(DIRECT.format(STAGING), DIRECT.format(PRODUCTION), id="Moda.init twice"),
+        pytest.param(DIRECT.format(STAGING), MODULE.format("debug=False"), id="Moda.init then moda.init"),
+        pytest.param(MODULE.format(STAGING), MODULE.format(PRODUCTION), id="moda.init twice"),
+        pytest.param(MODULE.format(STAGING), MODULE.format('environment="production"'), id="another environment"),
+    ],
+)
+def test_a_second_init_cannot_move_the_rules_away_from_the_spans(stub, first, second, decide_between):
+    """The tracer's resource is built at the first init, so spans keep that
+    environment whatever a later init says. The rules follow the spans:
+    every request, before and after the second init, is for their environment."""
+    script = """
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from traceloop.sdk import Moda
+        from traceloop.sdk.decorators import workflow
+
+        exporter = InMemorySpanExporter()
+        exporting = dict(exporter=exporter, disable_batch=True)
+
+        @workflow(name="turn")
+        def turn():
+            return moda.decide("support-agent", conversation="c-1", default="v1", wait_for_rules=10).reason
+
+        FIRST
+        BETWEEN
+        SECOND
+        spans = exporter.get_finished_spans()
+        environments = {span.resource.attributes.get("deployment.environment") for span in spans}
+        print("RESULT", turn(), sorted(environments))
+        """
+    for name, text in (
+        ("FIRST", first),
+        ("BETWEEN", "turn()" if decide_between else "pass"),
+        ("SECOND", second),
+        ("KEY", '"test-key"'),
+        ("BASE", repr(stub.base)),
+    ):
+        script = script.replace(name, text)
+
+    done = run_script(script)
+    assert done.returncode == 0, done.stderr
+    expected = "RESULT experiment ['staging']" if decide_between else "RESULT experiment []"
+    assert expected in done.stdout.splitlines()
+    assert stub.requests
+    assert {request["path"] for request in stub.requests} == {"/v1/rules?environment=staging&schemaVersion=1"}
