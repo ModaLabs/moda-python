@@ -103,8 +103,9 @@ model = "model-b" if option == "candidate" else "model-a"
 client.chat.completions.create(model=model, messages=messages)  # traced, with the decision on it
 ```
 
-- **`default` is what you get whenever the experiment does not decide**: the
-  user is outside it, it is paused, or the rules have not arrived. Always pass one.
+- **`default` is the option you get whenever the experiment serves none**: the
+  user is outside it, it is paused, or the rules have not arrived. Always pass
+  one. It is a name, like the options in Moda.
 - **IDs come from `moda.user_id` and `moda.conversation_id`**, or pass them:
   `moda.decide(key, user=..., conversation=..., default=...)`. Use the same
   conversation ID your traces use, so the decision lands on them.
@@ -139,12 +140,15 @@ client.chat.completions.create(model=config.model, temperature=config.temperatur
 ```
 
 Moda can only pick an option that exists in this code. For values edited in
-Moda instead, pass a value as the default; the result has the default's type,
-and a value from Moda that does not fit it gives you the default:
+Moda instead, pass `default_value`: the value to use when no option is served.
+The result has its type, and an option whose value in Moda does not fit it is
+not served:
 
 ```python
-config = moda.decide("support-agent.config", default=AgentConfig("model-a", 0.2)).value
-limits = moda.decide("support-agent.limits", default={"max_steps": 8}).value
+config = moda.decide(
+    "support-agent.config", default="control", default_value=AgentConfig("model-a", 0.2)
+).value                                                           # an AgentConfig
+limits = moda.decide("support-agent.limits", default_value={"max_steps": 8}).value
 ```
 
 ### Level 3: wrapped functions
@@ -180,7 +184,7 @@ reply = await moda.experiment("support-agent", default=agent_v1).arun(message)
 ```python
 triage = moda.prompt(
     "support.triage",
-    default="pv_current",                                              # the version ID to fall back to
+    default_value="pv_current",                                           # the version ID to fall back to
     versions={"pv_current": CURRENT_TEMPLATE, "pv_next": NEXT_TEMPLATE},  # what this deploy can render
 )
 # triage.value is the template to use; triage.version_id is the version chosen.
@@ -193,8 +197,8 @@ version (`moda.prompt_key`, `moda.prompt_version_id`).
 
 ```python
 d = moda.decide("support-agent", default="control")
-d.option       # "candidate": the option to use (the default's name when the default applies)
-d.value        # the option's value, or the default
+d.option       # "candidate": the option served, or the default's name
+d.value        # the option's value, or default_value; None for an option that is only a name
 d.reason       # why: see below
 d.probability  # 0.5: the chance of this option; set when reason is "experiment"
 ```
@@ -209,7 +213,7 @@ d.probability  # 0.5: the chance of this option; set when reason is "experiment"
 | `no_rules` | Rules have not been downloaded yet, or could not be | Default |
 | `missing_unit` | No user or conversation ID to decide for | Default |
 | `unknown_option` | The chosen option is not in this process: a function or prompt version this deploy does not have | Default |
-| `invalid_value` | You asked for a typed value, and the option's value in Moda is missing or of the wrong kind | Default |
+| `invalid_value` | You asked for a typed value or a prompt, and the option in Moda has none, or one of the wrong kind | Default |
 | `unsupported`, `error` | The experiment needs a newer SDK, or its rules are malformed | Default |
 
 ### When Moda is unreachable
@@ -330,13 +334,13 @@ moda.flush()  # Ensure traces are sent before exit
 ### Experiments
 
 ```python
-moda.decide(key, *, default=None, user=None, conversation=None, organization=None,
+moda.decide(key, *, default=None, default_value=..., user=None, conversation=None, organization=None,
             attributes=None, wait_for_rules=None, stamp=True) -> Decision
 moda.define_experiment(key, *, options, default, description=None, wait_for_rules=None) -> ExperimentDefinition  # .decide(...)
 moda.option(key, name, *, description=None)             # decorator
 moda.experiment(key, *, default, options=None, fallback_on_error=False, wait_for_rules=None,
                 user=None, conversation=None, organization=None, attributes=None) -> ExperimentRunner  # .run(...), .arun(...), .decide()
-moda.prompt(key, *, default=None, versions=None, experiment=None, ...) -> PromptDecision
+moda.prompt(key, *, default=None, default_value=None, versions=None, experiment=None, ...) -> PromptDecision
 moda.wait_for_rules(timeout=1.0) -> bool                # await moda.wait_for_rules_async(timeout)
 moda.refresh_rules() -> bool
 moda.set_rules(document) / moda.get_rules()

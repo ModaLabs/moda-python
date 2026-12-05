@@ -13,10 +13,10 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, Optional
 
+from moda.experiments._contract import OPTION_NAME
 from moda.experiments._runtime import runtime
 
 _KEY = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
-OPTION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 @dataclass(frozen=True)

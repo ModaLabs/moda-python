@@ -28,6 +28,7 @@ N = 100_000
 ROUNDS = 5
 USERS = [f"user-{number}" for number in range(N)]
 PRO = {"plan": "pro"}
+FALLBACK = {"model": "model-a"}
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,9 @@ def main():
     measure("moda.decide, name only (no targeting)", lambda user: moda.decide("support-agent", conversation=user))
     headline = measure(
         "moda.decide, typed value, targeting, exposure logged",
-        lambda user: moda.decide("support-agent.config", user=user, attributes=PRO, default={"model": "model-a"}),
+        lambda user: moda.decide(
+            "support-agent.config", user=user, attributes=PRO, default="control", default_value=FALLBACK
+        ),
     )
     measure("define_experiment(...).decide, dataclass value", lambda user: config.decide(user=user, attributes=PRO))
     measure("moda.decide, experiment not in the rules", lambda user: moda.decide("not-there", user=user, default="a"))

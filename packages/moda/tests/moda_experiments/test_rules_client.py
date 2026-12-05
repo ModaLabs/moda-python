@@ -399,7 +399,7 @@ def test_waiting_gives_up_and_uses_the_default_when_moda_is_slow(stub):
     started = time.monotonic()
     decision = moda.decide(KEY, conversation="c-1", default="v1", wait_for_rules=0.1)
     assert time.monotonic() - started < 0.6
-    assert decision.reason == "no_rules" and decision.value == "v1"
+    assert decision.reason == "no_rules" and decision.option == "v1"
 
 
 def test_refresh_rules_downloads_now_on_the_calling_thread(stub, example_rules):

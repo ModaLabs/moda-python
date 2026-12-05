@@ -2735,6 +2735,346 @@
       }
     },
     {
+      "name": "prompt form: an option with a prompt reference the deploy carries",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "valueKind": "prompt",
+        "knownPromptVersions": [
+          "pv_6f1d2c"
+        ]
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v6",
+        "probability": 0.9,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "prompt form: an option with no prompt reference",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "settings": {
+        "valueKind": "prompt"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "prompt form: a name-only option",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "valueKind": "prompt"
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "default: the name is returned when no option is served",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "default": "control"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "control",
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "default: name and value are separate and both returned",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "default": "control",
+        "defaultValue": {
+          "model": "model-a"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "control",
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-a"
+        }
+      }
+    },
+    {
+      "name": "default: a value alone leaves the option null",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "defaultValue": "gpt-4o"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": "gpt-4o"
+      }
+    },
+    {
+      "name": "default: a string value that looks like an option name is still a value",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "defaultValue": "control"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": "control"
+      }
+    },
+    {
+      "name": "default: null, false and zero are values",
+      "document": "edge",
+      "key": "paused",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "off",
+        "defaultValue": null
+      },
+      "expect": {
+        "key": "paused",
+        "option": "off",
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null,
+        "value": null
+      }
+    },
+    {
+      "name": "default: a default that is not a valid option name is ignored",
+      "document": "edge",
+      "key": "paused",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "You are a helpful assistant."
+      },
+      "expect": {
+        "key": "paused",
+        "option": null,
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "default: a default need not be one of the listed options",
+      "document": "edge",
+      "key": "paused",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "legacy"
+      },
+      "expect": {
+        "key": "paused",
+        "option": "legacy",
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "default: returned with no rules loaded",
+      "document": null,
+      "key": "plain",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "control",
+        "defaultValue": 0
+      },
+      "expect": {
+        "key": "plain",
+        "option": "control",
+        "probability": null,
+        "reason": "no_rules",
+        "rulesVersion": null,
+        "epoch": null,
+        "unit": null,
+        "unitId": null,
+        "value": 0
+      }
+    },
+    {
+      "name": "default: returned for unknown_option",
+      "document": "edge",
+      "key": "code-options",
+      "context": {
+        "user": "user-3"
+      },
+      "settings": {
+        "knownOptions": [
+          "v1"
+        ],
+        "default": "v1"
+      },
+      "expect": {
+        "key": "code-options",
+        "option": "v1",
+        "probability": null,
+        "reason": "unknown_option",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-3"
+      }
+    },
+    {
+      "name": "default: returned for invalid_value",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-count"
+      },
+      "settings": {
+        "valueKind": "string",
+        "default": "text",
+        "defaultValue": "fallback"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "text",
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-count",
+        "value": "fallback"
+      }
+    },
+    {
+      "name": "default: not used when an option is served",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "settings": {
+        "default": "control",
+        "defaultValue": {
+          "model": "model-a"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-b",
+          "temperature": 0.2
+        }
+      }
+    },
+    {
       "name": "example: experiment not in the document",
       "document": "example",
       "key": "does-not-exist",

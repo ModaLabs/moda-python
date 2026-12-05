@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Set, Tuple
 
 from traceloop.sdk.conversation import get_conversation_id, get_user_id
 from traceloop.sdk.exposures import record_exposure
@@ -44,9 +44,10 @@ REASONS_WITH_PROBABILITY = frozenset({"experiment"})
 #: it checks (a dataclass that cannot be built from the value) the same way.
 REASON_INVALID_VALUE = "invalid_value"
 
-#: `moda.prompt` was given an experiment whose chosen option is not a prompt
-#: version at all. The contract does not name this case.
-REASON_NOT_A_PROMPT = "error"
+#: Stands for "no default value was given": `None` is a value.
+MISSING: Any = object()
+
+_warned_defaults: Set[str] = set()
 
 
 class _Runtime:
@@ -219,63 +220,63 @@ def resolve(
     organization: Any = None,
     attributes: Optional[Mapping[str, Any]] = None,
     wait_for_rules: Optional[float] = None,
+    default: Optional[str] = None,
+    default_value: Any = MISSING,
     known_options: Optional[Iterable[str]] = None,
     known_prompt_versions: Optional[Iterable[str]] = None,
     value_kind: Optional[str] = None,
-) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any]]:
     """Make the local decision for `key`. Never raises.
 
     The unit IDs default to what the SDK already carries for the conversation:
     `moda.user_id` and `moda.conversation_id`. Returns the decision in the wire
-    contract's field names, and the chosen option's entry from the rules.
+    contract's field names, the chosen option's entry from the rules (None
+    when no option is served), and the settings the decision was made with.
+    When no option is served, the decision's `option` and `value` are the
+    caller's default name and value.
     """
+    settings: Dict[str, Any] = {
+        "knownOptions": known_options,
+        "knownPromptVersions": known_prompt_versions,
+        "valueKind": value_kind,
+        "features": _SETTINGS_FEATURES,
+        "default": default,
+    }
+    if default_value is not MISSING:
+        settings["defaultValue"] = default_value
     try:
+        if default is not None and not (isinstance(default, str) and _contract.OPTION_NAME.fullmatch(default)):
+            _warn_default(key, default)
         context = {
             "user": user if user is not None else get_user_id(),
             "conversation": conversation if conversation is not None else get_conversation_id(),
             "organization": organization,
             "attributes": attributes,
         }
-        settings = {
-            "knownOptions": known_options,
-            "knownPromptVersions": known_prompt_versions,
-            "valueKind": value_kind,
-            "features": _SETTINGS_FEATURES,
-        }
         loaded = runtime.loaded(wait_for_rules)
-        return _contract.evaluate_option(loaded.document, key, context, settings, loaded.prepared)
+        decided, entry = _contract.evaluate_option(loaded.document, key, context, settings, loaded.prepared)
+        return decided, entry, settings
     except Exception:
         logger.debug("Moda experiments: deciding %r failed; using the default in code", key, exc_info=True)
-        return failed(key), None
+        nothing_known = {"key": key, "rulesVersion": None, "epoch": None, "unit": None, "unitId": None}
+        return serve_default(nothing_known, "error", settings), None, settings
 
 
-def failed(key: str, decided: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """The decision when something went wrong: the default in code, reason `error`.
-
-    Keeps what is known about the experiment from `decided`, but no option,
-    value or probability, because the option was not served.
-    """
-    decided = decided or {}
-    return {
-        "key": key,
-        "option": None,
-        "probability": None,
-        "reason": "error",
-        "rulesVersion": decided.get("rulesVersion"),
-        "epoch": decided.get("epoch"),
-        "unit": decided.get("unit"),
-        "unitId": decided.get("unitId"),
-    }
+def _warn_default(key: str, default: Any) -> None:
+    if key in _warned_defaults or len(_warned_defaults) >= 1000:
+        return
+    _warned_defaults.add(key)
+    logger.warning(
+        "Moda experiments: the default %r given for %r is not an option name, so it is ignored. `default` names "
+        "an option, such as \"control\"; pass a fallback value as `default_value`.",
+        default,
+        key,
+    )
 
 
-def without_option(decided: Mapping[str, Any], reason: str) -> Dict[str, Any]:
-    """`decided`, turned into a decision that serves the default for `reason`."""
-    result = dict(decided)
-    result.pop("value", None)
-    result["option"] = None
-    result["probability"] = None
-    result["reason"] = reason
-    return result
+def serve_default(decided: Mapping[str, Any], reason: str, settings: Mapping[str, Any]) -> Dict[str, Any]:
+    """`decided`, turned into a decision that serves the caller's default for `reason`."""
+    return _contract.serve_default(dict(decided), reason, settings)
 
 
 def whole_number(value: Any) -> Optional[int]:
@@ -316,7 +317,6 @@ def expose(
     decided: Mapping[str, Any],
     entry: Optional[Mapping[str, Any]],
     attributes: Optional[Mapping[str, Any]],
-    default_name: Optional[str] = None,
     *,
     user: Any = None,
     conversation: Any = None,
@@ -334,9 +334,7 @@ def expose(
     option_version: Optional[str] = None
     try:
         exposure: Dict[str, Any] = {"key": decided["key"]}
-        option = decided.get("option")
-        if option is None:
-            option = default_name
+        option = decided.get("option")  # the option served, or the default's name
         if isinstance(option, str) and 0 < len(option) <= MAX_OPTION_NAME:
             exposure["option"] = option
         if decided.get("unit") is not None:

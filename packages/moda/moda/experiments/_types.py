@@ -39,7 +39,8 @@ Reason = Literal[
 - `error`: the experiment's rules are malformed.
 - `fallback`: reserved for cloud decisions; this SDK never returns it.
 
-Every reason except `experiment` and `override` means the default in code was used.
+Every reason except `experiment` and `override` means no option was served,
+and the default given in code was returned.
 """
 
 Unit = Literal["user", "conversation", "organization"]
@@ -49,19 +50,20 @@ Unit = Literal["user", "conversation", "organization"]
 class Decision(Generic[T]):
     """One experiment decision.
 
-    `value` is what to use. `option` is the name of what was chosen. The rest
-    says why, and is what Moda logs with the trace.
+    `option` is the name to branch on and `value` is the value to use. The
+    rest says why, and is what Moda logs with the trace.
     """
 
     key: str
     """The experiment key asked for."""
 
     option: Optional[str]
-    """The chosen option's name. When the default in code applies: the
-    default's name if it has one, else None."""
+    """The name of the option served. When none is served: the default name
+    given in code, or None when none was given."""
 
     value: T
-    """What to use: the chosen option's value, or the default in code."""
+    """What to use: the served option's value, or the default value given in
+    code. None for an option that is only a name."""
 
     reason: Reason
     """Why. See `Reason`."""

@@ -90,21 +90,19 @@ class ExperimentDefinition(Generic[T]):
         option's value from this definition; when the experiment does not
         apply, it is the default option's value.
         """
-        decided, entry = resolve(
+        decided, entry, _ = resolve(
             self.key,
             user=user,
             conversation=conversation,
             organization=organization,
             attributes=attributes,
             wait_for_rules=wait_for_rules if wait_for_rules is not None else self.wait_for_rules,
+            default=self.default,
             known_options=self.options.keys(),
         )
-        name = decided.get("option")
-        value = self.options[name if name is not None else self.default]
-        option_version = expose(
-            decided, entry, attributes, self.default, user=user, conversation=conversation, stamp=stamp
-        )
-        return make_decision(decided, value, self.default, option_version)
+        value = self.options.get(decided.get("option") or self.default, self.options[self.default])
+        option_version = expose(decided, entry, attributes, user=user, conversation=conversation, stamp=stamp)
+        return make_decision(decided, value, option_version)
 
 
 def define_experiment(
@@ -322,21 +320,21 @@ class ExperimentRunner(Generic[P, R]):
 
     def _decide(self, wait_for_rules: Optional[float]) -> Decision[Callable[P, R]]:
         functions, default_name, default = self._functions()
-        decided, entry = resolve(
+        decided, entry, _ = resolve(
             self.key,
             user=self._user,
             conversation=self._conversation,
             organization=self._organization,
             attributes=self._attributes,
             wait_for_rules=wait_for_rules,
+            default=default_name,
             known_options=functions.keys(),
         )
-        name = decided.get("option")
-        function = functions[name] if name is not None else default
+        function = functions[decided["option"]] if entry is not None else default
         option_version = expose(
-            decided, entry, self._attributes, default_name, user=self._user, conversation=self._conversation
+            decided, entry, self._attributes, user=self._user, conversation=self._conversation
         )
-        return make_decision(decided, function, default_name, option_version)
+        return make_decision(decided, function, option_version)
 
     def decide(self) -> Decision[Callable[P, R]]:
         """Decide without running anything. `value` is the function that `run` would call."""

@@ -55,7 +55,12 @@ def test_the_attribute_is_exactly_what_the_contract_specifies(exporter):
     decision (salt k3f9, user-1 on a pro plan), byte for byte."""
     moda.conversation_id = "c_1"
     moda.user_id = "user-1"
-    moda.decide("support-agent.config", attributes={"plan": "pro"}, default={"model": "model-a", "temperature": 0.2})
+    moda.decide(
+        "support-agent.config",
+        attributes={"plan": "pro"},
+        default="control",
+        default_value={"model": "model-a", "temperature": 0.2},
+    )
 
     turn()
 
@@ -72,7 +77,7 @@ def test_several_experiments_in_one_conversation_are_one_array(exporter):
     moda.user_id = "user-1"
     moda.decide("support-agent.config", attributes={"plan": "pro"})
     moda.decide("support-agent", default="v1")
-    moda.prompt("support.triage", default="pv_6f1d2c")
+    moda.prompt("support.triage", default_value="pv_6f1d2c")
 
     turn()
 
@@ -106,7 +111,7 @@ def test_every_decision_is_stamped_whatever_its_reason(exporter):
     moda.decide("support-agent.config", user="user-1", attributes={"plan": "free"}, default="control")
     moda.decide("checkout.tooling", organization="org-1", default="control")
     moda.decide("no-such-experiment", default="control")
-    moda.decide("support.triage", default={"a": 1})  # no user: missing_unit, and the default has no name
+    moda.decide("support.triage", default_value={"a": 1})  # no user: missing_unit; a value alone has no name
     moda.define_experiment("support-agent", options={"v0": 0}, default="v0").decide()
 
     turn()
@@ -340,23 +345,24 @@ def test_with_no_ids_a_decision_stays_within_the_trace_it_was_made_in(exporter):
 
 
 def test_a_decision_that_belongs_to_nothing_is_not_written_and_says_so_once(exporter, caplog, monkeypatch):
-    monkeypatch.setattr(exposures_module, "_warned_unattached", False)
+    monkeypatch.setattr(exposures_module, "_warned_unattached", set())
     with caplog.at_level("WARNING", logger="moda.experiments"):
         first = moda.decide("support-agent", default="v1")  # no conversation, no user, no span
+        moda.decide("support-agent", default="v1")
         moda.decide("checkout.tooling", default="control")
     turn()
 
-    assert first.reason == "missing_unit" and first.value == "v1"  # the decision itself is unaffected
+    assert first.reason == "missing_unit" and first.option == "v1"  # the decision itself is unaffected
     assert ATTRIBUTE not in spans_named(exporter, "turn.workflow")[0].attributes
     warnings = [record for record in caplog.records if "cannot be written on a trace" in record.getMessage()]
-    assert len(warnings) == 1
+    assert len(warnings) == 2  # once per experiment
 
 
 def test_stamp_false_decides_without_writing_anything(exporter):
     moda.conversation_id = "c_1"
     moda.user_id = "user-1"
     peeked = moda.decide("support-agent", default="v1", stamp=False)
-    moda.prompt("support.triage", default="pv_6f1d2c", stamp=False)
+    moda.prompt("support.triage", default_value="pv_6f1d2c", stamp=False)
     moda.define_experiment("support-agent.config", options={"control": 1, "candidate": 2}, default="control").decide(
         attributes={"plan": "pro"}, stamp=False
     )
@@ -530,7 +536,7 @@ def decided():
     moda.conversation_id = "c_1"
     moda.user_id = "user-1"
     moda.decide("support-agent.config", attributes={"plan": "pro"})
-    moda.prompt("support.triage", default="pv_6f1d2c")
+    moda.prompt("support.triage", default_value="pv_6f1d2c")
 
 
 def test_path_openai_chat_completions(decided, exporter, providers):

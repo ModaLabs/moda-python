@@ -43,7 +43,7 @@ def test_name_only_returns_the_option_to_branch_on():
     decision = moda.decide("support-agent", conversation=conversation_for("v2"), default="v1")
     assert isinstance(decision, Decision)
     assert decision.option == "v2"
-    assert decision.value == "v2"
+    assert decision.value is None  # an option that is only a name has no value
     assert decision.reason == "experiment"
     assert decision.probability == 0.25
     assert decision.rules_version == 412
@@ -80,21 +80,46 @@ def test_the_same_inputs_always_give_the_same_answer():
     ],
 )
 def test_outside_the_experiment_the_default_in_code_applies(key, arguments, reason):
-    decision = moda.decide(key, default="control", **arguments)
+    fallback = {"model": "model-a"}
+    decision = moda.decide(key, default="control", default_value=fallback, **arguments)
     assert decision.reason == reason
     assert decision.option == "control"
-    assert decision.value == "control"
+    assert decision.value is fallback
     assert decision.probability is None
+
+    name_only = moda.decide(key, default="control", **arguments)
+    assert (name_only.option, name_only.value, name_only.reason) == ("control", None, reason)
 
 
 def test_with_no_rules_the_default_in_code_applies():
     runtime.configure(experiments=False)
-    decision = moda.decide("support-agent", conversation="c-1", default="v1")
-    assert (decision.reason, decision.option, decision.value) == ("no_rules", "v1", "v1")
+    decision = moda.decide("support-agent", conversation="c-1", default="v1", default_value=0)
+    assert (decision.reason, decision.option, decision.value) == ("no_rules", "v1", 0)
     assert decision.rules_version is None
 
     nothing = moda.decide("support-agent", conversation="c-1")
     assert (nothing.reason, nothing.option, nothing.value) == ("no_rules", None, None)
+
+
+def test_the_default_name_and_the_default_value_are_separate():
+    """`default` is always a name and `default_value` always a value: a string
+    value that looks like a name is still a value, and is not reported as the option."""
+    outside = {"user": "user-1", "attributes": {"plan": "free"}}
+    value_only = moda.decide("support-agent.config", default_value="control", **outside)
+    assert (value_only.option, value_only.value) == (None, "control")
+
+    both = moda.decide("support-agent.config", default="legacy", default_value=None, **outside)
+    assert (both.option, both.value) == ("legacy", None)  # the name need not be an option Moda knows
+
+
+def test_a_default_that_is_not_an_option_name_is_ignored_with_one_warning(caplog):
+    with caplog.at_level("WARNING", logger="moda.experiments"):
+        first = moda.decide("checkout.tooling", organization="org-1", default="You are a helpful assistant.")
+        moda.decide("checkout.tooling", organization="org-1", default="You are a helpful assistant.")
+    assert (first.option, first.value, first.reason) == (None, None, "disabled")
+    warnings = [record for record in caplog.records if "is not an option name" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "default_value" in warnings[0].getMessage()
 
 
 def test_an_override_forces_an_option_for_one_unit(rules):
@@ -113,11 +138,13 @@ def test_an_override_forces_an_option_for_one_unit(rules):
         {"attributes": {1: 2, "plan": object()}},
         {"attributes": {"plan": float("inf")}},
         {"wait_for_rules": "soon"},
+        {"default_value": object()},
     ],
 )
 def test_decide_never_raises(arguments):
-    decision = moda.decide("support-agent.config", default="control", **arguments)
-    assert decision.value == "control"
+    decision = moda.decide("support-agent.config", **{"default": "control", "default_value": 1, **arguments})
+    assert decision.option == "control"
+    assert decision.value is arguments.get("default_value", 1)
     assert decision.reason in ("missing_unit", "targeting_miss", "error")
 
 
@@ -196,38 +223,41 @@ def test_a_definition_that_cannot_work_fails_where_it_is_written():
         moda.define_experiment("Support Agent", options={"control": 1}, default="control")
 
 
-def test_values_edited_in_moda_take_the_shape_of_the_default_in_code():
-    default = AgentConfig("model-a", 0.2)
-    inside = moda.decide("support-agent.config", user="user-1", attributes={"plan": "pro"}, default=default)
+PRO_USER = {"user": "user-1", "attributes": {"plan": "pro"}}  # gets `candidate`
+
+
+def test_values_edited_in_moda_take_the_shape_of_the_default_value():
+    fallback = AgentConfig("model-a", 0.2)
+    inside = moda.decide("support-agent.config", default="control", default_value=fallback, **PRO_USER)
     assert inside.value == AgentConfig("model-b", 0.2)
     assert inside.option == "candidate"
 
-    outside = moda.decide("support-agent.config", user="user-3", attributes={"plan": "pro"}, default=default)
-    assert outside.value is default
-    assert outside.option is None  # a value has no name
+    outside = moda.decide(
+        "support-agent.config", user="user-3", attributes={"plan": "pro"}, default="control", default_value=fallback
+    )
+    assert outside.value is fallback
+    assert outside.option == "control"
 
 
 def test_a_value_from_the_rules_with_extra_properties_still_fits(rules):
     options = rules["experiments"]["support-agent.config"]["options"]
     options[1]["value"]["added_later"] = True
-    decision = moda.decide(
-        "support-agent.config", user="user-1", attributes={"plan": "pro"}, default=AgentConfig("model-a", 0.2)
-    )
+    decision = moda.decide("support-agent.config", default_value=AgentConfig("model-a", 0.2), **PRO_USER)
     assert decision.value == AgentConfig("model-b", 0.2)
 
 
 @pytest.mark.parametrize("bad_value", [{"model": "model-b"}, "model-b", None, 7])
-def test_a_value_that_does_not_fit_the_default_gives_the_default(rules, bad_value):
+def test_a_value_that_cannot_become_the_dataclass_is_not_served(rules, bad_value):
     rules["experiments"]["support-agent.config"]["options"][1]["value"] = bad_value
-    default = AgentConfig("model-a", 0.2)
-    decision = moda.decide("support-agent.config", user="user-1", attributes={"plan": "pro"}, default=default)
-    assert decision.value is default
+    fallback = AgentConfig("model-a", 0.2)
+    decision = moda.decide("support-agent.config", default="control", default_value=fallback, **PRO_USER)
+    assert decision.value is fallback
     assert decision.reason == "invalid_value"
-    assert decision.option is None and decision.probability is None
+    assert decision.option == "control" and decision.probability is None
 
 
 @pytest.mark.parametrize(
-    "default, in_rules, fits",
+    "fallback, in_rules, fits",
     [
         ({"model": "a"}, {"model": "b"}, True),
         ({"model": "a"}, ["b"], False),
@@ -238,55 +268,40 @@ def test_a_value_that_does_not_fit_the_default_gives_the_default(rules, bad_valu
         (3, True, False),  # and a boolean is not
         (False, True, True),
         (False, 1, False),
+        ("at length", "in one sentence", True),
+        ("at length", {"style": "brief"}, False),
+        ("at length", None, False),
+        (None, {"anything": "goes"}, True),  # None asks for no particular kind
     ],
 )
-def test_the_value_has_the_kind_of_the_default(rules, default, in_rules, fits):
+def test_the_value_has_the_kind_of_the_default_value(rules, fallback, in_rules, fits):
     rules["experiments"]["support-agent.config"]["options"][1]["value"] = in_rules
-    decision = moda.decide("support-agent.config", user="user-1", attributes={"plan": "pro"}, default=default)
+    decision = moda.decide("support-agent.config", default_value=fallback, **PRO_USER)
     if fits:
         assert (decision.value, decision.reason, decision.option) == (in_rules, "experiment", "candidate")
     else:
-        assert (decision.value, decision.reason, decision.option) == (default, "invalid_value", None)
+        assert (decision.value, decision.reason, decision.option) == (fallback, "invalid_value", None)
         assert decision.probability is None
 
 
-def test_a_string_default_gets_a_string_back(rules):
-    """The code branches on a string, so it is never handed an object."""
-    by_name = moda.decide("support-agent.config", user="user-1", attributes={"plan": "pro"}, default="control")
-    assert (by_name.option, by_name.value, by_name.reason) == ("candidate", "candidate", "experiment")
-
-    rules["experiments"]["support-agent.config"]["options"][1]["value"] = "Answer in one sentence."
-    runtime.set_rules(rules)
-    text = moda.decide(
-        "support-agent.config", user="user-1", attributes={"plan": "pro"}, default="Answer at length, with detail."
-    )
-    assert (text.option, text.value) == ("candidate", "Answer in one sentence.")
-
-    # A default that could not be an option name is a value: it is not reported as the option.
-    outside = moda.decide(
-        "support-agent.config", user="user-3", attributes={"plan": "pro"}, default="Answer at length, with detail."
-    )
-    assert (outside.option, outside.value, outside.reason) == (None, "Answer at length, with detail.", "traffic_miss")
-
-
-def test_with_no_default_the_value_is_whatever_the_rules_hold():
-    decision = moda.decide("support-agent.config", user="user-1", attributes={"plan": "pro"})
+def test_with_no_default_value_the_value_is_whatever_the_option_has():
+    decision = moda.decide("support-agent.config", **PRO_USER)
     assert decision.value == {"model": "model-b", "temperature": 0.2}
-    assert moda.decide("support-agent", conversation="c-1").value in ("v1", "v2", "v3")
+    assert moda.decide("support-agent", conversation="c-1").value is None
 
 
 def test_a_name_only_option_cannot_stand_in_for_a_value():
-    decision = moda.decide("support-agent", conversation="c-1", default={"model": "model-a"})
+    decision = moda.decide("support-agent", conversation="c-1", default="v1", default_value={"model": "model-a"})
     assert decision.value == {"model": "model-a"}
-    assert decision.reason == "invalid_value"
+    assert (decision.reason, decision.option) == ("invalid_value", "v1")
 
 
 def test_changing_a_returned_value_does_not_change_the_rules(rules):
     before = copy.deepcopy(rules)
-    value = moda.decide("support-agent.config", user="user-1", attributes={"plan": "pro"}, default={}).value
+    value = moda.decide("support-agent.config", default_value={}, **PRO_USER).value
     value["model"] = "tampered"
     assert rules == before
-    assert moda.decide("support-agent.config", user="user-1", attributes={"plan": "pro"}, default={}).value == {
+    assert moda.decide("support-agent.config", default_value={}, **PRO_USER).value == {
         "model": "model-b",
         "temperature": 0.2,
     }
@@ -548,7 +563,7 @@ def user_for_prompt(option):
 
 
 def test_the_prompt_form_returns_the_version_to_use():
-    chosen = moda.prompt("support.triage", user=user_for_prompt("v7"), default="pv_6f1d2c", versions=TRIAGE)
+    chosen = moda.prompt("support.triage", user=user_for_prompt("v7"), default_value="pv_6f1d2c", versions=TRIAGE)
     assert isinstance(chosen, PromptDecision)
     assert chosen.version_id == "pv_a90b37"
     assert chosen.prompt_key == "support.triage"
@@ -558,17 +573,17 @@ def test_the_prompt_form_returns_the_version_to_use():
 
 def test_the_prompt_form_falls_back_to_the_default_version(rules):
     rules["experiments"]["support.triage"]["status"] = "paused"
-    chosen = moda.prompt("support.triage", user="user-1", default="pv_6f1d2c", versions=TRIAGE)
-    assert (chosen.version_id, chosen.reason, chosen.option) == ("pv_6f1d2c", "disabled", None)
+    chosen = moda.prompt("support.triage", user="user-1", default="v6", default_value="pv_6f1d2c", versions=TRIAGE)
+    assert (chosen.version_id, chosen.reason, chosen.option) == ("pv_6f1d2c", "disabled", "v6")
     assert chosen.value == "You triage support tickets."
 
     bare = moda.prompt("support.triage", user="user-1")
-    assert (bare.version_id, bare.value) == (None, None)
+    assert (bare.version_id, bare.value, bare.option) == (None, None, None)
 
 
 def test_a_prompt_version_this_process_does_not_have_gives_the_default():
     only_v6 = {"pv_6f1d2c": TRIAGE["pv_6f1d2c"]}
-    chosen = moda.prompt("support.triage", user=user_for_prompt("v7"), default="pv_6f1d2c", versions=only_v6)
+    chosen = moda.prompt("support.triage", user=user_for_prompt("v7"), default_value="pv_6f1d2c", versions=only_v6)
     assert (chosen.version_id, chosen.reason) == ("pv_6f1d2c", "unknown_option")
     assert chosen.value == TRIAGE["pv_6f1d2c"]
 
@@ -587,6 +602,6 @@ def user_for_prompt_in(experiment, option):
     raise AssertionError(f"no user gets {option}")
 
 
-def test_an_option_that_is_not_a_prompt_version_gives_the_default():
-    chosen = moda.prompt("support-agent", conversation="c-1", default="pv_6f1d2c")
-    assert (chosen.version_id, chosen.reason) == ("pv_6f1d2c", "error")
+def test_an_option_that_is_not_a_prompt_version_is_not_served():
+    chosen = moda.prompt("support-agent", conversation="c-1", default_value="pv_6f1d2c")
+    assert (chosen.version_id, chosen.reason, chosen.option) == ("pv_6f1d2c", "invalid_value", None)

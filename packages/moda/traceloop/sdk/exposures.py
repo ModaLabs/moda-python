@@ -22,7 +22,7 @@ same thing:
 - and always the trace it was made in.
 
 A decision made with none of the three cannot be attached to anything. It is
-not written, and the SDK says so once.
+not written, and the SDK says so once per experiment.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 import logging
 from contextvars import ContextVar
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from opentelemetry import trace
 
@@ -49,7 +49,7 @@ MAX_EXPOSURES = 20
 #: Ingest's limit on the length of the attribute. Oldest decisions go first.
 MAX_EXPOSURES_CHARS = 65536
 
-_warned_unattached = False
+_warned_unattached: Set[str] = set()
 
 
 class _Entry:
@@ -125,9 +125,8 @@ def _here(span: Any = None) -> Tuple[Optional[str], Optional[str], Optional[int]
     return get_conversation_id(), get_user_id(), _trace_id(span)
 
 
-def _entry(payload: Any, conversation_id: Optional[str], user_id: Optional[str]) -> Optional[_Entry]:
+def _entry(payload: Any, conversation_id: Optional[str], user_id: Optional[str], key: str) -> Optional[_Entry]:
     """An entry for a decision made now, or None when it belongs to nothing."""
-    global _warned_unattached
     entry = _Entry(
         payload,
         conversation_id if conversation_id else get_conversation_id(),
@@ -135,11 +134,12 @@ def _entry(payload: Any, conversation_id: Optional[str], user_id: Optional[str])
         _trace_id(),
     )
     if entry.conversation_id is None and entry.user_id is None and entry.trace_id is None:
-        if not _warned_unattached:
-            _warned_unattached = True
+        if key not in _warned_unattached and len(_warned_unattached) < 1000:
+            _warned_unattached.add(key)
             logger.warning(
-                "Moda experiments: a decision was made with no conversation or user set and outside any span, "
-                "so it cannot be written on a trace. Set moda.conversation_id or moda.user_id before deciding."
+                "Moda experiments: the decision for %r was made with no conversation or user set and outside any "
+                "span, so it cannot be written on a trace. Set moda.conversation_id or moda.user_id before deciding.",
+                key,
             )
         return None
     return entry
@@ -161,7 +161,7 @@ def record_exposure(
         key = exposure.get("key")
         if not isinstance(key, str) or not key:
             return
-        entry = _entry(dict(exposure), conversation_id, user_id)
+        entry = _entry(dict(exposure), conversation_id, user_id, key)
         if entry is None:
             return
         scope = _scope_var.get()
@@ -223,7 +223,7 @@ def record_prompt_version(
     Never raises.
     """
     try:
-        entry = _entry((str(prompt_key), str(version_id)), conversation_id, user_id)
+        entry = _entry((str(prompt_key), str(version_id)), conversation_id, user_id, str(prompt_key))
         if entry is None:
             return
         scope = _scope_var.get()

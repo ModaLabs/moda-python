@@ -57,6 +57,7 @@ OPERATORS = frozenset(
 FEATURES: frozenset = frozenset()
 
 _SALT = re.compile(r"[A-Za-z0-9_-]{1,64}")
+OPTION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _MASK = 0xFFFFFFFF
 
 
@@ -427,6 +428,24 @@ def _prepare(experiment: Any, features: Any) -> _Prepared:
     )
 
 
+def serve_default(decision: Dict[str, Any], reason: str, settings: Mapping[str, Any]) -> Dict[str, Any]:
+    """Turn `decision` into one that serves no option, for `reason`.
+
+    Every decision that serves no option returns the caller's default: its
+    name, when it is a valid option name, and its value, when one was given.
+    """
+    decision.pop("value", None)
+    decision["option"] = None
+    decision["probability"] = None
+    decision["reason"] = reason
+    default = settings.get("default")
+    if isinstance(default, str) and OPTION_NAME.fullmatch(default):
+        decision["option"] = default
+    if "defaultValue" in settings:
+        decision["value"] = settings["defaultValue"]
+    return decision
+
+
 def evaluate_option(
     rules: Any,
     key: str,
@@ -445,8 +464,20 @@ def evaluate_option(
     use. The checks that depend only on the experiment are then done once per
     experiment instead of once per decision. It never changes the result.
     """
-    context = context or {}
     settings = settings or {}
+    decision, option = _decide(rules, key, context or {}, settings, prepared)
+    if option is None:
+        serve_default(decision, decision["reason"], settings)
+    return decision, option
+
+
+def _decide(
+    rules: Any,
+    key: str,
+    context: Mapping[str, Any],
+    settings: Mapping[str, Any],
+    prepared: Optional[Dict[str, _Prepared]],
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     decision: Dict[str, Any] = {
         "key": key,
         "option": None,
@@ -536,16 +567,20 @@ def evaluate_option(
     option = options[name]
     # A prompt option is only usable when this deploy carries its version.
     known_prompts = settings.get("knownPromptVersions")
-    if known_prompts is not None:
-        prompt = option.get("prompt")
-        if isinstance(prompt, dict):
-            version_id = prompt.get("versionId")
-            if not isinstance(version_id, str) or version_id not in known_prompts:
-                decision["reason"] = "unknown_option"
-                return decision, None
-    # The caller asked for a typed value: the option must have one of the kind its code expects.
+    prompt = option.get("prompt")
+    if known_prompts is not None and isinstance(prompt, dict):
+        version_id = prompt.get("versionId")
+        if not isinstance(version_id, str) or version_id not in known_prompts:
+            decision["reason"] = "unknown_option"
+            return decision, None
     value_kind = settings.get("valueKind")
-    if value_kind and ("value" not in option or json_kind(option["value"]) != value_kind):
+    if value_kind == "prompt":
+        # The prompt form of the call: the option must reference a prompt version.
+        if not isinstance(prompt, dict) or not isinstance(prompt.get("versionId"), str):
+            decision["reason"] = "invalid_value"
+            return decision, None
+    elif value_kind and ("value" not in option or json_kind(option["value"]) != value_kind):
+        # The caller asked for a typed value: the option must have one of the kind its code expects.
         decision["reason"] = "invalid_value"
         return decision, None
     decision["option"] = name
@@ -569,8 +604,9 @@ def evaluate(
     caller has (`user`, `conversation`, `organization`) and `attributes`.
     `settings` holds `knownOptions` (the options this process has in code),
     `knownPromptVersions` (the prompt version IDs the deploy carries),
-    `valueKind` (the JSON kind a typed call expects) and `features`. The
-    result is what `vectors/decisions.json` expects:
+    `valueKind` (the JSON kind a typed call expects, or `prompt`), `default`
+    and `defaultValue` (the caller's default name and value) and `features`.
+    The result is what `vectors/decisions.json` expects:
     `key`, `option`, `probability`, `reason`, `rulesVersion`, `epoch`,
     `unit`, `unitId`, and `value` when the chosen option has one.
     """

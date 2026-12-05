@@ -1,4 +1,4 @@
 repository: ModaLabs/ModaObservability
 path: docs/specs/experiments/vectors
-ref: experiments-contract-clarifications
-commit: 2848718a2101c42ceb249c683845c496d3be9ec2
+ref: main
+commit: a24c32cff472e2ba8ed9a80b769cf1684829f147

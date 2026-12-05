@@ -55,7 +55,10 @@ def agent_v3(message):
 @workflow(name="handle_turn")
 def handle_turn(message):
     config = moda.decide(
-        "support-agent.config", attributes={"plan": "pro"}, default={"model": "model-a", "temperature": 0.2}
+        "support-agent.config",
+        attributes={"plan": "pro"},
+        default="control",
+        default_value={"model": "model-a", "temperature": 0.2},
     )
     reply = moda.experiment("support-agent", default=agent_v1).run(message)
     anthropic.messages.create(

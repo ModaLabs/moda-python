@@ -111,16 +111,6 @@ def _plain_ids(context):
     return all(context.get(unit) is None or isinstance(context.get(unit), (str, int, float)) for unit in contract.UNITS)
 
 
-def with_settings(*names):
-    """The decision cases whose settings are exactly these."""
-    return [case for case in DECISIONS["cases"] if sorted(case.get("settings") or {}) == sorted(names)]
-
-
-def load_as_downloaded(case):
-    runtime.configure(experiments=False, rules=None)
-    runtime._static.document = document_of(case)  # as loaded, without the shape check a download gets
-
-
 def ids_of(case):
     context = case["context"] or {}
     return {
@@ -131,31 +121,7 @@ def ids_of(case):
     }
 
 
-def assert_same(decision, expect):
-    assert decision.key == expect["key"]
-    assert decision.reason == expect["reason"]
-    assert decision.probability == expect["probability"]
-    assert decision.rules_version == expect["rulesVersion"]
-    assert decision.epoch == expect["epoch"]
-    assert decision.unit == expect["unit"]
-    assert decision.unit_id == expect["unitId"]
-
-
-@pytest.mark.parametrize("case", with_settings(), ids=lambda case: case["name"])
-def test_the_public_decide_gives_the_contract_answer(case):
-    """`moda.decide` is the vectors' `decide` with Python names: the same
-    option, reason, probability, versions and unit for every case."""
-    load_as_downloaded(case)
-    expect = case["expect"]
-
-    decision = moda.decide(case["key"], **ids_of(case))
-
-    assert_same(decision, expect)
-    assert decision.option == expect["option"]
-    assert decision.value == expect.get("value", expect["option"])
-
-
-#: A default in code that asks for each JSON kind of value.
+#: A default value in code that asks for each JSON kind of value.
 DEFAULT_OF_KIND = {
     "object": {"from": "code"},
     "array": ["from", "code"],
@@ -164,36 +130,66 @@ DEFAULT_OF_KIND = {
     "boolean": True,
 }
 
+NOT_GIVEN = object()
 
-@pytest.mark.parametrize("case", with_settings("valueKind"), ids=lambda case: case["name"])
-def test_a_typed_decide_gives_the_contract_answer(case):
-    """`settings.valueKind` is what `moda.decide` derives from its `default`."""
-    load_as_downloaded(case)
+
+def through_the_public_api(case):
+    """The call a developer would write for this case, or None when there is
+    none: `features` and `knownOptions` are not arguments of `moda.decide`
+    (the options in code are covered by the tests of `define_experiment` and
+    `@moda.option`), and a prompt version list belongs to `moda.prompt`."""
+    settings = case.get("settings") or {}
+    if "features" in settings or "knownOptions" in settings:
+        return None
+    arguments = ids_of(case)
+    if "default" in settings:
+        arguments["default"] = settings["default"]
+    kind = settings.get("valueKind")
+    if kind == "prompt" or "knownPromptVersions" in settings:
+        if case["expect"]["option"] is not None and "value" in case["expect"]:
+            return None  # a typed option decided without the prompt form
+        if "knownPromptVersions" in settings:
+            arguments["versions"] = {version: f"template of {version}" for version in settings["knownPromptVersions"]}
+        return moda.prompt, arguments, NOT_GIVEN
+    fallback = settings.get("defaultValue", DEFAULT_OF_KIND[kind] if kind else NOT_GIVEN)
+    if fallback is not NOT_GIVEN:
+        arguments["default_value"] = fallback
+    return moda.decide, arguments, fallback
+
+
+@pytest.mark.parametrize("case", DECISIONS["cases"], ids=lambda case: case["name"])
+def test_the_public_calls_give_the_contract_answer(case):
+    """`moda.decide` and `moda.prompt` are the vectors' `decide` with Python
+    names: `default` and `default_value` are `settings.default` and
+    `settings.defaultValue`, the kind of `default_value` is
+    `settings.valueKind`, and the keys of `versions` are
+    `settings.knownPromptVersions`."""
+    call = through_the_public_api(case)
+    if call is None:
+        pytest.skip("not expressible as one public call")
+    function, arguments, fallback = call
+    runtime.configure(experiments=False, rules=None)
+    runtime._static.document = document_of(case)  # as loaded, without the shape check a download gets
     expect = case["expect"]
-    default = DEFAULT_OF_KIND[case["settings"]["valueKind"]]
 
-    decision = moda.decide(case["key"], default=default, **ids_of(case))
+    decision = function(case["key"], **arguments)
 
-    assert_same(decision, expect)
+    assert decision.key == expect["key"]
     assert decision.option == expect["option"]
-    assert decision.value == (expect["value"] if expect["option"] is not None else default)
-
-
-@pytest.mark.parametrize("case", with_settings("knownPromptVersions"), ids=lambda case: case["name"])
-def test_the_prompt_form_gives_the_contract_answer(case):
-    """`settings.knownPromptVersions` is the `versions` given to `moda.prompt`."""
-    load_as_downloaded(case)
-    expect = case["expect"]
-    versions = {version_id: f"template of {version_id}" for version_id in case["settings"]["knownPromptVersions"]}
-    if expect["option"] is not None and "value" in expect:
-        pytest.skip("not a prompt option: moda.prompt is the wrong call for it")
-
-    decision = moda.prompt(case["key"], versions=versions, **ids_of(case))
-
-    assert_same(decision, expect)
-    assert decision.option == expect["option"]
-    if expect["option"] is not None:
-        assert decision.value == f"template of {decision.version_id}"
+    assert decision.reason == expect["reason"]
+    assert decision.probability == expect["probability"]
+    assert decision.rules_version == expect["rulesVersion"]
+    assert decision.epoch == expect["epoch"]
+    assert decision.unit == expect["unit"]
+    assert decision.unit_id == expect["unitId"]
+    served = expect["reason"] in ("experiment", "override")
+    if function is moda.prompt:
+        if served and "versions" in arguments:
+            assert decision.value == f"template of {decision.version_id}"
+    elif served:
+        assert decision.value == expect.get("value")
+    else:
+        assert decision.value == (None if fallback is NOT_GIVEN else fallback)
 
 
 def test_the_example_document_is_the_one_in_the_decision_vectors():
