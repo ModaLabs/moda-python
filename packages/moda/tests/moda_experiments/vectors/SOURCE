@@ -1,0 +1,4 @@
+repository: ModaLabs/ModaObservability
+path: docs/specs/experiments/vectors
+ref: main
+commit: a24c32cff472e2ba8ed9a80b769cf1684829f147

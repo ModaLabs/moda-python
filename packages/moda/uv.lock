@@ -1224,7 +1224,7 @@ wheels = [
 
 [[package]]
 name = "moda-ai"
-version = "0.1.6"
+version = "0.1.7"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -1339,7 +1339,7 @@ test = [
 
 [[package]]
 name = "moda-anthropic"
-version = "0.1.2"
+version = "0.1.3"
 source = { editable = "../moda-anthropic" }
 dependencies = [
     { name = "opentelemetry-api" },
@@ -1377,7 +1377,7 @@ test = [
 
 [[package]]
 name = "moda-openai"
-version = "0.1.2"
+version = "0.1.3"
 source = { editable = "../moda-openai" }
 dependencies = [
     { name = "opentelemetry-api" },
