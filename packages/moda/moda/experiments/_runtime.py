@@ -254,7 +254,8 @@ def trace_environment(resource_attributes: Any = None) -> Optional[str]:
         from traceloop.sdk.tracing.tracing import TracerWrapper
 
         instance = getattr(TracerWrapper, "instance", None)
-        resource = getattr(instance, "_TracerWrapper__resource", None)
+        provider = getattr(instance, "_TracerWrapper__tracer_provider", None)
+        resource = getattr(provider, "resource", None)
         if resource is not None:
             value = resource.attributes.get(ENVIRONMENT_ATTRIBUTE)
             return str(value) if value else None

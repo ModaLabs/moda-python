@@ -883,3 +883,46 @@ def test_a_second_init_cannot_move_the_rules_away_from_the_spans(stub, first, se
     assert expected in done.stdout.splitlines()
     assert stub.requests
     assert {request["path"] for request in stub.requests} == {"/v1/rules?environment=staging&schemaVersion=1"}
+
+
+@pytest.mark.parametrize("entry", ["moda.init", "Moda.init"])
+@pytest.mark.parametrize("host_environment", ["staging", None])
+def test_rules_follow_a_preexisting_tracer_provider(stub, entry, host_environment):
+    call = (
+        'moda.init("test-key", endpoint=RULES_BASE, environment="production", **exporting)'
+        if entry == "moda.init"
+        else 'Moda.init(api_key="test-key", api_endpoint=RULES_BASE, '
+        'resource_attributes={"deployment.environment": "production"}, **exporting)'
+    )
+    script = """
+        import moda
+        from opentelemetry import trace
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from traceloop.sdk import Moda
+        from traceloop.sdk.decorators import workflow
+
+        attributes = HOST_ATTRIBUTES
+        trace.set_tracer_provider(TracerProvider(resource=Resource(attributes)))
+        exporter = InMemorySpanExporter()
+        exporting = dict(exporter=exporter, disable_batch=True)
+        CALL
+
+        @workflow(name="turn")
+        def turn():
+            return moda.decide("support-agent", conversation="c-1", default="v1", wait_for_rules=10).reason
+
+        print(turn())
+        print(exporter.get_finished_spans()[0].resource.attributes.get("deployment.environment"))
+        """.replace("CALL", call).replace("RULES_BASE", repr(stub.base)).replace(
+            "HOST_ATTRIBUTES", repr({"deployment.environment": host_environment} if host_environment else {})
+        )
+    done = run_script(script)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().splitlines()[-2:] == ["experiment", str(host_environment)]
+    expected = host_environment or "production"
+    assert stub.requests
+    assert {request["path"] for request in stub.requests} == {
+        f"/v1/rules?environment={expected}&schemaVersion=1"
+    }
