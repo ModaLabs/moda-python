@@ -55,6 +55,7 @@ class RulesStub:
         self.delay = 0.0
         self.redirect_to = None
         self.send_etag = True
+        self.cache_control = None  # e.g. "max-age=30"
         self.requests = []
         self.posts = []  # everything POSTed here: OTLP exports, model calls
         self.post_replies = {}  # path -> JSON to answer with
@@ -118,6 +119,8 @@ class RulesStub:
         if self.body is None and self.send_etag and handler.headers.get("If-None-Match") == self.etag:
             handler.send_response(304)
             handler.send_header("ETag", self.etag)
+            if self.cache_control:
+                handler.send_header("Cache-Control", self.cache_control)
             handler.end_headers()
             return
         body = self.body if self.body is not None else json.dumps(self.document).encode()
@@ -126,6 +129,8 @@ class RulesStub:
         handler.send_header("Content-Length", str(len(body)))
         if self.send_etag and self.body is None:
             handler.send_header("ETag", self.etag)
+        if self.cache_control:
+            handler.send_header("Cache-Control", self.cache_control)
         handler.end_headers()
         handler.wfile.write(body)
 

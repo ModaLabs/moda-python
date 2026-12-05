@@ -1,7 +1,9 @@
 """Downloads the experiment rules document and keeps it fresh.
 
-One `GET` at start, then a conditional `GET` (`If-None-Match`) every
-`refresh_interval` seconds on a daemon thread. A good document replaces the
+`GET /v1/rules?environment=...&schemaVersion=1` on the ingest origin, with the
+ingest API key: once at start, then a conditional request (`If-None-Match`)
+on a daemon thread, as often as the answer's `Cache-Control: max-age` says
+(`refresh_interval` seconds when it does not say). A good document replaces the
 current one in a single assignment. Anything else (no network, a timeout, an
 error status, a body that is not a rules document this SDK reads) leaves the
 last good document in place. Nothing here raises into the caller, and nothing
@@ -28,6 +30,10 @@ from moda.experiments._contract import SCHEMA_VERSION
 logger = logging.getLogger("moda.experiments")
 
 DEFAULT_REFRESH_INTERVAL = 30.0
+DEFAULT_ENVIRONMENT = "production"
+#: The server's `max-age` is followed within these bounds, in seconds.
+MIN_MAX_AGE = 1.0
+MAX_MAX_AGE = 3600.0
 DEFAULT_TIMEOUT = 5.0
 #: A rules document is kilobytes. Anything this large is not one.
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
@@ -127,11 +133,13 @@ class RulesClient:
         refresh_interval: Optional[float] = DEFAULT_REFRESH_INTERVAL,
         timeout: float = DEFAULT_TIMEOUT,
         initial: Optional[Dict[str, Any]] = None,
+        environment: Optional[str] = None,
     ) -> None:
         if url and urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
             logger.warning("Moda experiments: the rules URL must be http or https; not downloading rules")
             url = None
-        self.url = _with_schema_version(url) if url else None
+        self.url = _with_query(url, environment or DEFAULT_ENVIRONMENT) if url else None
+        self._max_age: Optional[float] = None
         self._headers = {str(name): str(value) for name, value in (headers or {}).items()}
         self._interval = float(refresh_interval) if refresh_interval else 0.0
         self._timeout = float(timeout)
@@ -250,8 +258,10 @@ class RulesClient:
 
     def _delay(self, ok: bool) -> float:
         if ok:
-            interval = self._interval
-            return interval * random.uniform(0.9, 1.1)
+            # The server says how long its answer is good for. Never earlier
+            # than that; a little later, so processes do not poll in step.
+            interval = self._max_age if self._max_age is not None else self._interval
+            return interval * random.uniform(1.0, 1.1)
         # 1s, 2s, 4s ... so a blip at start is over quickly and a long outage
         # is polled gently.
         ceiling = max(self._interval, MAX_BACKOFF)
@@ -271,12 +281,15 @@ class RulesClient:
                 with _opener().open(request, timeout=self._timeout) as response:
                     status = response.status
                     etag = response.headers.get("ETag")
+                    max_age = _max_age(response.headers.get("Cache-Control"))
                     body = response.read(MAX_DOCUMENT_BYTES + 1)
             except urllib.error.HTTPError as error:
                 if error.code == 304:
+                    self._max_age = _max_age(error.headers.get("Cache-Control")) if error.headers else None
                     return self._succeeded()
                 raise
             if status == 304:
+                self._max_age = max_age
                 return self._succeeded()
             if status != 200:
                 raise ValueError(f"status {status}")
@@ -285,9 +298,12 @@ class RulesClient:
             document = json.loads(body)
             if not usable_document(document):
                 raise ValueError(f"the response is not a schemaVersion {SCHEMA_VERSION} rules document")
-            # Swap only if nobody replaced the document while this request ran.
+            # A good answer always replaces what is held, whatever its version:
+            # the server decides what is current. Skip the swap only if somebody
+            # set the document by hand while this request ran.
             if self._loaded is loaded:
                 self._loaded = Loaded(document, etag)
+            self._max_age = max_age
             return self._succeeded()
         except Exception as error:
             self._failures += 1
@@ -348,13 +364,33 @@ def _describe(error: BaseException) -> str:
     return str(error) or type(error).__name__
 
 
-def _with_schema_version(url: str) -> str:
-    """Tell the endpoint which schema this SDK reads."""
+def _with_query(url: str, environment: str) -> str:
+    """Tell the endpoint which environment's rules to send and which schema this SDK reads."""
     parts = urllib.parse.urlsplit(url)
     query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-    if not any(name == "schemaVersion" for name, _ in query):
+    given = {name for name, _ in query}
+    if "environment" not in given:
+        query.append(("environment", environment))
+    if "schemaVersion" not in given:
         query.append(("schemaVersion", str(SCHEMA_VERSION)))
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+
+def _max_age(cache_control: Optional[str]) -> Optional[float]:
+    """Seconds from a `Cache-Control: max-age=N` header, within bounds, or None."""
+    if not cache_control:
+        return None
+    for directive in cache_control.split(","):
+        name, _, value = directive.strip().partition("=")
+        if name.strip().lower() == "max-age":
+            try:
+                seconds = float(value.strip().strip('"'))
+            except ValueError:
+                return None
+            if seconds != seconds:
+                return None
+            return min(MAX_MAX_AGE, max(MIN_MAX_AGE, seconds))
+    return None
 
 
 class _suppress_instrumentation:

@@ -221,9 +221,11 @@ d.probability  # 0.5: the chance of this option; set when reason is "experiment"
 A decision never raises, never waits on the network, and never changes what
 your agent does beyond serving the default.
 
-- **Rules download in the background** and are re-checked every 30 seconds.
-  `moda.init` does not wait for them; until they arrive, decisions return the
-  default with the reason `no_rules`.
+- **Rules download in the background** and are re-checked as often as Moda
+  says (every 30 seconds). `moda.init` does not wait for them; until they
+  arrive, decisions return the default with the reason `no_rules`.
+- **Rules are per environment.** `moda.init(key, environment="staging")` uses
+  staging's rules and marks the traces as staging; the default is production.
 - **If a refresh fails**, for any reason, the last good rules stay in use.
 - **To start from known rules**, pass a snapshot (a dict, or the path of a JSON
   file written at build time): `moda.init(key, rules="moda-rules.json")`. It is
@@ -344,7 +346,8 @@ moda.prompt(key, *, default=None, default_value=None, versions=None, experiment=
 moda.wait_for_rules(timeout=1.0) -> bool                # await moda.wait_for_rules_async(timeout)
 moda.refresh_rules() -> bool
 moda.set_rules(document) / moda.get_rules()
-moda.init(..., experiments=None, rules=None, rules_url=None, rules_refresh_interval=30.0, wait_for_rules=None)
+moda.init(..., environment=None, experiments=None, rules=None, rules_url=None, rules_refresh_interval=30.0,
+          wait_for_rules=None)
 ```
 
 See [Experiments](#experiments).

@@ -66,6 +66,7 @@ class _Runtime:
         self._endpoint: Optional[str] = None
         self._headers: Optional[Mapping[str, str]] = None
         self._rules_url: Optional[str] = None
+        self._environment: Optional[str] = None
         self._interval: Optional[float] = DEFAULT_REFRESH_INTERVAL
         self._static = Loaded(None)
         self._interest = False
@@ -83,6 +84,7 @@ class _Runtime:
         rules_url: Optional[str] = None,
         rules_refresh_interval: Optional[float] = DEFAULT_REFRESH_INTERVAL,
         wait_for_rules: Optional[float] = None,
+        environment: Optional[str] = None,
     ) -> None:
         """Called by `moda.init`. Never raises."""
         try:
@@ -96,6 +98,7 @@ class _Runtime:
                 self._endpoint = endpoint
                 self._headers = headers
                 self._rules_url = rules_url
+                self._environment = environment
                 self._interval = rules_refresh_interval
                 self._static = Loaded(load_document(rules))
                 start = experiments is True or (experiments is None and self._interest)
@@ -114,7 +117,7 @@ class _Runtime:
             self._client = None
             self._initialized = False
             self._enabled = None
-            self._api_key = self._endpoint = self._rules_url = None
+            self._api_key = self._endpoint = self._rules_url = self._environment = None
             self._headers = None
             self._interval = DEFAULT_REFRESH_INTERVAL
             self._static = Loaded(None)
@@ -165,7 +168,13 @@ class _Runtime:
                 url, headers = self._credentials()
                 if url is None and not self._initialized:
                     return None  # init has not run yet; try again on the next decision
-                client = RulesClient(url, headers, refresh_interval=self._interval, initial=self._static.document)
+                client = RulesClient(
+                    url,
+                    headers,
+                    refresh_interval=self._interval,
+                    initial=self._static.document,
+                    environment=self._environment,
+                )
                 client.start()
                 self._client = client
             return self._client

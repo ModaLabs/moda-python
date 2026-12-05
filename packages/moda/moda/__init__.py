@@ -82,6 +82,7 @@ def init(
     exporter: Any = None,
     debug: bool = False,
     *,
+    environment: str | None = None,
     experiments: bool | None = None,
     rules: RulesSource | None = None,
     rules_url: str | None = None,
@@ -97,6 +98,11 @@ def init(
         endpoint: Custom ingest endpoint. Defaults to Moda's ingest endpoint.
         exporter: Custom OpenTelemetry exporter (for testing/debugging).
         debug: Enable debug mode - disables batching, enables verbose logging.
+        environment: The deployment environment, such as "staging". Sent with
+            traces as the `deployment.environment` resource attribute, and
+            selects which environment's experiment rules are downloaded.
+            Defaults to `deployment.environment` in `resource_attributes` or
+            OTEL_RESOURCE_ATTRIBUTES, else "production".
         experiments: Whether to download experiment rules. True starts the
             download now, in the background. False never downloads (decisions
             use `rules` if given, else the defaults in code). By default the
@@ -107,8 +113,10 @@ def init(
             for a snapshot written at build time.
         rules_url: Where to download the rules. Defaults to `/v1/rules` on the
             ingest endpoint, or the MODA_RULES_URL env var.
-        rules_refresh_interval: Seconds between refreshes. None or 0 downloads
-            once and never refreshes, for scripts and serverless functions.
+        rules_refresh_interval: Seconds between refreshes when Moda's answer
+            does not say how long it is good for (it normally does). None or
+            0 downloads once and never refreshes, for scripts and serverless
+            functions.
         wait_for_rules: Seconds to block here until the first download has
             finished. By default init does not wait.
         **kwargs: Additional arguments passed to Moda.init()
@@ -130,6 +138,14 @@ def init(
 
     global _moda_instance
     _moda_instance = Moda()
+
+    # The environment the traces are attributed to is the one whose rules are used.
+    resource_attributes = kwargs.get("resource_attributes")
+    if environment is not None:
+        resource_attributes = dict(resource_attributes or {})
+        resource_attributes.setdefault(_ENVIRONMENT_ATTRIBUTE, environment)
+        kwargs["resource_attributes"] = resource_attributes
+    rules_environment = _environment_of(resource_attributes)
 
     # Only pass api_endpoint if explicitly provided (don't override default with None)
     init_kwargs = {
@@ -160,10 +176,28 @@ def init(
         rules_url=rules_url,
         rules_refresh_interval=rules_refresh_interval,
         wait_for_rules=wait_for_rules,
+        environment=rules_environment,
     )
 
     if debug:
         print("[Moda Debug] Initialization complete")
+
+
+_ENVIRONMENT_ATTRIBUTE = "deployment.environment"
+
+
+def _environment_of(resource_attributes: Any) -> str | None:
+    """The environment the traces carry: what ingest reads to attribute them."""
+    try:
+        value = (resource_attributes or {}).get(_ENVIRONMENT_ATTRIBUTE)
+        if not value:
+            for pair in (os.getenv("OTEL_RESOURCE_ATTRIBUTES") or "").split(","):
+                name, _, candidate = pair.partition("=")
+                if name.strip() == _ENVIRONMENT_ATTRIBUTE and candidate.strip():
+                    value = candidate.strip()
+        return str(value) if value else None
+    except Exception:
+        return None
 
 
 def _rules_headers(headers: Any) -> dict[str, str] | None:

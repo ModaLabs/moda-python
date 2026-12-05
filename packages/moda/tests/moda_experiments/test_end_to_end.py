@@ -105,7 +105,7 @@ def test_a_sample_agent_run_exports_the_exposures_over_otlp(stub, capsys):
     assert done.returncode == 0, done.stderr
 
     # The rules were downloaded with the API key the SDK already has.
-    assert stub.requests[0]["path"] == "/v1/rules?schemaVersion=1"
+    assert stub.requests[0]["path"] == "/v1/rules?environment=production&schemaVersion=1"
     assert stub.requests[0]["headers"]["Authorization"] == "Bearer test-key"
     # The traces went out with the same key, as before.
     trace_posts = [post for post in stub.posts if post["path"] == "/v1/traces"]

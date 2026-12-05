@@ -59,7 +59,7 @@ def test_downloads_the_rules_with_the_api_key_and_the_schema_it_reads(stub, exam
     assert client.document == example_rules
 
     request = stub.requests[0]
-    assert request["path"] == "/v1/rules?schemaVersion=1"
+    assert request["path"] == "/v1/rules?environment=production&schemaVersion=1"
     assert request["headers"]["Authorization"] == "Bearer test-key"
     assert request["headers"]["Accept"] == "application/json"
     assert "If-None-Match" not in request["headers"]
@@ -151,6 +151,8 @@ def test_stop_ends_the_refreshing_and_keeps_the_document(stub, example_rules):
         pytest.param(lambda stub: setattr(stub, "status", 500), id="server error"),
         pytest.param(lambda stub: setattr(stub, "status", 401), id="key rejected"),
         pytest.param(lambda stub: setattr(stub, "status", 404), id="no such route"),
+        pytest.param(lambda stub: setattr(stub, "status", 429), id="rate limited"),
+        pytest.param(lambda stub: setattr(stub, "status", 503), id="unavailable"),
         pytest.param(lambda stub: setattr(stub, "body", b"<html>bad gateway</html>"), id="not JSON"),
         pytest.param(lambda stub: setattr(stub, "body", b'["not", "a", "document"]'), id="not an object"),
         pytest.param(lambda stub: setattr(stub, "body", b'{"schemaVersion": 1, "version": 9}'), id="no experiments"),
@@ -241,7 +243,7 @@ def test_failures_back_off(stub):
     assert 1.8 <= delays[1] <= 2.2
     assert 3.6 <= delays[2] <= 4.4
     assert delays[4] <= 330  # capped at five minutes
-    assert 27 <= client._delay(True) <= 33
+    assert 30 <= client._delay(True) <= 33  # never earlier than the interval
 
 
 # ------------------------------------------------------ rules passed in directly
@@ -365,7 +367,7 @@ def test_no_api_key_means_no_download_and_the_defaults(stub):
 def test_custom_headers_and_a_custom_rules_url_are_used(stub):
     runtime.configure(headers={"X-Tenant": "acme"}, rules_url=f"{stub.base}/custom/rules?env=staging", experiments=True)
     assert wait_for_rules(5)
-    assert stub.requests[0]["path"] == "/custom/rules?env=staging&schemaVersion=1"
+    assert stub.requests[0]["path"] == "/custom/rules?env=staging&environment=production&schemaVersion=1"
     assert stub.requests[0]["headers"]["X-Tenant"] == "acme"
 
 
@@ -373,7 +375,7 @@ def test_the_rules_url_can_come_from_the_environment(stub, monkeypatch):
     monkeypatch.setenv("MODA_RULES_URL", f"{stub.base}/from-env")
     runtime.configure(api_key="test-key", endpoint="grpc://collector:4317", experiments=True)
     assert wait_for_rules(5)
-    assert stub.requests[0]["path"] == "/from-env?schemaVersion=1"
+    assert stub.requests[0]["path"] == "/from-env?environment=production&schemaVersion=1"
 
 
 # ------------------------------------------------- short-lived processes
@@ -585,7 +587,7 @@ def test_moda_init_downloads_with_the_key_and_endpoint_it_was_given(stub):
     assert done.returncode == 0, done.stderr
     result = json.loads(done.stdout.strip().splitlines()[-1])
     assert stub.requests[0]["headers"]["Authorization"] == "Bearer key-from-init"
-    assert stub.requests[0]["path"] == "/v1/rules?schemaVersion=1"
+    assert stub.requests[0]["path"] == "/v1/rules?environment=production&schemaVersion=1"
     assert result["exposures"] == [
         {
             "key": "support-agent",
@@ -614,3 +616,99 @@ def test_moda_init_alone_makes_no_rules_request(stub):
     )
     assert done.returncode == 0, done.stderr
     assert stub.requests == []
+
+
+# ------------------------------------------------ the endpoint as specified
+#
+# `GET /v1/rules?environment=<env>&schemaVersion=1` on the ingest origin, with
+# the ingest API key (wire contract, section 6).
+
+
+def test_polls_as_often_as_the_answer_says(stub):
+    """`Cache-Control: max-age` sets the wait, on a 200 and on a 304; the
+    configured interval is only for an answer that does not say."""
+    stub.cache_control = "public, max-age=300"
+    client = client_for(stub, refresh_interval=0.03)
+    assert client.refresh() is True
+    assert 300 <= client._delay(True) <= 330
+
+    stub.cache_control = "max-age=30"
+    assert client.refresh() is True  # a 304
+    assert stub.requests[-1]["headers"]["If-None-Match"] == '"v412"'
+    assert 30 <= client._delay(True) <= 33
+
+    stub.cache_control = None
+    assert client.refresh() is True
+    assert client._delay(True) < 1
+
+
+@pytest.mark.parametrize(
+    "header, seconds",
+    [("max-age=0", 1), ("max-age=999999", 3600), ("max-age=soon", None), ("no-store", None), ("", None)],
+)
+def test_a_strange_max_age_cannot_make_the_sdk_spin_or_stall(stub, header, seconds):
+    stub.cache_control = header or None
+    client = client_for(stub, refresh_interval=30)
+    assert client.refresh() is True
+    low, high = (seconds, seconds * 1.1) if seconds else (30, 33)
+    assert low <= client._delay(True) <= high
+
+
+def test_a_good_answer_replaces_the_rules_even_with_a_lower_version(stub, example_rules):
+    """The server decides what is current: versions are not compared."""
+    stub.document = newer(example_rules, 500)
+    client = client_for(stub)
+    assert client.refresh() is True
+    stub.document = newer(example_rules, 7)  # a rollback, or another store
+    assert client.refresh() is True
+    assert client.document["version"] == 7
+
+
+def test_a_tenant_with_no_experiments_gets_an_empty_document_not_an_error(stub):
+    stub.document = {"schemaVersion": 1, "version": 0, "experiments": {}}
+    configure(stub, experiments=True)
+    assert wait_for_rules(5) is True
+    decision = moda.decide(KEY, conversation="c-1", default="v1")
+    assert (decision.reason, decision.option, decision.rules_version) == ("default", "v1", 0)
+
+
+def test_the_environment_sent_is_the_one_the_traces_carry(stub):
+    runtime.configure(api_key="k", endpoint=stub.base, experiments=True, environment="staging")
+    assert wait_for_rules(5)
+    assert stub.requests[0]["path"] == "/v1/rules?environment=staging&schemaVersion=1"
+
+
+def test_moda_init_takes_the_environment_from_where_the_traces_get_it(stub):
+    script = """
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from traceloop.sdk.decorators import workflow
+
+        exporter = InMemorySpanExporter()
+        moda.init("test-key", endpoint=RULES_BASE, exporter=exporter, disable_batch=True, wait_for_rules=10, ARGUMENT)
+
+        @workflow(name="turn")
+        def turn():
+            pass
+
+        turn()
+        print(exporter.get_finished_spans()[0].resource.attributes.get("deployment.environment"))
+        """.replace("RULES_BASE", repr(stub.base))
+
+    def run(argument, **env):
+        stub.requests.clear()
+        done = run_script(script.replace("ARGUMENT", argument), **env)
+        assert done.returncode == 0, done.stderr
+        return stub.requests[0]["path"], done.stdout.strip().splitlines()[-1]
+
+    assert run('environment="staging"') == ("/v1/rules?environment=staging&schemaVersion=1", "staging")
+    assert run('resource_attributes={"deployment.environment": "canary"}') == (
+        "/v1/rules?environment=canary&schemaVersion=1",
+        "canary",
+    )
+    assert run("experiments=True", OTEL_RESOURCE_ATTRIBUTES="team=a,deployment.environment=qa") == (
+        "/v1/rules?environment=qa&schemaVersion=1",
+        "qa",
+    )
+    # Nothing said: the rules are production's, and the traces are as before.
+    assert run("experiments=True") == ("/v1/rules?environment=production&schemaVersion=1", "None")
