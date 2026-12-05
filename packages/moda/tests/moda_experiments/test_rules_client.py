@@ -239,11 +239,38 @@ def test_failures_back_off(stub):
     for failures in (1, 2, 3, 4, 20):
         client._failures = failures
         delays.append(client._delay(False))
-    assert 0.9 <= delays[0] <= 1.1
-    assert 1.8 <= delays[1] <= 2.2
-    assert 3.6 <= delays[2] <= 4.4
-    assert delays[4] <= 330  # capped at five minutes
+    assert 30 <= delays[0] <= 33  # at least the last interval
+    assert 60 <= delays[1] <= 66
+    assert 120 <= delays[2] <= 132
+    assert 300 <= delays[4] <= 330  # capped at five minutes
     assert 30 <= client._delay(True) <= 33  # never earlier than the interval
+
+
+@pytest.mark.parametrize(
+    "status, retry_after, at_least",
+    [
+        (503, "30", 30),
+        (429, "120", 120),
+        (503, None, 10),  # the last interval, here max-age=10
+        (401, None, 300),
+        (404, None, 300),  # this deployment has no rules endpoint yet
+        (500, "soon", 10),
+        (429, "999999", 3600),
+    ],
+)
+def test_after_an_error_the_sdk_waits_as_the_endpoint_asks(stub, example_rules, status, retry_after, at_least):
+    stub.cache_control = "max-age=10"
+    client = client_for(stub)
+    assert client.refresh() is True
+
+    stub.status, stub.retry_after = status, retry_after
+    assert client.refresh() is False
+    assert at_least <= client._delay(False) <= at_least * 1.1
+    assert client.document == example_rules  # and the rules held stay in use throughout
+
+    stub.status = 200
+    assert client.refresh() is True
+    assert 10 <= client._delay(True) <= 11
 
 
 # ------------------------------------------------------ rules passed in directly
@@ -637,14 +664,21 @@ def test_polls_as_often_as_the_answer_says(stub):
     assert stub.requests[-1]["headers"]["If-None-Match"] == '"v412"'
     assert 30 <= client._delay(True) <= 33
 
-    stub.cache_control = None
+    stub.cache_control = None  # the answer does not say: the configured interval
     assert client.refresh() is True
     assert client._delay(True) < 1
 
 
 @pytest.mark.parametrize(
     "header, seconds",
-    [("max-age=0", 1), ("max-age=999999", 3600), ("max-age=soon", None), ("no-store", None), ("", None)],
+    [
+        ("max-age=0", 10),  # never less than ten seconds
+        ("max-age=3", 10),
+        ("max-age=999999", 3600),
+        ("max-age=soon", None),
+        ("no-store", None),
+        ("", None),
+    ],
 )
 def test_a_strange_max_age_cannot_make_the_sdk_spin_or_stall(stub, header, seconds):
     stub.cache_control = header or None

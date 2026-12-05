@@ -226,10 +226,12 @@ your agent does beyond serving the default.
   arrive, decisions return the default with the reason `no_rules`.
 - **Rules are per environment.** `moda.init(key, environment="staging")` uses
   staging's rules and marks the traces as staging; the default is production.
-- **If a refresh fails**, for any reason, the last good rules stay in use.
-- **To start from known rules**, pass a snapshot (a dict, or the path of a JSON
-  file written at build time): `moda.init(key, rules="moda-rules.json")`. It is
-  used until downloaded rules replace it.
+- **If a refresh fails**, for any reason, the last good rules stay in use, and
+  the SDK asks again later (after five minutes if the key was rejected).
+- **To start from known rules**, pass a snapshot: a dict, or the path of the
+  file `moda experiments pull` writes at build time,
+  `moda.init(key, rules=".moda/experiments.rules.production.json")`. It is used
+  until downloaded rules replace it.
 - **To wait for the first download**, pass `wait_for_rules=2.0` (seconds) to
   `moda.init`, or call `moda.wait_for_rules(timeout=0.5)`
   (`await moda.wait_for_rules_async(...)` in asyncio code).

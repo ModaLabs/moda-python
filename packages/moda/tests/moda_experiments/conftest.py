@@ -56,6 +56,7 @@ class RulesStub:
         self.redirect_to = None
         self.send_etag = True
         self.cache_control = None  # e.g. "max-age=30"
+        self.retry_after = None  # sent with an error status
         self.requests = []
         self.posts = []  # everything POSTed here: OTLP exports, model calls
         self.post_replies = {}  # path -> JSON to answer with
@@ -113,6 +114,8 @@ class RulesStub:
             return
         if self.status != 200:
             handler.send_response(self.status)
+            if self.retry_after:
+                handler.send_header("Retry-After", self.retry_after)
             handler.send_header("Content-Length", "0")
             handler.end_headers()
             return

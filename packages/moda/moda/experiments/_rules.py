@@ -31,9 +31,12 @@ logger = logging.getLogger("moda.experiments")
 
 DEFAULT_REFRESH_INTERVAL = 30.0
 DEFAULT_ENVIRONMENT = "production"
-#: The server's `max-age` is followed within these bounds, in seconds.
-MIN_MAX_AGE = 1.0
+#: The server's `max-age` and `Retry-After` are followed within these bounds, in seconds.
+MIN_MAX_AGE = 10.0
 MAX_MAX_AGE = 3600.0
+#: After a rejected key (401) or a deployment with no rules endpoint (404),
+#: ask again no sooner than this.
+SLOW_RETRY = 300.0
 DEFAULT_TIMEOUT = 5.0
 #: A rules document is kilobytes. Anything this large is not one.
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
@@ -140,6 +143,8 @@ class RulesClient:
             url = None
         self.url = _with_query(url, environment or DEFAULT_ENVIRONMENT) if url else None
         self._max_age: Optional[float] = None
+        self._retry_after: Optional[float] = None
+        self._status: Optional[int] = None
         self._headers = {str(name): str(value) for name, value in (headers or {}).items()}
         self._interval = float(refresh_interval) if refresh_interval else 0.0
         self._timeout = float(timeout)
@@ -257,20 +262,29 @@ class RulesClient:
             return
 
     def _delay(self, ok: bool) -> float:
-        if ok:
-            # The server says how long its answer is good for. Never earlier
-            # than that; a little later, so processes do not poll in step.
-            interval = self._max_age if self._max_age is not None else self._interval
-            return interval * random.uniform(1.0, 1.1)
-        # 1s, 2s, 4s ... so a blip at start is over quickly and a long outage
-        # is polled gently.
-        ceiling = max(self._interval, MAX_BACKOFF)
-        backoff: float = min(ceiling, 2.0 ** min(self._failures - 1, 16))
-        return backoff * random.uniform(0.9, 1.1)
+        """Seconds until the next request (the wire contract's rule 5).
+
+        After a good answer: its `max-age`, or the configured interval when it
+        does not say. After a failure: at least that same interval, doubling
+        with each failure in a row up to five minutes, at least `Retry-After`
+        when the answer carried one, and at least five minutes after a 401 or
+        a 404. Never earlier; up to a tenth later, so a fleet started together
+        does not ask together.
+        """
+        interval = self._max_age if self._max_age is not None else (self._interval or DEFAULT_REFRESH_INTERVAL)
+        if not ok:
+            ceiling = max(interval, MAX_BACKOFF)
+            interval = min(ceiling, interval * 2.0 ** min(max(self._failures - 1, 0), 16))
+            if self._retry_after is not None:
+                interval = max(interval, self._retry_after)
+            if self._status in (401, 404):
+                interval = max(interval, SLOW_RETRY)
+        return interval * random.uniform(1.0, 1.1)
 
     def _fetch(self) -> bool:
         """One request. True when the rules are now known to be current."""
         loaded = self._loaded
+        self._retry_after = self._status = None
         try:
             headers = dict(self._headers)
             headers.setdefault("Accept", "application/json")
@@ -287,6 +301,8 @@ class RulesClient:
                 if error.code == 304:
                     self._max_age = _max_age(error.headers.get("Cache-Control")) if error.headers else None
                     return self._succeeded()
+                self._status = error.code
+                self._retry_after = _seconds(error.headers.get("Retry-After")) if error.headers else None
                 raise
             if status == 304:
                 self._max_age = max_age
@@ -376,20 +392,27 @@ def _with_query(url: str, environment: str) -> str:
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
-def _max_age(cache_control: Optional[str]) -> Optional[float]:
-    """Seconds from a `Cache-Control: max-age=N` header, within bounds, or None."""
-    if not cache_control:
+def _seconds(value: Optional[str]) -> Optional[float]:
+    """A number of seconds from a header, within bounds, or None when it is not one."""
+    try:
+        seconds = float((value or "").strip().strip('"'))
+    except ValueError:
         return None
-    for directive in cache_control.split(","):
+    if seconds != seconds or seconds < 0:
+        return None
+    return min(MAX_MAX_AGE, seconds)
+
+
+def _max_age(cache_control: Optional[str]) -> Optional[float]:
+    """The poll interval from a `Cache-Control: max-age=N` header, or None.
+
+    Never less than ten seconds, whatever the header says.
+    """
+    for directive in (cache_control or "").split(","):
         name, _, value = directive.strip().partition("=")
         if name.strip().lower() == "max-age":
-            try:
-                seconds = float(value.strip().strip('"'))
-            except ValueError:
-                return None
-            if seconds != seconds:
-                return None
-            return min(MAX_MAX_AGE, max(MIN_MAX_AGE, seconds))
+            seconds = _seconds(value)
+            return None if seconds is None else max(MIN_MAX_AGE, seconds)
     return None
 
 
