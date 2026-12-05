@@ -150,6 +150,9 @@ class _Runtime:
                 api_key, endpoint = client.api_key, client.api_endpoint
             except Exception:
                 return None, None
+            # The rules must be those of the environment the traces carry,
+            # here too: `configure` never ran to say which.
+            self._environment = _trace_environment()
         url = self._rules_url or os.getenv("MODA_RULES_URL") or rules_url_for(endpoint)
         if headers:
             return url, headers
@@ -213,6 +216,37 @@ class _Runtime:
         client = self._client
         if client is not None:
             client.stop()
+
+
+ENVIRONMENT_ATTRIBUTE = "deployment.environment"
+
+
+def environment_of(resource_attributes: Any) -> Optional[str]:
+    """The environment the traces carry: what ingest reads to attribute them.
+
+    `deployment.environment` in the resource attributes given to init, else in
+    OTEL_RESOURCE_ATTRIBUTES. None when neither names one.
+    """
+    try:
+        value = (resource_attributes or {}).get(ENVIRONMENT_ATTRIBUTE)
+        if not value:
+            for pair in (os.getenv("OTEL_RESOURCE_ATTRIBUTES") or "").split(","):
+                name, _, candidate = pair.partition("=")
+                if name.strip() == ENVIRONMENT_ATTRIBUTE and candidate.strip():
+                    value = candidate.strip()
+        return str(value) if value else None
+    except Exception:
+        return None
+
+
+def _trace_environment() -> Optional[str]:
+    """The environment of an SDK that was initialized with `Moda.init` directly."""
+    try:
+        from traceloop.sdk.tracing.tracing import TracerWrapper
+
+        return environment_of(TracerWrapper.resource_attributes)
+    except Exception:
+        return environment_of(None)
 
 
 runtime = _Runtime()

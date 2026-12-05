@@ -746,3 +746,43 @@ def test_moda_init_takes_the_environment_from_where_the_traces_get_it(stub):
     )
     # Nothing said: the rules are production's, and the traces are as before.
     assert run("experiments=True") == ("/v1/rules?environment=production&schemaVersion=1", "None")
+
+
+def test_moda_init_called_directly_takes_the_environment_from_the_traces_too(stub):
+    """`Moda.init` (the class, not `moda.init`) is a supported way in. The
+    rules it downloads are those of the environment its traces carry."""
+    script = """
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from traceloop.sdk import Moda
+        from traceloop.sdk.decorators import workflow
+
+        exporter = InMemorySpanExporter()
+        Moda.init(api_key="test-key", api_endpoint=RULES_BASE, exporter=exporter, disable_batch=True ARGUMENT)
+
+        @workflow(name="turn")
+        def turn():
+            return moda.decide("support-agent", conversation="c-1", default="v1", wait_for_rules=10).reason
+
+        print(turn())
+        print(exporter.get_finished_spans()[0].resource.attributes.get("deployment.environment"))
+        """.replace("RULES_BASE", repr(stub.base))
+
+    def run(argument, **env):
+        stub.requests.clear()
+        done = run_script(script.replace("ARGUMENT", argument), **env)
+        assert done.returncode == 0, done.stderr
+        reason, environment = done.stdout.strip().splitlines()[-2:]
+        assert reason == "experiment"
+        return stub.requests[0]["path"], environment
+
+    assert run(', resource_attributes={"deployment.environment": "staging"}') == (
+        "/v1/rules?environment=staging&schemaVersion=1",
+        "staging",
+    )
+    assert run("", OTEL_RESOURCE_ATTRIBUTES="team=a,deployment.environment=qa") == (
+        "/v1/rules?environment=qa&schemaVersion=1",
+        "qa",
+    )
+    assert run("") == ("/v1/rules?environment=production&schemaVersion=1", "None")
+

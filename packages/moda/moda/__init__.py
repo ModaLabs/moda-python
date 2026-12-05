@@ -65,6 +65,7 @@ from moda.experiments import (
 )
 from moda.experiments._rules import RulesSource
 from moda.experiments._runtime import runtime as _experiments_runtime
+from moda.experiments._runtime import environment_of as _experiments_environment_of
 
 # Module-level instance for convenience
 _moda_instance: Moda | None = None
@@ -188,16 +189,7 @@ _ENVIRONMENT_ATTRIBUTE = "deployment.environment"
 
 def _environment_of(resource_attributes: Any) -> str | None:
     """The environment the traces carry: what ingest reads to attribute them."""
-    try:
-        value = (resource_attributes or {}).get(_ENVIRONMENT_ATTRIBUTE)
-        if not value:
-            for pair in (os.getenv("OTEL_RESOURCE_ATTRIBUTES") or "").split(","):
-                name, _, candidate = pair.partition("=")
-                if name.strip() == _ENVIRONMENT_ATTRIBUTE and candidate.strip():
-                    value = candidate.strip()
-        return str(value) if value else None
-    except Exception:
-        return None
+    return _experiments_environment_of(resource_attributes)
 
 
 def _rules_headers(headers: Any) -> dict[str, str] | None:
