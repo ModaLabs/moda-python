@@ -772,3 +772,39 @@ async def test_no_interference_with_existing_tracer_provider():
         assert sentry_exporter.get_finished_spans()[0].attributes.get("gen_ai.system") == "Anthropic"
     finally:
         instr.uninstrument()
+
+
+async def test_experiment_decisions_are_stamped_on_the_agent_span(instrumentor, span_exporter):
+    """With the Moda SDK installed, decisions made for the conversation
+    (moda.decide) are written on the agent span as `moda.exposures`, next to
+    the conversation ID, on a tracer provider that has no Moda span processor."""
+    exposures = pytest.importorskip("traceloop.sdk.exposures")
+    context = pytest.importorskip("traceloop.sdk.context")
+    import json
+
+    client = _make_client([
+        StreamEvent("message_start", input_tokens=1),
+        AssistantMessage(text_blocks=1),
+        ResultMessage(),
+    ])
+    exposure = {"key": "support-agent", "option": "v2", "unit": "conversation", "unit_id": "c_1"}
+    try:
+        with context.set_conversation_id("c_1"):
+            exposures.record_exposure(exposure)
+            await client.query("Hello")
+            async for _ in client.receive_response():
+                pass
+    finally:
+        exposures.clear_exposures()
+
+    span = span_exporter.get_finished_spans()[0]
+    assert span.attributes["moda.conversation_id"] == "c_1"
+    assert json.loads(span.attributes["moda.exposures"]) == [exposure]
+
+
+async def test_no_exposures_attribute_without_a_decision(instrumentor, span_exporter):
+    client = _make_client([StreamEvent("message_start", input_tokens=1), ResultMessage()])
+    await client.query("Hello")
+    async for _ in client.receive_response():
+        pass
+    assert "moda.exposures" not in span_exporter.get_finished_spans()[0].attributes

@@ -222,6 +222,15 @@ async def aset_input_attributes(span, kwargs):
         # Moda SDK not installed, skip conversation tracking
         pass
 
+    # Moda experiment decisions made for this conversation (moda.decide)
+    try:
+        from traceloop.sdk.exposures import stamp_exposures
+
+        stamp_exposures(span)
+    except ImportError:
+        # Moda SDK not installed, or one without experiments
+        pass
+
 
 async def _aset_span_completions(span, response):
     if not should_send_prompts():

@@ -163,7 +163,17 @@ def _capture_conversation_ids() -> dict[str, Optional[str]]:
         from traceloop.sdk.conversation import get_conversation_id, get_user_id
     except ImportError:  # Moda SDK not installed
         return {}
-    return {"conversation_id": get_conversation_id(), "user_id": get_user_id()}
+    ids = {"conversation_id": get_conversation_id(), "user_id": get_user_id()}
+    try:
+        # Experiment decisions made so far (moda.decide), as the span attribute
+        # value. Captured with the IDs because the span is created later, and
+        # possibly in another context.
+        from traceloop.sdk.exposures import exposures_attribute
+
+        ids["exposures"] = exposures_attribute()
+    except ImportError:  # a Moda SDK without experiments
+        pass
+    return ids
 
 
 class TracedData(pydantic.BaseModel):
@@ -291,6 +301,9 @@ def _set_conversation_attributes(traced_response: TracedData, span: Span) -> Non
     user_id = traced_response.conversation_ids.get("user_id")
     if user_id:
         _set_span_attribute(span, "moda.user_id", user_id)
+    exposures = traced_response.conversation_ids.get("exposures")
+    if exposures:
+        _set_span_attribute(span, "moda.exposures", exposures)
 
 
 def set_data_attributes(traced_response: TracedData, span: Span):

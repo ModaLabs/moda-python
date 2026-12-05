@@ -1,0 +1,616 @@
+"""Downloading and refreshing the rules, against a stub rules server.
+
+What is being protected: Moda being unreachable, slow or wrong must never
+change what the customer's code does beyond serving the last good rules, and
+then the default written in code.
+"""
+
+import asyncio
+import copy
+import json
+import logging
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+
+import pytest
+
+import moda
+from moda.experiments import get_rules, refresh_rules, set_rules, wait_for_rules, wait_for_rules_async
+from moda.experiments._rules import RulesClient, load_document, rules_url_for
+from moda.experiments._runtime import runtime
+
+from .conftest import wait_until
+
+KEY = "support-agent"  # split by conversation, everyone in traffic
+
+
+def newer(document, version):
+    """The same rules, republished: `v1` now gets everything."""
+    document = copy.deepcopy(document)
+    document["version"] = version
+    experiment = document["experiments"][KEY]
+    experiment["policy"] = {"kind": "weights", "epoch": 15, "split": [{"option": "v1", "size": 10000}]}
+    return document
+
+
+@pytest.fixture
+def quick_retries(monkeypatch):
+    """Retry after a failure at once, so a test does not sit out the backoff.
+    The backoff itself is checked in `test_failures_back_off`."""
+    monkeypatch.setattr(RulesClient, "_delay", lambda self, ok: 0.03)
+
+
+def client_for(stub, **options):
+    options.setdefault("refresh_interval", 0.03)
+    return RulesClient(stub.url, {"Authorization": "Bearer test-key"}, **options)
+
+
+# ------------------------------------------------------------ the first fetch
+
+
+def test_downloads_the_rules_with_the_api_key_and_the_schema_it_reads(stub, example_rules):
+    client = client_for(stub)
+    client.start()
+    assert client.wait(5) is True
+    assert client.document == example_rules
+
+    request = stub.requests[0]
+    assert request["path"] == "/v1/rules?schemaVersion=1"
+    assert request["headers"]["Authorization"] == "Bearer test-key"
+    assert request["headers"]["Accept"] == "application/json"
+    assert "If-None-Match" not in request["headers"]
+    client.stop()
+
+
+def test_start_does_not_wait_for_a_slow_server(stub):
+    stub.delay = 0.5
+    client = client_for(stub)
+
+    started = time.monotonic()
+    client.start()
+    assert client.document is None
+    assert client.wait(0.05) is False
+    assert time.monotonic() - started < 0.3
+
+    assert client.wait(5) is True  # and the rules arrive when the server answers
+    client.stop()
+
+
+def test_the_rules_url_comes_from_the_traces_endpoint():
+    assert rules_url_for("https://moda-ingest.modas.workers.dev/v1/traces") == "https://moda-ingest.modas.workers.dev/v1/rules"
+    assert rules_url_for("https://ingest.example.com/") == "https://ingest.example.com/v1/rules"
+    assert rules_url_for("http://localhost:8787/prefix/v1/traces") == "http://localhost:8787/prefix/v1/rules"
+    assert rules_url_for("grpc://collector:4317") is None
+    assert rules_url_for("collector:4317") is None
+    assert rules_url_for(None) is None
+
+
+# ------------------------------------------------------------------- refresh
+
+
+def test_refreshes_with_a_conditional_request_and_swaps_in_a_new_version(stub, example_rules):
+    client = client_for(stub)
+    client.start()
+    assert client.wait(5)
+    first = client.document
+
+    # Unchanged: the server answers 304 and the very same document stays.
+    wait_until(lambda: len(stub.requests) >= 3)
+    assert stub.requests[1]["headers"]["If-None-Match"] == '"v412"'
+    assert client.document is first
+
+    # Republished: the next refresh swaps it in.
+    stub.document = newer(example_rules, 413)
+    wait_until(lambda: client.document["version"] == 413)
+    wait_until(lambda: stub.requests[-1]["headers"].get("If-None-Match") == '"v413"')
+    client.stop()
+
+
+def test_without_an_etag_every_refresh_downloads_the_document_again(stub, example_rules):
+    stub.send_etag = False
+    client = client_for(stub)
+    client.start()
+    assert client.wait(5)
+    stub.document = newer(example_rules, 413)
+    wait_until(lambda: client.document["version"] == 413)
+    assert all("If-None-Match" not in request["headers"] for request in stub.requests)
+    client.stop()
+
+
+def test_fetch_once_never_refreshes(stub):
+    client = client_for(stub, refresh_interval=None)
+    client.start()
+    assert client.wait(5)
+    time.sleep(0.15)
+    assert len(stub.requests) == 1
+    client.stop()
+
+
+def test_stop_ends_the_refreshing_and_keeps_the_document(stub, example_rules):
+    client = client_for(stub)
+    client.start()
+    assert client.wait(5)
+    client.stop()
+    time.sleep(0.1)
+    seen = len(stub.requests)
+    time.sleep(0.15)
+    assert len(stub.requests) == seen
+    assert client.document == example_rules
+
+
+# ------------------------------------------------------------------- failure
+
+
+@pytest.mark.parametrize(
+    "break_it",
+    [
+        pytest.param(lambda stub: setattr(stub, "status", 500), id="server error"),
+        pytest.param(lambda stub: setattr(stub, "status", 401), id="key rejected"),
+        pytest.param(lambda stub: setattr(stub, "status", 404), id="no such route"),
+        pytest.param(lambda stub: setattr(stub, "body", b"<html>bad gateway</html>"), id="not JSON"),
+        pytest.param(lambda stub: setattr(stub, "body", b'["not", "a", "document"]'), id="not an object"),
+        pytest.param(lambda stub: setattr(stub, "body", b'{"schemaVersion": 1, "version": 9}'), id="no experiments"),
+        pytest.param(
+            lambda stub: setattr(stub, "body", b'{"schemaVersion": 2, "version": 9, "experiments": {}}'),
+            id="a schema this SDK does not read",
+        ),
+        pytest.param(lambda stub: setattr(stub, "body", b""), id="empty body"),
+        pytest.param(lambda stub: setattr(stub, "redirect_to", "http://127.0.0.1:9/elsewhere"), id="redirect"),
+    ],
+)
+def test_a_bad_answer_keeps_the_last_good_rules(stub, example_rules, break_it, quick_retries):
+    client = client_for(stub)
+    client.start()
+    assert client.wait(5)
+
+    break_it(stub)
+    seen = len(stub.requests)
+    wait_until(lambda: len(stub.requests) >= seen + 2)
+    assert client.document == example_rules
+
+    # And when Moda is well again, the next version is picked up.
+    stub.status, stub.body, stub.redirect_to = 200, None, None
+    stub.document = newer(example_rules, 413)
+    wait_until(lambda: client.document["version"] == 413)
+    client.stop()
+
+
+@pytest.mark.parametrize("status", [500, 401])
+def test_a_bad_first_answer_means_no_rules_and_nothing_raised(stub, status):
+    stub.status = status
+    client = client_for(stub)
+    client.start()
+    assert client.wait(5) is False
+    assert client.document is None
+    client.stop()
+
+
+def test_offline_means_no_rules_and_nothing_raised(caplog):
+    client = RulesClient("http://127.0.0.1:9/v1/rules", {"Authorization": "Bearer k"}, refresh_interval=0.03)
+    with caplog.at_level(logging.DEBUG, logger="moda.experiments"):
+        client.start()
+        assert client.wait(5) is False
+    assert client.document is None
+    assert client.refresh() is False
+    # Said once at warning level, not on every attempt.
+    assert len([record for record in caplog.records if record.levelno == logging.WARNING]) == 1
+    client.stop()
+
+
+def test_offline_with_a_snapshot_uses_the_snapshot(example_rules):
+    client = RulesClient("http://127.0.0.1:9/v1/rules", {}, refresh_interval=0.03, initial=example_rules)
+    client.start()
+    assert client.wait(0.01) is True  # no waiting when there is something to decide with
+    assert client.document == example_rules
+    client.stop()
+
+
+def test_a_redirect_is_not_followed_with_the_api_key(stub):
+    elsewhere = type(stub)()
+    try:
+        stub.redirect_to = elsewhere.url
+        client = client_for(stub)
+        client.start()
+        assert client.wait(5) is False
+        assert elsewhere.requests == []
+        client.stop()
+    finally:
+        elsewhere.close()
+
+
+def test_a_rules_url_that_is_not_http_is_not_fetched(tmp_path):
+    secret = tmp_path / "rules.json"
+    secret.write_text("{}")
+    client = RulesClient(secret.as_uri(), {})
+    client.start()
+    assert client.url is None
+    assert client.wait(0.05) is False
+
+
+def test_failures_back_off(stub):
+    client = client_for(stub, refresh_interval=30)
+    delays = []
+    for failures in (1, 2, 3, 4, 20):
+        client._failures = failures
+        delays.append(client._delay(False))
+    assert 0.9 <= delays[0] <= 1.1
+    assert 1.8 <= delays[1] <= 2.2
+    assert 3.6 <= delays[2] <= 4.4
+    assert delays[4] <= 330  # capped at five minutes
+    assert 27 <= client._delay(True) <= 33
+
+
+# ------------------------------------------------------ rules passed in directly
+
+
+def test_rules_can_be_a_dict_a_json_string_or_a_file(example_rules, tmp_path):
+    assert load_document(example_rules) == example_rules
+    assert load_document(json.dumps(example_rules)) == example_rules
+    path = tmp_path / "moda-rules.json"
+    path.write_text(json.dumps(example_rules), encoding="utf-8")
+    assert load_document(path) == example_rules
+    assert load_document(str(path)) == example_rules
+
+
+@pytest.mark.parametrize(
+    "garbage", ["/no/such/file.json", "{not json", {"schemaVersion": 2, "experiments": {}}, 42, []]
+)
+def test_rules_that_cannot_be_read_are_ignored_not_raised(garbage, caplog):
+    with caplog.at_level(logging.WARNING, logger="moda.experiments"):
+        assert load_document(garbage) is None
+    assert "ignoring" in caplog.text
+
+
+def test_set_rules_is_what_decide_uses(example_rules):
+    runtime.configure(experiments=False)
+    assert moda.decide(KEY, conversation="c-1", default="v1").reason == "no_rules"
+    set_rules(example_rules)
+    assert moda.decide(KEY, conversation="c-1", default="v1").reason == "experiment"
+    assert get_rules() == example_rules
+    set_rules(None)
+    assert moda.decide(KEY, conversation="c-1", default="v1").reason == "no_rules"
+
+
+# ----------------------------------------------- how moda.init starts the client
+
+
+def configure(stub, **options):
+    options.setdefault("rules_refresh_interval", 0.03)
+    runtime.configure(api_key="test-key", endpoint=f"{stub.base}/v1/traces", **options)
+
+
+def test_nothing_is_downloaded_until_experiments_are_used(stub):
+    """Additive: a process that never touches experiments makes no request."""
+    configure(stub)
+    time.sleep(0.15)
+    assert stub.requests == []
+
+    # The first decision starts the download and, not waiting, uses the default.
+    first = moda.decide(KEY, conversation="c-1", default="v1")
+    assert first.reason in ("no_rules", "experiment")
+    wait_until(lambda: moda.decide(KEY, conversation="c-1", default="v1").reason == "experiment")
+    assert stub.requests[0]["headers"]["Authorization"] == "Bearer test-key"
+
+
+def test_experiments_true_downloads_at_init_without_blocking(stub):
+    stub.delay = 0.3
+    started = time.monotonic()
+    configure(stub, experiments=True)
+    assert time.monotonic() - started < 0.2
+    wait_until(lambda: len(stub.requests) == 1)
+    assert wait_for_rules(5) is True
+
+
+def test_defining_an_experiment_in_code_starts_the_download(stub):
+    moda.define_experiment("support-agent", options={"v1": 1, "v2": 2, "v3": 3}, default="v1")  # before init
+    configure(stub)
+    wait_until(lambda: len(stub.requests) >= 1)
+
+    runtime.reset()
+    stub.requests.clear()
+    configure(stub)
+    time.sleep(0.05)
+    assert stub.requests == []
+
+    @moda.option("support-agent", "v2")  # after init
+    def agent_v2():
+        return "v2"
+
+    wait_until(lambda: len(stub.requests) >= 1)
+
+
+def test_experiments_false_never_downloads(stub, example_rules):
+    configure(stub, experiments=False, rules=example_rules)
+    assert moda.decide(KEY, conversation="c-1", default="v1", wait_for_rules=0.1).reason == "experiment"
+    assert wait_for_rules(0.1) is True
+    assert refresh_rules() is False
+    time.sleep(0.1)
+    assert stub.requests == []
+
+
+def test_init_blocks_only_when_asked(stub):
+    stub.delay = 0.2
+    started = time.monotonic()
+    configure(stub, wait_for_rules=5)
+    assert time.monotonic() - started >= 0.2
+    assert moda.decide(KEY, conversation="c-1", default="v1").reason == "experiment"
+
+
+def test_init_gives_up_waiting_after_the_time_asked(stub):
+    stub.delay = 1.0
+    started = time.monotonic()
+    configure(stub, wait_for_rules=0.1)
+    assert time.monotonic() - started < 0.6
+    assert moda.decide(KEY, conversation="c-1", default="v1").reason == "no_rules"
+
+
+def test_a_snapshot_is_used_until_the_download_arrives(stub, example_rules):
+    stub.delay = 0.2
+    stub.document = newer(example_rules, 500)
+    configure(stub, experiments=True, rules=example_rules)
+    assert moda.decide(KEY, conversation="c-1", default="v1").rules_version == 412
+    wait_until(lambda: moda.decide(KEY, conversation="c-1", default="v1").rules_version == 500)
+
+
+def test_no_api_key_means_no_download_and_the_defaults(stub):
+    runtime.configure(api_key=None, endpoint=f"{stub.base}/v1/traces", experiments=True)
+    assert moda.decide(KEY, conversation="c-1", default="v1", wait_for_rules=0.1).reason == "no_rules"
+    assert stub.requests == []
+
+
+def test_custom_headers_and_a_custom_rules_url_are_used(stub):
+    runtime.configure(headers={"X-Tenant": "acme"}, rules_url=f"{stub.base}/custom/rules?env=staging", experiments=True)
+    assert wait_for_rules(5)
+    assert stub.requests[0]["path"] == "/custom/rules?env=staging&schemaVersion=1"
+    assert stub.requests[0]["headers"]["X-Tenant"] == "acme"
+
+
+def test_the_rules_url_can_come_from_the_environment(stub, monkeypatch):
+    monkeypatch.setenv("MODA_RULES_URL", f"{stub.base}/from-env")
+    runtime.configure(api_key="test-key", endpoint="grpc://collector:4317", experiments=True)
+    assert wait_for_rules(5)
+    assert stub.requests[0]["path"] == "/from-env?schemaVersion=1"
+
+
+# ------------------------------------------------- short-lived processes
+
+
+def test_a_call_can_wait_for_the_first_rules_or_take_the_default(stub):
+    stub.delay = 0.2
+    configure(stub, experiments=True, rules_refresh_interval=None)
+
+    quick = moda.decide(KEY, conversation="c-1", default="v1")
+    assert quick.reason == "no_rules" and quick.option == "v1"
+
+    patient = moda.decide(KEY, conversation="c-1", default="v1", wait_for_rules=5)
+    assert patient.reason == "experiment"
+
+    time.sleep(0.1)
+    assert len(stub.requests) == 1  # fetched once, never refreshed
+
+
+def test_waiting_gives_up_and_uses_the_default_when_moda_is_slow(stub):
+    stub.delay = 1.0
+    configure(stub, experiments=True)
+    started = time.monotonic()
+    decision = moda.decide(KEY, conversation="c-1", default="v1", wait_for_rules=0.1)
+    assert time.monotonic() - started < 0.6
+    assert decision.reason == "no_rules" and decision.value == "v1"
+
+
+def test_refresh_rules_downloads_now_on_the_calling_thread(stub, example_rules):
+    configure(stub, experiments=True, rules_refresh_interval=None)
+    assert wait_for_rules(5)
+    stub.document = newer(example_rules, 413)
+    assert refresh_rules() is True
+    assert get_rules()["version"] == 413
+
+
+# --------------------------------------------------- threads, asyncio, forks
+
+
+def test_many_threads_decide_while_the_rules_change(stub, example_rules):
+    configure(stub, experiments=True, rules_refresh_interval=0.01)
+    assert wait_for_rules(5)
+    versions = {412: example_rules, 413: newer(example_rules, 413)}
+    errors, seen = [], set()
+    stop = threading.Event()
+
+    def decide_forever(number):
+        try:
+            while not stop.is_set():
+                decision = moda.decide(KEY, conversation=f"conversation-{number}", default="v1")
+                seen.add(decision.rules_version)
+                if decision.reason != "experiment":
+                    errors.append(f"unexpected reason {decision.reason}")
+                elif decision.rules_version == 413 and decision.option != "v1":
+                    errors.append("a decision mixed two versions of the rules")
+        except Exception as error:  # pragma: no cover
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=decide_forever, args=(number,)) for number in range(8)]
+    for thread in threads:
+        thread.start()
+    for flip in range(20):
+        stub.document = versions[412 + flip % 2]
+        time.sleep(0.02)
+    stub.document = versions[413]
+    wait_until(lambda: get_rules()["version"] == 413)
+    time.sleep(0.02)
+    stop.set()
+    for thread in threads:
+        thread.join(5)
+
+    assert errors == []
+    assert seen == {412, 413}
+
+
+@pytest.mark.asyncio
+async def test_asyncio_waiting_for_rules_does_not_block_the_event_loop(stub):
+    stub.delay = 0.3
+    configure(stub, experiments=True)
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.ensure_future(tick())
+    assert await wait_for_rules_async(5) is True
+    ticker.cancel()
+    assert ticks >= 10  # the loop kept running during the 0.3 s wait
+    assert moda.decide(KEY, conversation="c-1", default="v1").reason == "experiment"
+
+
+@pytest.mark.asyncio
+async def test_asyncio_waiting_gives_up_after_the_timeout(stub):
+    stub.delay = 1.0
+    configure(stub, experiments=True)
+    started = time.monotonic()
+    assert await wait_for_rules_async(0.1) is False
+    assert time.monotonic() - started < 0.6
+
+
+@pytest.mark.asyncio
+async def test_many_asyncio_tasks_decide_at_once(stub):
+    configure(stub, experiments=True)
+    assert await wait_for_rules_async(5)
+
+    async def one(number):
+        await asyncio.sleep(0)
+        return moda.decide(KEY, conversation=f"conversation-{number}", default="v1")
+
+    decisions = await asyncio.gather(*(one(number) for number in range(200)))
+    assert {decision.reason for decision in decisions} == {"experiment"}
+    assert {decision.option for decision in decisions} == {"v1", "v2", "v3"}
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_a_forked_worker_keeps_the_rules_and_refreshes_on_its_own(stub, example_rules):
+    """gunicorn and celery fork after init. Threads do not survive a fork."""
+    configure(stub, experiments=True)
+    assert wait_for_rules(5)
+
+    read_end, write_end = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # the worker
+        result = {}
+        try:
+            os.close(read_end)
+            result["inherited"] = moda.decide(KEY, conversation="c-1", default="v1").rules_version
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and get_rules()["version"] != 413:
+                time.sleep(0.01)
+            result["refreshed"] = get_rules()["version"]
+        except BaseException as error:  # pragma: no cover
+            result["error"] = repr(error)
+        finally:
+            os.write(write_end, json.dumps(result).encode())
+            os._exit(0)
+
+    os.close(write_end)
+    time.sleep(0.1)
+    stub.document = newer(example_rules, 413)  # published after the fork
+    with os.fdopen(read_end) as pipe:
+        result = json.loads(pipe.read())
+    os.waitpid(pid, 0)
+    assert result == {"inherited": 412, "refreshed": 413}
+
+
+# ------------------------------------------------------- interpreter shutdown
+
+
+def run_script(source, **env):
+    return subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "TRACELOOP_METRICS_ENABLED": "false", "TRACELOOP_LOGGING_ENABLED": "false", **env},
+    )
+
+
+def test_exiting_while_a_download_is_in_flight_is_quick_and_quiet(stub):
+    """A script that ends while Moda is still answering must not hang or print a traceback."""
+    stub.delay = 5
+    started = time.monotonic()
+    done = run_script(
+        """
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        moda.init("test-key", endpoint=RULES_BASE, exporter=InMemorySpanExporter(), experiments=True)
+        import time; time.sleep(0.5)  # the request is now waiting on the server
+        print(moda.decide("support-agent", conversation="c-1", default="v1").reason)
+        """.replace("RULES_BASE", repr(stub.base)),
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().splitlines()[-1] == "no_rules"
+    assert "Traceback" not in done.stderr and "Exception" not in done.stderr
+    assert time.monotonic() - started < 4.5  # did not wait out the 5 s answer
+    assert len(stub.requests) == 1
+
+
+def test_moda_init_downloads_with_the_key_and_endpoint_it_was_given(stub):
+    """End to end through `moda.init`, in a fresh interpreter: the key passed
+    to init wins over the environment, and the decision lands on the span."""
+    done = run_script(
+        """
+        import json
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from traceloop.sdk.decorators import workflow
+
+        exporter = InMemorySpanExporter()
+        moda.init("key-from-init", endpoint=RULES_BASE, exporter=exporter, disable_batch=True, wait_for_rules=10)
+        moda.conversation_id = "c-1"
+
+        @workflow(name="turn")
+        def turn():
+            return moda.decide("support-agent", default="v1").option
+
+        option = turn()
+        moda.flush()
+        span = exporter.get_finished_spans()[0]
+        print(json.dumps({"option": option, "exposures": json.loads(span.attributes["moda.exposures"])}))
+        """.replace("RULES_BASE", repr(stub.base)),
+        MODA_API_KEY="key-from-environment",
+    )
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert stub.requests[0]["headers"]["Authorization"] == "Bearer key-from-init"
+    assert stub.requests[0]["path"] == "/v1/rules?schemaVersion=1"
+    assert result["exposures"] == [
+        {
+            "key": "support-agent",
+            "option": result["option"],
+            "unit": "conversation",
+            "unit_id": "c-1",
+            "probability": result["exposures"][0]["probability"],
+            "rules_version": 412,
+            "epoch": 14,
+            "reason": "experiment",
+            "option_version": result["exposures"][0]["option_version"],
+        }
+    ]
+
+
+def test_moda_init_alone_makes_no_rules_request(stub):
+    """Additive: initialising the SDK without using experiments calls nothing new."""
+    done = run_script(
+        """
+        import time
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        moda.init("test-key", endpoint=RULES_BASE, exporter=InMemorySpanExporter())
+        time.sleep(0.3)
+        """.replace("RULES_BASE", repr(stub.base)),
+    )
+    assert done.returncode == 0, done.stderr
+    assert stub.requests == []

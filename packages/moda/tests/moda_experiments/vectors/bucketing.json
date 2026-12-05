@@ -1,0 +1,913 @@
+{
+  "description": "buckets: bucket(salt, draw, unitId) for both draws. units: what a unit ID value becomes before hashing (null means it cannot be used). splits: which option a split gives each option bucket, at every slice edge.",
+  "buckets": [
+    {
+      "salt": "k3f9",
+      "unitId": "user-1",
+      "traffic": 843,
+      "option": 7490
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "user-2",
+      "traffic": 561,
+      "option": 4153
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "1",
+      "traffic": 2501,
+      "option": 3372
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "42",
+      "traffic": 7742,
+      "option": 5297
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "-7",
+      "traffic": 2043,
+      "option": 1005
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "9007199254740991",
+      "traffic": 9395,
+      "option": 8786
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "00000000-0000-4000-8000-000000000000",
+      "traffic": 1019,
+      "option": 1497
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "traffic": 2026,
+      "option": 5218
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "someone@example.com",
+      "traffic": 5021,
+      "option": 274
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "Someone@Example.com",
+      "traffic": 6723,
+      "option": 3007
+    },
+    {
+      "salt": "k3f9",
+      "unitId": " user-1",
+      "traffic": 4009,
+      "option": 8774
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "user-1 ",
+      "traffic": 4139,
+      "option": 9896
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "a:b",
+      "traffic": 4916,
+      "option": 4183
+    },
+    {
+      "salt": "k3f9",
+      "unitId": ":",
+      "traffic": 2493,
+      "option": 6010
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "é",
+      "traffic": 8931,
+      "option": 5670
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "é",
+      "traffic": 4208,
+      "option": 325
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "ユーザー42",
+      "traffic": 9502,
+      "option": 1804
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "مستخدم",
+      "traffic": 2268,
+      "option": 9379
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "😀",
+      "traffic": 6040,
+      "option": 4356
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "\ud800",
+      "traffic": 6446,
+      "option": 1801
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "a\udc00b",
+      "traffic": 5327,
+      "option": 4191
+    },
+    {
+      "salt": "k3f9",
+      "unitId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "traffic": 7403,
+      "option": 2655
+    },
+    {
+      "salt": "a",
+      "unitId": "user-1",
+      "traffic": 5745,
+      "option": 953
+    },
+    {
+      "salt": "a",
+      "unitId": "user-2",
+      "traffic": 376,
+      "option": 5957
+    },
+    {
+      "salt": "a",
+      "unitId": "1",
+      "traffic": 7881,
+      "option": 6910
+    },
+    {
+      "salt": "a",
+      "unitId": "42",
+      "traffic": 7194,
+      "option": 6714
+    },
+    {
+      "salt": "a",
+      "unitId": "-7",
+      "traffic": 7708,
+      "option": 6173
+    },
+    {
+      "salt": "a",
+      "unitId": "9007199254740991",
+      "traffic": 5485,
+      "option": 2342
+    },
+    {
+      "salt": "a",
+      "unitId": "00000000-0000-4000-8000-000000000000",
+      "traffic": 4728,
+      "option": 3004
+    },
+    {
+      "salt": "a",
+      "unitId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "traffic": 6163,
+      "option": 3285
+    },
+    {
+      "salt": "a",
+      "unitId": "someone@example.com",
+      "traffic": 756,
+      "option": 8173
+    },
+    {
+      "salt": "a",
+      "unitId": "Someone@Example.com",
+      "traffic": 3439,
+      "option": 3495
+    },
+    {
+      "salt": "a",
+      "unitId": " user-1",
+      "traffic": 7231,
+      "option": 3250
+    },
+    {
+      "salt": "a",
+      "unitId": "user-1 ",
+      "traffic": 7562,
+      "option": 5171
+    },
+    {
+      "salt": "a",
+      "unitId": "a:b",
+      "traffic": 2429,
+      "option": 9350
+    },
+    {
+      "salt": "a",
+      "unitId": ":",
+      "traffic": 5874,
+      "option": 6901
+    },
+    {
+      "salt": "a",
+      "unitId": "é",
+      "traffic": 7048,
+      "option": 4573
+    },
+    {
+      "salt": "a",
+      "unitId": "é",
+      "traffic": 6640,
+      "option": 3624
+    },
+    {
+      "salt": "a",
+      "unitId": "ユーザー42",
+      "traffic": 3621,
+      "option": 4175
+    },
+    {
+      "salt": "a",
+      "unitId": "مستخدم",
+      "traffic": 7894,
+      "option": 8598
+    },
+    {
+      "salt": "a",
+      "unitId": "😀",
+      "traffic": 9729,
+      "option": 7959
+    },
+    {
+      "salt": "a",
+      "unitId": "\ud800",
+      "traffic": 5798,
+      "option": 4613
+    },
+    {
+      "salt": "a",
+      "unitId": "a\udc00b",
+      "traffic": 4697,
+      "option": 5313
+    },
+    {
+      "salt": "a",
+      "unitId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "traffic": 6324,
+      "option": 8679
+    },
+    {
+      "salt": "A",
+      "unitId": "user-1",
+      "traffic": 7988,
+      "option": 4183
+    },
+    {
+      "salt": "A",
+      "unitId": "user-2",
+      "traffic": 2285,
+      "option": 7625
+    },
+    {
+      "salt": "A",
+      "unitId": "1",
+      "traffic": 2856,
+      "option": 2101
+    },
+    {
+      "salt": "A",
+      "unitId": "42",
+      "traffic": 684,
+      "option": 640
+    },
+    {
+      "salt": "A",
+      "unitId": "-7",
+      "traffic": 7284,
+      "option": 7507
+    },
+    {
+      "salt": "A",
+      "unitId": "9007199254740991",
+      "traffic": 8470,
+      "option": 1901
+    },
+    {
+      "salt": "A",
+      "unitId": "00000000-0000-4000-8000-000000000000",
+      "traffic": 8683,
+      "option": 8209
+    },
+    {
+      "salt": "A",
+      "unitId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "traffic": 8849,
+      "option": 2778
+    },
+    {
+      "salt": "A",
+      "unitId": "someone@example.com",
+      "traffic": 6758,
+      "option": 4795
+    },
+    {
+      "salt": "A",
+      "unitId": "Someone@Example.com",
+      "traffic": 9046,
+      "option": 8590
+    },
+    {
+      "salt": "A",
+      "unitId": " user-1",
+      "traffic": 6962,
+      "option": 8922
+    },
+    {
+      "salt": "A",
+      "unitId": "user-1 ",
+      "traffic": 7200,
+      "option": 8126
+    },
+    {
+      "salt": "A",
+      "unitId": "a:b",
+      "traffic": 7277,
+      "option": 9489
+    },
+    {
+      "salt": "A",
+      "unitId": ":",
+      "traffic": 444,
+      "option": 1402
+    },
+    {
+      "salt": "A",
+      "unitId": "é",
+      "traffic": 4964,
+      "option": 1147
+    },
+    {
+      "salt": "A",
+      "unitId": "é",
+      "traffic": 3116,
+      "option": 8821
+    },
+    {
+      "salt": "A",
+      "unitId": "ユーザー42",
+      "traffic": 3941,
+      "option": 5915
+    },
+    {
+      "salt": "A",
+      "unitId": "مستخدم",
+      "traffic": 911,
+      "option": 236
+    },
+    {
+      "salt": "A",
+      "unitId": "😀",
+      "traffic": 4751,
+      "option": 7385
+    },
+    {
+      "salt": "A",
+      "unitId": "\ud800",
+      "traffic": 7514,
+      "option": 9425
+    },
+    {
+      "salt": "A",
+      "unitId": "a\udc00b",
+      "traffic": 3846,
+      "option": 2411
+    },
+    {
+      "salt": "A",
+      "unitId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "traffic": 40,
+      "option": 3695
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "user-1",
+      "traffic": 7683,
+      "option": 8301
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "user-2",
+      "traffic": 3403,
+      "option": 2294
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "1",
+      "traffic": 5812,
+      "option": 6826
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "42",
+      "traffic": 395,
+      "option": 2280
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "-7",
+      "traffic": 4762,
+      "option": 665
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "9007199254740991",
+      "traffic": 1666,
+      "option": 1600
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "00000000-0000-4000-8000-000000000000",
+      "traffic": 9368,
+      "option": 2378
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "traffic": 9410,
+      "option": 4428
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "someone@example.com",
+      "traffic": 1224,
+      "option": 7637
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "Someone@Example.com",
+      "traffic": 702,
+      "option": 2465
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": " user-1",
+      "traffic": 488,
+      "option": 4321
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "user-1 ",
+      "traffic": 6223,
+      "option": 5735
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "a:b",
+      "traffic": 3991,
+      "option": 9745
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": ":",
+      "traffic": 8411,
+      "option": 5131
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "é",
+      "traffic": 8325,
+      "option": 3013
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "é",
+      "traffic": 6318,
+      "option": 810
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "ユーザー42",
+      "traffic": 2272,
+      "option": 2193
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "مستخدم",
+      "traffic": 5252,
+      "option": 3984
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "😀",
+      "traffic": 9588,
+      "option": 2947
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "\ud800",
+      "traffic": 8181,
+      "option": 1229
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "a\udc00b",
+      "traffic": 5833,
+      "option": 6638
+    },
+    {
+      "salt": "support-agent_2026",
+      "unitId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "traffic": 3291,
+      "option": 9613
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "user-1",
+      "traffic": 9944,
+      "option": 8240
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "user-2",
+      "traffic": 4528,
+      "option": 9775
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "1",
+      "traffic": 1411,
+      "option": 5075
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "42",
+      "traffic": 3068,
+      "option": 1741
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "-7",
+      "traffic": 8590,
+      "option": 6135
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "9007199254740991",
+      "traffic": 5792,
+      "option": 4143
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "00000000-0000-4000-8000-000000000000",
+      "traffic": 3552,
+      "option": 3930
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "traffic": 5033,
+      "option": 8584
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "someone@example.com",
+      "traffic": 9435,
+      "option": 2553
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "Someone@Example.com",
+      "traffic": 2370,
+      "option": 2790
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": " user-1",
+      "traffic": 8574,
+      "option": 8558
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "user-1 ",
+      "traffic": 9961,
+      "option": 3311
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "a:b",
+      "traffic": 2941,
+      "option": 4778
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": ":",
+      "traffic": 4361,
+      "option": 9488
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "é",
+      "traffic": 4072,
+      "option": 1154
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "é",
+      "traffic": 4342,
+      "option": 8728
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "ユーザー42",
+      "traffic": 6040,
+      "option": 5166
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "مستخدم",
+      "traffic": 8029,
+      "option": 4597
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "😀",
+      "traffic": 9822,
+      "option": 9828
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "\ud800",
+      "traffic": 2706,
+      "option": 9282
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "a\udc00b",
+      "traffic": 5141,
+      "option": 5941
+    },
+    {
+      "salt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "traffic": 7333,
+      "option": 9198
+    }
+  ],
+  "units": [
+    {
+      "input": "user-1",
+      "unitId": "user-1"
+    },
+    {
+      "input": "",
+      "unitId": null
+    },
+    {
+      "input": " ",
+      "unitId": " "
+    },
+    {
+      "input": "0",
+      "unitId": "0"
+    },
+    {
+      "input": 0,
+      "unitId": "0"
+    },
+    {
+      "input": 42,
+      "unitId": "42"
+    },
+    {
+      "input": -7,
+      "unitId": "-7"
+    },
+    {
+      "input": 9007199254740991,
+      "unitId": "9007199254740991"
+    },
+    {
+      "input": 9007199254740992,
+      "unitId": null
+    },
+    {
+      "input": -9007199254740991,
+      "unitId": "-9007199254740991"
+    },
+    {
+      "input": 1.5,
+      "unitId": null
+    },
+    {
+      "input": 1e+21,
+      "unitId": null
+    },
+    {
+      "input": true,
+      "unitId": null
+    },
+    {
+      "input": false,
+      "unitId": null
+    },
+    {
+      "input": null,
+      "unitId": null
+    },
+    {
+      "input": [
+        "user-1"
+      ],
+      "unitId": null
+    },
+    {
+      "input": {
+        "id": "user-1"
+      },
+      "unitId": null
+    },
+    {
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "unitId": null
+    },
+    {
+      "input": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "unitId": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    },
+    {
+      "input": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "unitId": null
+    },
+    {
+      "input": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "unitId": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    },
+    {
+      "input": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "unitId": null
+    }
+  ],
+  "splits": [
+    {
+      "split": [
+        {
+          "option": "control",
+          "size": 10000
+        }
+      ],
+      "picks": [
+        {
+          "bucket": 0,
+          "option": "control"
+        },
+        {
+          "bucket": 9999,
+          "option": "control"
+        }
+      ]
+    },
+    {
+      "split": [
+        {
+          "option": "control",
+          "size": 5000
+        },
+        {
+          "option": "candidate",
+          "size": 5000
+        }
+      ],
+      "picks": [
+        {
+          "bucket": 0,
+          "option": "control"
+        },
+        {
+          "bucket": 4999,
+          "option": "control"
+        },
+        {
+          "bucket": 5000,
+          "option": "candidate"
+        },
+        {
+          "bucket": 9999,
+          "option": "candidate"
+        }
+      ]
+    },
+    {
+      "split": [
+        {
+          "option": "a",
+          "size": 1
+        },
+        {
+          "option": "b",
+          "size": 9998
+        },
+        {
+          "option": "c",
+          "size": 1
+        }
+      ],
+      "picks": [
+        {
+          "bucket": 0,
+          "option": "a"
+        },
+        {
+          "bucket": 1,
+          "option": "b"
+        },
+        {
+          "bucket": 9998,
+          "option": "b"
+        },
+        {
+          "bucket": 9999,
+          "option": "c"
+        }
+      ]
+    },
+    {
+      "split": [
+        {
+          "option": "a",
+          "size": 3333
+        },
+        {
+          "option": "b",
+          "size": 2500
+        },
+        {
+          "option": "a",
+          "size": 833
+        },
+        {
+          "option": "c",
+          "size": 2500
+        },
+        {
+          "option": "a",
+          "size": 834
+        }
+      ],
+      "picks": [
+        {
+          "bucket": 0,
+          "option": "a"
+        },
+        {
+          "bucket": 3332,
+          "option": "a"
+        },
+        {
+          "bucket": 3333,
+          "option": "b"
+        },
+        {
+          "bucket": 5832,
+          "option": "b"
+        },
+        {
+          "bucket": 5833,
+          "option": "a"
+        },
+        {
+          "bucket": 6665,
+          "option": "a"
+        },
+        {
+          "bucket": 6666,
+          "option": "c"
+        },
+        {
+          "bucket": 9165,
+          "option": "c"
+        },
+        {
+          "bucket": 9166,
+          "option": "a"
+        },
+        {
+          "bucket": 9999,
+          "option": "a"
+        }
+      ]
+    }
+  ]
+}

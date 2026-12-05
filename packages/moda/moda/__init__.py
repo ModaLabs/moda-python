@@ -16,11 +16,12 @@ Usage:
     moda.flush()
 """
 
+import os
 import sys
 from types import ModuleType
-from typing import Optional
+from typing import Any, Optional
 
-from traceloop.sdk import Instruments, Moda
+from traceloop.sdk import DEFAULT_ENDPOINT, Instruments, Moda
 from traceloop.sdk.context import (
     set_conversation_id,
     set_user_id,
@@ -45,18 +46,49 @@ from moda.vapi import (
     is_end_of_call_report,
 )
 
+# Experiments: local decisions, logged on the trace
+from moda.experiments import (
+    Decision,
+    ExperimentDefinition,
+    ExperimentRunner,
+    PromptDecision,
+    decide,
+    define_experiment,
+    experiment,
+    option,
+    prompt,
+    get_rules,
+    refresh_rules,
+    set_rules,
+    wait_for_rules,
+    wait_for_rules_async,
+)
+from moda.experiments._rules import RulesSource
+from moda.experiments._runtime import runtime as _experiments_runtime
+
 # Module-level instance for convenience
 _moda_instance: Moda | None = None
+
+# `moda.conversation_id` and `moda.user_id` are properties of the module (see
+# _ModaModule below). Declared here, without a value, so type checkers know them.
+conversation_id: Optional[str]
+user_id: Optional[str]
 
 
 def init(
     api_key: str | None = None,
     app_name: str | None = None,
     endpoint: str | None = None,
-    exporter=None,
+    exporter: Any = None,
     debug: bool = False,
-    **kwargs,
-):
+    *,
+    experiments: bool | None = None,
+    rules: RulesSource | None = None,
+    rules_url: str | None = None,
+    rules_refresh_interval: float | None = 30.0,
+    wait_for_rules: float | None = None,
+    **kwargs: Any,
+) -> None:
     """Initialize Moda SDK.
 
     Args:
@@ -65,6 +97,20 @@ def init(
         endpoint: Custom ingest endpoint. Defaults to Moda's ingest endpoint.
         exporter: Custom OpenTelemetry exporter (for testing/debugging).
         debug: Enable debug mode - disables batching, enables verbose logging.
+        experiments: Whether to download experiment rules. True starts the
+            download now, in the background. False never downloads (decisions
+            use `rules` if given, else the defaults in code). By default the
+            download starts when experiments are first used: an experiment
+            defined in code, or the first `moda.decide`.
+        rules: A rules document to start from: a dict, a JSON string, or the
+            path of a JSON file. Used until a download succeeds. For tests and
+            for a snapshot written at build time.
+        rules_url: Where to download the rules. Defaults to `/v1/rules` on the
+            ingest endpoint, or the MODA_RULES_URL env var.
+        rules_refresh_interval: Seconds between refreshes. None or 0 downloads
+            once and never refreshes, for scripts and serverless functions.
+        wait_for_rules: Seconds to block here until the first download has
+            finished. By default init does not wait.
         **kwargs: Additional arguments passed to Moda.init()
     """
     import logging
@@ -98,11 +144,42 @@ def init(
 
     _moda_instance.init(**init_kwargs)
 
+    # Experiments. Nothing is downloaded here unless asked for: see `experiments`.
+    _experiments_runtime.configure(
+        api_key=api_key or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY"),
+        endpoint=(
+            os.getenv("MODA_BASE_URL")
+            or os.getenv("TRACELOOP_BASE_URL")
+            or endpoint
+            or kwargs.get("api_endpoint")
+            or DEFAULT_ENDPOINT
+        ),
+        headers=_rules_headers(kwargs.get("headers")),
+        experiments=experiments if kwargs.get("enabled", True) else False,
+        rules=rules,
+        rules_url=rules_url,
+        rules_refresh_interval=rules_refresh_interval,
+        wait_for_rules=wait_for_rules,
+    )
+
     if debug:
         print("[Moda Debug] Initialization complete")
 
 
-def flush():
+def _rules_headers(headers: Any) -> dict[str, str] | None:
+    """Custom auth headers given to init or MODA_HEADERS, as the trace exporter resolves them."""
+    resolved = os.getenv("MODA_HEADERS") or os.getenv("TRACELOOP_HEADERS") or headers
+    if isinstance(resolved, str):
+        try:
+            from opentelemetry.util.re import parse_env_headers
+
+            resolved = parse_env_headers(resolved)
+        except Exception:
+            return None
+    return dict(resolved) if resolved else None
+
+
+def flush() -> None:
     """Flush all pending telemetry data."""
     if _moda_instance:
         _moda_instance.flush()
@@ -185,4 +262,19 @@ __all__ = [
     # Vapi integration
     "process_vapi_end_of_call_report",
     "is_end_of_call_report",
+    # Experiments
+    "decide",
+    "define_experiment",
+    "option",
+    "experiment",
+    "prompt",
+    "wait_for_rules",
+    "wait_for_rules_async",
+    "set_rules",
+    "get_rules",
+    "refresh_rules",
+    "Decision",
+    "PromptDecision",
+    "ExperimentDefinition",
+    "ExperimentRunner",
 ]

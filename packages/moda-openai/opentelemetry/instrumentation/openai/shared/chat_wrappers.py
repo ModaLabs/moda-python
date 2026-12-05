@@ -317,6 +317,15 @@ async def _handle_request(span, kwargs, instance):
         # Moda SDK not installed, skip conversation tracking
         pass
 
+    # Moda experiment decisions made for this conversation (moda.decide)
+    try:
+        from traceloop.sdk.exposures import stamp_exposures
+
+        stamp_exposures(span)
+    except ImportError:
+        # Moda SDK not installed, or one without experiments
+        pass
+
 
 @dont_throw
 def _handle_response(
