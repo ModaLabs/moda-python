@@ -29,7 +29,6 @@ from opentelemetry.context import get_value, attach, set_value
 from opentelemetry.instrumentation.threading import ThreadingInstrumentor
 
 from opentelemetry.semconv_ai import SpanAttributes
-from traceloop.sdk.conversation import get_conversation_id, get_user_id
 from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
@@ -342,14 +341,6 @@ def default_span_processor_on_start(span: Span, parent_context: Context | None =
     """
     Same as _span_processor_on_start but without the usage of self which comes from the sdk, good for standalone usage.
     """
-    # Decorated workflow/task spans need the same explicit identity as provider
-    # and native option spans. Otherwise ingest stores a root under its trace ID.
-    # Keep any identity the span was explicitly started with.
-    attributes = span.attributes or {}
-    for key, value in (("moda.conversation_id", get_conversation_id()), ("moda.user_id", get_user_id())):
-        if value and not attributes.get(key):
-            span.set_attribute(key, value)
-
     # Experiment decisions made in this conversation scope (moda.decide). Nothing
     # is written unless a decision was made.
     stamp_exposures(span)

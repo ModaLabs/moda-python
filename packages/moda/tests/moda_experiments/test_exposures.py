@@ -873,3 +873,87 @@ def test_a_responses_request_keeps_its_own_decisions_over_the_collectors(exporte
 
     (finished,) = spans_named(exporter, "openai.response")
     assert [(e["key"], e["unit_id"]) for e in exposures_on(finished)] == [("support-agent", "c_1")]
+
+
+# ---------------- ambient identity goes on workflow spans only
+
+
+def test_vapi_spans_keep_the_calls_identity_under_another_ambient_identity(exporter):
+    """A webhook worker has its own conversation and user set. The call's
+    turns belong to the caller, like the call span, never to the worker."""
+    from tests.vapi.fixtures import SAMPLE_PAYLOAD
+
+    moda.conversation_id = "processing-conversation"
+    moda.user_id = "processing-user"
+    moda.process_vapi_end_of_call_report(
+        SAMPLE_PAYLOAD, {"conversation_id": "caller-conversation", "user_id": "caller-user"}
+    )
+
+    spans = [span for span in exporter.get_finished_spans() if span.name.startswith("vapi.")]
+    (call,) = [span for span in spans if span.name == "vapi.call"]
+    children = [span for span in spans if span is not call]
+    assert call.attributes["moda.conversation_id"] == "caller-conversation"
+    assert call.attributes["moda.user_id"] == "caller-user"
+    assert children
+    for span in children:
+        assert span.attributes.get("moda.conversation_id") != "processing-conversation", span.name
+        assert span.attributes.get("moda.user_id") != "processing-user", span.name
+
+
+def test_a_collected_response_without_a_user_does_not_take_the_collectors():
+    """A Responses request made with no user, finished later under another
+    user: the span is created then, and must not be given that user."""
+    from opentelemetry.instrumentation.openai.v1.responses_wrappers import (
+        TracedData,
+        _capture_conversation_ids,
+        set_data_attributes,
+    )
+
+    own = InMemorySpanExporter()
+    provider = TracerProvider()
+
+    class Processor(SimpleSpanProcessor):
+        def on_start(self, span, parent_context=None):
+            default_span_processor_on_start(span, parent_context)
+
+    provider.add_span_processor(Processor(own))
+
+    moda.conversation_id = "original-conversation"
+    captured = _capture_conversation_ids()  # no user at request time
+
+    def collect():
+        moda.set_user_id_value("collector-user")
+        moda.set_conversation_id_value("collector-conversation")
+        traced = TracedData.model_construct(
+            start_time=0, response_id="resp", tools=None, instructions=None, usage=None, input="Hi",
+            output_blocks={}, output_text="Hello.", response_model=None, request_model=None,
+            request_reasoning_summary=None, request_reasoning_effort=None, response_reasoning_effort=None,
+            request_service_tier=None, response_service_tier=None, conversation_ids=captured,
+        )
+        span = provider.get_tracer("openai").start_span("openai.response")
+        set_data_attributes(traced, span)
+        span.end()
+
+    contextvars.copy_context().run(collect)
+    (span,) = own.get_finished_spans()
+    assert span.attributes["moda.conversation_id"] == "original-conversation"
+    assert "moda.user_id" not in span.attributes
+
+
+def test_workflow_and_task_spans_still_carry_the_identity_set_in_code(exporter):
+    moda.conversation_id = "c_1"
+    moda.user_id = "user-1"
+
+    @task(name="step")
+    def step():
+        return 1
+
+    @workflow(name="root")
+    def root():
+        return step()
+
+    root()
+    for name in ("root.workflow", "step.task"):
+        (span,) = spans_named(exporter, name)
+        assert span.attributes["moda.conversation_id"] == "c_1"
+        assert span.attributes["moda.user_id"] == "user-1"

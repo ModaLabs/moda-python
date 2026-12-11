@@ -23,6 +23,7 @@ from traceloop.sdk.tracing.tracing import (
     set_entity_path,
     get_chained_entity_path,
 )
+from traceloop.sdk.conversation import get_conversation_id, get_user_id
 from traceloop.sdk.utils import camel_to_snake
 from traceloop.sdk.utils.json_encoder import JSONEncoder
 
@@ -157,6 +158,19 @@ def _setup_span(entity_name, tlp_span_kind, version):
         ]:
             entity_path = get_chained_entity_path(entity_name)
             set_entity_path(entity_path)
+
+        # The conversation and user set in code (moda.conversation_id, moda.user_id),
+        # as the provider and option spans carry them. Otherwise ingest files a
+        # workflow root under its trace ID. Only these spans: they are started in
+        # the caller's own scope. A span that another component starts later, or
+        # for somebody else (a Vapi call's turns, a collected Responses request),
+        # has its own identity and must not take the ambient one.
+        conversation_id = get_conversation_id()
+        if conversation_id:
+            span.set_attribute("moda.conversation_id", conversation_id)
+        user_id = get_user_id()
+        if user_id:
+            span.set_attribute("moda.user_id", user_id)
 
         span.set_attribute(SpanAttributes.TRACELOOP_SPAN_KIND, tlp_span_kind.value)
         span.set_attribute(SpanAttributes.TRACELOOP_ENTITY_NAME, entity_name)
