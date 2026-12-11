@@ -623,7 +623,8 @@ def test_path_openclaw_operation(decided, exporter):
 def test_path_vapi_end_of_call_report(decided, exporter):
     from tests.vapi.fixtures import SAMPLE_PAYLOAD
 
-    moda.process_vapi_end_of_call_report(SAMPLE_PAYLOAD)
+    # The report is for the conversation and user the decisions were made for.
+    moda.process_vapi_end_of_call_report(SAMPLE_PAYLOAD, {"conversation_id": "c_1", "user_id": "user-1"})
     spans = [span for span in exporter.get_finished_spans() if span.name.startswith("vapi.")]
     assert spans
     assert all(exposures_on(span) == EXPECTED for span in spans)
@@ -957,3 +958,53 @@ def test_workflow_and_task_spans_still_carry_the_identity_set_in_code(exporter):
         (span,) = spans_named(exporter, name)
         assert span.attributes["moda.conversation_id"] == "c_1"
         assert span.attributes["moda.user_id"] == "user-1"
+
+
+# ---------------- a span's owner decides what is stamped when it starts
+
+
+def test_a_vapi_report_does_not_take_the_decisions_of_whoever_processes_it(exporter):
+    """A worker made a decision for its own conversation, then processes
+    another caller's report. The caller's spans carry none of it."""
+    from tests.vapi.fixtures import SAMPLE_PAYLOAD
+
+    moda.conversation_id = "processing-conversation"
+    moda.user_id = "user-1"
+    moda.decide("support-agent", default="v1")
+    moda.decide("support-agent.config", attributes={"plan": "pro"})  # decided for the user
+    moda.prompt("support.triage", default_value="pv_6f1d2c")
+
+    moda.process_vapi_end_of_call_report(
+        SAMPLE_PAYLOAD, {"conversation_id": "caller-conversation", "user_id": "caller-user"}
+    )
+
+    spans = [span for span in exporter.get_finished_spans() if span.name.startswith("vapi.")]
+    assert len(spans) > 1
+    for span in spans:
+        assert ATTRIBUTE not in span.attributes, span.name
+        assert "moda.prompt_version_id" not in span.attributes, span.name
+    # And the worker's own identity and decisions are back afterwards.
+    assert (moda.conversation_id, moda.user_id) == ("processing-conversation", "user-1")
+    turn()
+    assert len(exposures_on(spans_named(exporter, "turn.workflow")[0])) == 3
+
+
+def test_a_span_started_for_someone_else_does_not_take_the_current_decisions(exporter):
+    moda.conversation_id = "c_1"
+    moda.user_id = "user-1"
+    moda.decide("support-agent", default="v1")
+    moda.prompt("support.triage", default_value="pv_6f1d2c")
+
+    tracer = trace.get_tracer("customer")
+    other = {"moda.conversation_id": "other-conversation", "moda.user_id": "other-user", "llm.request.type": "chat"}
+    with tracer.start_as_current_span("theirs", attributes=other):
+        pass
+    with tracer.start_as_current_span("ours", attributes={"moda.conversation_id": "c_1", "llm.request.type": "chat"}):
+        pass
+
+    (theirs,) = spans_named(exporter, "theirs")
+    (ours,) = spans_named(exporter, "ours")
+    assert ATTRIBUTE not in theirs.attributes
+    assert "moda.prompt_version_id" not in theirs.attributes
+    assert [exposure["key"] for exposure in exposures_on(ours)] == ["support-agent", "support.triage"]
+    assert ours.attributes["moda.prompt_version_id"] == "pv_6f1d2c"

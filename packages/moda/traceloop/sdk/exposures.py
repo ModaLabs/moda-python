@@ -134,11 +134,11 @@ def _here(span: Any = None) -> Tuple[Optional[str], Optional[str], Optional[int]
 
 
 def _owner(span: Any) -> Tuple[Optional[str], Optional[str], Optional[int]]:
-    """Who an already-open span belongs to.
+    """Who a span belongs to.
 
     What the span itself says comes first: its own `moda.conversation_id` and
-    `moda.user_id`, written when it started. The context may have moved on to
-    another conversation since.
+    `moda.user_id`. A span can be started for somebody other than the context
+    names, and the context may have moved on to another conversation since.
     """
     conversation_id, user_id, trace_id = _here(span)
     try:
@@ -233,7 +233,9 @@ def stamp_exposures(span: Any, encoded: Optional[str] = None) -> None:
             scope = _scope_var.get()
             if scope is None:
                 return
-            encoded = scope.encoded(_here(span))
+            # A span started with its own conversation or user belongs to
+            # them, whatever the context holds.
+            encoded = scope.encoded(_owner(span))
         if encoded:
             span.set_attribute(EXPOSURES_ATTRIBUTE, encoded)
     except Exception:
@@ -265,7 +267,7 @@ def stamp_prompt_version(span: Any) -> None:
     """Write the scope's prompt version on a model-call span. Never raises."""
     try:
         scope = _scope_var.get()
-        if scope is None or scope.prompt is None or not scope.prompt.belongs(*_here(span)):
+        if scope is None or scope.prompt is None or not scope.prompt.belongs(*_owner(span)):
             return
         span.set_attribute(PROMPT_KEY_ATTRIBUTE, scope.prompt.payload[0])
         span.set_attribute(PROMPT_VERSION_ID_ATTRIBUTE, scope.prompt.payload[1])
