@@ -1302,7 +1302,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-sqlalchemy", specifier = ">=0.59b0" },
     { name = "opentelemetry-instrumentation-threading", specifier = ">=0.59b0" },
     { name = "opentelemetry-instrumentation-urllib3", specifier = ">=0.59b0" },
-    { name = "opentelemetry-sdk", specifier = ">=1.38.0,<2" },
+    { name = "opentelemetry-sdk", specifier = ">=1.38.0,<1.46" },
     { name = "opentelemetry-semantic-conventions-ai", specifier = ">=0.4.13,<0.5.0" },
     { name = "pandas", marker = "extra == 'datasets'" },
     { name = "pydantic", specifier = ">=1" },

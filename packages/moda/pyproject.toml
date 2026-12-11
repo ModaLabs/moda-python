@@ -10,7 +10,8 @@ readme = "README.md"
 requires-python = ">=3.10,<4"
 dependencies = [
   "opentelemetry-api>=1.38.0,<2",
-  "opentelemetry-sdk>=1.38.0,<2",
+  # 1.46 removes LogExporter and LoggingHandler, used by our logging integration.
+  "opentelemetry-sdk>=1.38.0,<1.46",
   "opentelemetry-exporter-otlp-proto-http>=1.38.0,<2",
   "opentelemetry-exporter-otlp-proto-grpc>=1.38.0,<2",
   "opentelemetry-instrumentation-logging>=0.59b0",
