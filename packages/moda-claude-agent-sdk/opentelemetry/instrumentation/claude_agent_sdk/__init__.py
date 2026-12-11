@@ -137,6 +137,13 @@ def _wrap_receive_response(tracer):
             stamp_exposures(span)
         except ImportError:
             pass
+        try:
+            # The prompt version chosen by moda.prompt, as on other model calls
+            from traceloop.sdk.exposures import stamp_prompt_version
+
+            stamp_prompt_version(span)
+        except ImportError:
+            pass
 
         # Capture the prompt if stored by query() wrapper
         prompt = getattr(instance, "_moda_last_prompt", None)

@@ -635,7 +635,11 @@ def test_path_manual_llm_span(decided, exporter):
 
     with track_llm_call(vendor="custom", type="chat") as span:
         span.report_request(model="m", messages=[LLMMessage(role="user", content="Hi")])
-    assert exposures_on(spans_named(exporter, "custom.chat")[0]) == EXPECTED
+    (llm_span,) = spans_named(exporter, "custom.chat")
+    assert exposures_on(llm_span) == EXPECTED
+    # The prompt form attributes this model call to the version used.
+    assert llm_span.attributes["moda.prompt_key"] == "support.triage"
+    assert llm_span.attributes["moda.prompt_version_id"] == "pv_6f1d2c"
 
 
 # --------------------------- without Moda's span processor, and deferred spans
@@ -1008,3 +1012,14 @@ def test_a_span_started_for_someone_else_does_not_take_the_current_decisions(exp
     assert "moda.prompt_version_id" not in theirs.attributes
     assert [exposure["key"] for exposure in exposures_on(ours)] == ["support-agent", "support.triage"]
     assert ours.attributes["moda.prompt_version_id"] == "pv_6f1d2c"
+
+
+def test_a_manual_llm_span_started_without_a_prompt_decision_has_no_prompt_attributes(exporter):
+    from traceloop.sdk.tracing.manual import track_llm_call
+
+    moda.conversation_id = "c_1"
+    with track_llm_call(vendor="custom", type="chat"):
+        pass
+    (span,) = spans_named(exporter, "custom.chat")
+    assert "moda.prompt_key" not in span.attributes
+    assert "moda.prompt_version_id" not in span.attributes

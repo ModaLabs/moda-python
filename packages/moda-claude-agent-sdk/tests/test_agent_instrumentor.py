@@ -808,3 +808,34 @@ async def test_no_exposures_attribute_without_a_decision(instrumentor, span_expo
     async for _ in client.receive_response():
         pass
     assert "moda.exposures" not in span_exporter.get_finished_spans()[0].attributes
+
+
+async def test_prompt_version_is_stamped_on_the_agent_span(instrumentor, span_exporter):
+    """With the Moda SDK installed, the prompt version chosen by moda.prompt
+    is written on the agent span, as on other model calls."""
+    exposures = pytest.importorskip("traceloop.sdk.exposures")
+    context = pytest.importorskip("traceloop.sdk.context")
+
+    client = _make_client([
+        StreamEvent("message_start", input_tokens=1),
+        AssistantMessage(text_blocks=1),
+        ResultMessage(),
+    ])
+    try:
+        with context.set_conversation_id("c_1"):
+            exposures.record_prompt_version("support.triage", "pv_6f1d2c")
+            await client.query("Hello")
+            async for _ in client.receive_response():
+                pass
+        other = _make_client([StreamEvent("message_start", input_tokens=1), ResultMessage()])
+        with context.set_conversation_id("c_2"):  # another conversation: not attributed
+            await other.query("Hello")
+            async for _ in other.receive_response():
+                pass
+    finally:
+        exposures.clear_exposures()
+
+    first, second = span_exporter.get_finished_spans()
+    assert first.attributes["moda.prompt_key"] == "support.triage"
+    assert first.attributes["moda.prompt_version_id"] == "pv_6f1d2c"
+    assert "moda.prompt_version_id" not in second.attributes
