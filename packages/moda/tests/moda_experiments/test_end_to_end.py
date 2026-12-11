@@ -162,3 +162,117 @@ def test_a_sample_agent_run_exports_the_exposures_over_otlp(stub, capsys):
                 for key in sorted(attributes):
                     if key.startswith("moda."):
                         print(f"    {key} = {attributes[key]}")
+
+
+IDENTITY_AGENT = '''
+import asyncio
+import socket
+import moda
+from traceloop.sdk.decorators import workflow
+from opentelemetry import trace
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+port = sock.getsockname()[1]
+sock.close()
+moda.init("test-key", endpoint=BASE, disable_batch=True, instruments=set(),
+          experiments=True, rules_url=f"http://127.0.0.1:{port}/v1/rules", wait_for_rules=0.1)
+if RULES is not None:
+    moda.set_rules(RULES)
+calls = []
+@moda.option("support-agent", "v1")
+async def control():
+    await asyncio.sleep(0)
+    calls.append("v1")
+    return "v1"
+@moda.option("support-agent", "v2")
+async def candidate():
+    await asyncio.sleep(0)
+    calls.append("v2")
+    return "v2"
+@workflow(name="identity")
+async def run(user, conversation):
+    explicit = dict(user=user, conversation=conversation) if FORM == "context" else {}
+    return await moda.experiment("support-agent", default=control,
+        options=[control, candidate], **explicit).arun()
+async def request(user, conversation):
+    if FORM == "context":
+        with moda.set_user_id(user), moda.set_conversation_id(conversation):
+            result = await run(user, conversation)
+        assert moda.user_id is None and moda.conversation_id is None
+    else:
+        moda.user_id = user
+        moda.conversation_id = conversation
+        result = await run(user, conversation)
+        moda.user_id = None
+        moda.conversation_id = None
+    return result
+async def main():
+    if FORM == "context":
+        results = await asyncio.gather(request("u1", "c1"), request("u2", "c2"))
+    else:
+        results = [await request("u1", "c1"), await request("u2", "c2")]
+    assert results == calls == [EXPECTED, EXPECTED], (results, calls)
+    assert moda.user_id is None and moda.conversation_id is None
+    tracer = trace.get_tracer("identity-check")
+    with tracer.start_as_current_span("after-request"):
+        pass
+    with moda.set_user_id("ambient-user"), moda.set_conversation_id("ambient-conversation"):
+        with tracer.start_as_current_span("owned", attributes={
+            "moda.user_id": "own-user", "moda.conversation_id": "own-conversation"
+        }):
+            pass
+asyncio.run(main())
+moda.flush()
+'''
+
+
+def test_workflow_option_identity_over_otlp(stub, example_rules):
+    """Both setter forms, cold fallback and both arms, isolated across requests.
+
+    Multiple exposure carriers are intentional: assert identity at the wire,
+    not a guessed Health delta. Ingest owns decision deduplication.
+    """
+    for form in ("module", "context"):
+        for arm in (None, "v1", "v2"):
+            stub.posts.clear()
+            rules = None
+            if arm:
+                rules = example_rules
+                rules["experiments"]["support-agent"]["policy"]["split"] = [{"option": arm, "size": 10000}]
+            code = (f"BASE={stub.base!r}\nFORM={form!r}\nRULES={rules!r}\nEXPECTED={arm or 'v1'!r}\n"
+                    + IDENTITY_AGENT)
+            done = subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, text=True, timeout=30,
+                env={**os.environ, "TRACELOOP_METRICS_ENABLED": "false", "TRACELOOP_LOGGING_ENABLED": "false"},
+            )
+            assert done.returncode == 0, (form, arm, done.stdout, done.stderr)
+            spans = []
+            for post in stub.posts:
+                if post["path"] == "/v1/traces":
+                    request = ExportTraceServiceRequest()
+                    request.ParseFromString(post["body"])
+                    spans.extend((s, {a.key: value_of(a.value) for a in s.attributes})
+                                 for r in request.resource_spans for sc in r.scope_spans for s in sc.spans)
+            roots = [(s, a) for s, a in spans if s.name == "identity.workflow"]
+            options = [(s, a) for s, a in spans if s.name == "moda.experiment.option"]
+            assert len(roots) == len(options) == 2
+            assert {a["moda.conversation_id"] for _, a in roots} == {"c1", "c2"}
+            for root, attrs in roots:
+                conversation = attrs["moda.conversation_id"]
+                assert attrs["moda.user_id"] == "u" + conversation[1:]
+                [(option, child)] = [(s, a) for s, a in options if s.parent_span_id == root.span_id]
+                assert option.trace_id == root.trace_id
+                assert child["moda.conversation_id"] == conversation
+                assert child["moda.user_id"] == attrs["moda.user_id"]
+                exposures = json.loads(attrs["moda.exposures"])
+                assert exposures == json.loads(child["moda.exposures"])
+                assert len(exposures) == 1
+                assert exposures[0]["option"] == (arm or "v1")
+                assert exposures[0]["reason"] == ("experiment" if arm else "no_rules")
+                if arm:
+                    assert exposures[0]["unit_id"] == conversation
+            [after] = [a for s, a in spans if s.name == "after-request"]
+            assert not {"moda.conversation_id", "moda.user_id", "moda.exposures"} & after.keys()
+            [owned] = [a for s, a in spans if s.name == "owned"]
+            assert owned["moda.conversation_id"] == "own-conversation"
+            assert owned["moda.user_id"] == "own-user"

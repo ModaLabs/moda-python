@@ -152,12 +152,14 @@ def test_with_no_rules_the_decision_is_still_stamped(exporter):
     ]
 
 
-def test_spans_carry_nothing_new_when_no_decision_was_made(exporter):
-    """Additive: without a call to the new API, spans are what they were."""
+def test_spans_carry_identity_but_no_exposure_when_no_decision_was_made(exporter):
+    """Explicit identity applies independently of experiments; no decision is invented."""
     moda.conversation_id = "c_1"
     turn()
     (span,) = spans_named(exporter, "turn.workflow")
-    assert not [name for name in span.attributes if name.startswith("moda.")]
+    assert span.attributes["moda.conversation_id"] == "c_1"
+    assert "moda.exposures" not in span.attributes
+    assert not [name for name in span.attributes if name.startswith("moda.experiment")]
     assert exposures_attribute() is None
 
 
