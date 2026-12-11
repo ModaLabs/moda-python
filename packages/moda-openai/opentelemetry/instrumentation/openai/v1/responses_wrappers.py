@@ -163,7 +163,28 @@ def _capture_conversation_ids() -> dict[str, Optional[str]]:
         from traceloop.sdk.conversation import get_conversation_id, get_user_id
     except ImportError:  # Moda SDK not installed
         return {}
-    return {"conversation_id": get_conversation_id(), "user_id": get_user_id()}
+    ids = {"conversation_id": get_conversation_id(), "user_id": get_user_id()}
+    try:
+        # Experiment decisions made so far (moda.decide), as the span attribute
+        # value. Captured with the IDs because the span is created later, and
+        # possibly in another context.
+        from traceloop.sdk.exposures import exposures_attribute
+
+        ids["exposures"] = exposures_attribute()
+    except ImportError:  # a Moda SDK without experiments
+        pass
+    try:
+        # The prompt version chosen by moda.prompt, captured for the same
+        # reason. The span is not an LLM span when it starts, so the SDK's
+        # span processor does not attribute it either.
+        from traceloop.sdk.exposures import prompt_version_attributes
+
+        prompt = prompt_version_attributes()
+        if prompt:
+            ids["prompt_key"], ids["prompt_version_id"] = prompt
+    except ImportError:
+        pass
+    return ids
 
 
 class TracedData(pydantic.BaseModel):
@@ -267,6 +288,21 @@ def prepare_kwargs_for_shared_attributes(kwargs):
     return prepared_kwargs
 
 
+def _drop_span_attribute(span: Span, name: str) -> None:
+    """Take an attribute off a span that has not ended. OpenTelemetry has no
+    call for it, so fall back to an empty list, which ingest reads as nothing."""
+    try:
+        attributes = getattr(span, "attributes", None)
+        if not attributes or name not in attributes:
+            return
+        try:
+            del span._attributes[name]  # type: ignore[attr-defined]
+        except Exception:
+            span.set_attribute(name, "[]")
+    except Exception:
+        pass
+
+
 def _set_conversation_attributes(traced_response: TracedData, span: Span) -> None:
     """moda.conversation_id and moda.user_id, as the chat wrapper sets them, so a
     Responses turn joins its conversation instead of one derived by ingest."""
@@ -291,6 +327,20 @@ def _set_conversation_attributes(traced_response: TracedData, span: Span) -> Non
     user_id = traced_response.conversation_ids.get("user_id")
     if user_id:
         _set_span_attribute(span, "moda.user_id", user_id)
+    if "exposures" in traced_response.conversation_ids:
+        # What was captured with the request is the whole answer, also when it
+        # is nothing: this span may be created while another conversation is
+        # current, whose decisions the span processor has just written on it.
+        exposures = traced_response.conversation_ids.get("exposures")
+        if exposures:
+            _set_span_attribute(span, "moda.exposures", exposures)
+        else:
+            _drop_span_attribute(span, "moda.exposures")
+    prompt_key = traced_response.conversation_ids.get("prompt_key")
+    prompt_version_id = traced_response.conversation_ids.get("prompt_version_id")
+    if prompt_key and prompt_version_id:
+        _set_span_attribute(span, "moda.prompt_key", prompt_key)
+        _set_span_attribute(span, "moda.prompt_version_id", prompt_version_id)
 
 
 def set_data_attributes(traced_response: TracedData, span: Span):

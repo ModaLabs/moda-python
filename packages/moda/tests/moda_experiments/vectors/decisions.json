@@ -1,0 +1,4871 @@
+{
+  "description": "decide(documents[document], key, context, settings) gives expect. document null means no rules were loaded. documents.example is rules.example.json; it is repeated here so this file stands alone. A missing expect.value means the decision has no value.",
+  "documents": {
+    "example": {
+      "schemaVersion": 1,
+      "version": 412,
+      "generatedAt": "2026-12-04T19:02:11Z",
+      "environment": "production",
+      "experiments": {
+        "support-agent.config": {
+          "type": "ab",
+          "status": "running",
+          "unit": "user",
+          "salt": "k3f9",
+          "decision": "local",
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "in",
+              "values": [
+                "pro",
+                "team"
+              ]
+            }
+          ],
+          "traffic": 2000,
+          "optionsFrom": "moda",
+          "options": [
+            {
+              "name": "control",
+              "value": {
+                "model": "model-a",
+                "temperature": 0.2
+              },
+              "version": "9c1e04b2"
+            },
+            {
+              "name": "candidate",
+              "value": {
+                "model": "model-b",
+                "temperature": 0.2
+              },
+              "version": "51d7a3f0"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "support-agent": {
+          "type": "bandit",
+          "status": "running",
+          "unit": "conversation",
+          "salt": "Zr8_q2",
+          "decision": "local",
+          "traffic": 10000,
+          "optionsFrom": "code",
+          "options": [
+            {
+              "name": "v1",
+              "version": "a41c9e77"
+            },
+            {
+              "name": "v2",
+              "version": "0be2d615"
+            },
+            {
+              "name": "v3",
+              "version": "77f0c2aa"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 14,
+            "split": [
+              {
+                "option": "v1",
+                "size": 3334
+              },
+              {
+                "option": "v2",
+                "size": 2500
+              },
+              {
+                "option": "v1",
+                "size": 833
+              },
+              {
+                "option": "v3",
+                "size": 2500
+              },
+              {
+                "option": "v1",
+                "size": 833
+              }
+            ]
+          }
+        },
+        "support.triage": {
+          "type": "rollout",
+          "status": "running",
+          "unit": "user",
+          "salt": "p7Lm",
+          "decision": "local",
+          "traffic": 10000,
+          "optionsFrom": "moda",
+          "options": [
+            {
+              "name": "v6",
+              "prompt": {
+                "key": "support.triage",
+                "versionId": "pv_6f1d2c"
+              }
+            },
+            {
+              "name": "v7",
+              "prompt": {
+                "key": "support.triage",
+                "versionId": "pv_a90b37"
+              }
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 3,
+            "split": [
+              {
+                "option": "v6",
+                "size": 9000
+              },
+              {
+                "option": "v7",
+                "size": 1000
+              }
+            ]
+          }
+        },
+        "checkout.tooling": {
+          "type": "ab",
+          "status": "paused",
+          "unit": "organization",
+          "salt": "c0Ld",
+          "decision": "local",
+          "traffic": 5000,
+          "optionsFrom": "moda",
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "parallel-tools"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 2,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "parallel-tools",
+                "size": 5000
+              }
+            ]
+          }
+        }
+      }
+    },
+    "edge": {
+      "schemaVersion": 1,
+      "version": 7,
+      "generatedAt": "2026-12-05T00:00:00Z",
+      "experiments": {
+        "plain": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "paused": {
+          "status": "paused",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "paused-and-broken": {
+          "status": "paused",
+          "unit": "user",
+          "salt": "not a salt",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "martian",
+            "epoch": 4
+          }
+        },
+        "unknown-status": {
+          "status": "archived",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "zero-traffic": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 0,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "full-rollout": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "v2",
+              "value": {
+                "model": "model-b"
+              }
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 3,
+            "split": [
+              {
+                "option": "v2",
+                "size": 10000
+              }
+            ]
+          }
+        },
+        "by-conversation": {
+          "status": "running",
+          "unit": "conversation",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "by-organization": {
+          "status": "running",
+          "unit": "organization",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "by-device": {
+          "status": "running",
+          "unit": "device",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "cloud": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "cloud",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "needs-segments": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "requires": [
+            "segments"
+          ]
+        },
+        "future-policy": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "segment_weights",
+            "epoch": 9,
+            "by": [
+              "moda.cohort"
+            ],
+            "splits": {}
+          }
+        },
+        "future-policy-with-fallback": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "segment_weights",
+            "epoch": 9,
+            "by": [
+              "moda.cohort"
+            ],
+            "splits": {},
+            "fallback": {
+              "kind": "weights",
+              "split": [
+                {
+                  "option": "control",
+                  "size": 2000
+                },
+                {
+                  "option": "candidate",
+                  "size": 8000
+                }
+              ]
+            }
+          }
+        },
+        "future-operator": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "matches_regex",
+              "values": [
+                "^pro"
+              ]
+            }
+          ]
+        },
+        "future-condition-shape": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "any": [
+                {
+                  "attribute": "plan",
+                  "op": "in",
+                  "values": [
+                    "pro"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "bad-salt": {
+          "status": "running",
+          "unit": "user",
+          "salt": "has:colon",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "bad-traffic": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 0.5,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "bad-split-sum": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 4999
+              }
+            ]
+          }
+        },
+        "bad-split-option": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "ghost",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "bad-operands": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "age",
+              "op": "gt",
+              "values": [
+                "18"
+              ]
+            }
+          ]
+        },
+        "overrides": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 0,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "overrides": {
+            "qa-1": "candidate",
+            "qa-2": "ghost"
+          }
+        },
+        "value-kinds": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "text",
+              "value": "hello"
+            },
+            {
+              "name": "empty-text",
+              "value": ""
+            },
+            {
+              "name": "count",
+              "value": 5
+            },
+            {
+              "name": "zero",
+              "value": 0
+            },
+            {
+              "name": "flag-off",
+              "value": false
+            },
+            {
+              "name": "list",
+              "value": [
+                1,
+                2
+              ]
+            },
+            {
+              "name": "config",
+              "value": {
+                "model": "model-b"
+              }
+            },
+            {
+              "name": "nothing",
+              "value": null
+            },
+            {
+              "name": "name-only"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "config",
+                "size": 10000
+              }
+            ]
+          },
+          "overrides": {
+            "u-text": "text",
+            "u-empty-text": "empty-text",
+            "u-count": "count",
+            "u-zero": "zero",
+            "u-flag-off": "flag-off",
+            "u-list": "list",
+            "u-nothing": "nothing",
+            "u-name-only": "name-only"
+          }
+        },
+        "code-options": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "v1",
+              "source": "code"
+            },
+            {
+              "name": "v2",
+              "source": "code"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "v1",
+                "size": 5000
+              },
+              {
+                "option": "v2",
+                "size": 5000
+              }
+            ]
+          }
+        },
+        "t-in": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "in",
+              "values": [
+                "pro",
+                "team"
+              ]
+            }
+          ]
+        },
+        "t-in-number": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "seats",
+              "op": "in",
+              "values": [
+                1,
+                5
+              ]
+            }
+          ]
+        },
+        "t-in-bool": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "beta",
+              "op": "in",
+              "values": [
+                true
+              ]
+            }
+          ]
+        },
+        "t-not-in": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "not_in",
+              "values": [
+                "free"
+              ]
+            }
+          ]
+        },
+        "t-exists": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "exists"
+            }
+          ]
+        },
+        "t-not-exists": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "not_exists"
+            }
+          ]
+        },
+        "t-gt": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "seats",
+              "op": "gt",
+              "values": [
+                10
+              ]
+            }
+          ]
+        },
+        "t-gte": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "seats",
+              "op": "gte",
+              "values": [
+                10
+              ]
+            }
+          ]
+        },
+        "t-lt": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "seats",
+              "op": "lt",
+              "values": [
+                10
+              ]
+            }
+          ]
+        },
+        "t-lte": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "seats",
+              "op": "lte",
+              "values": [
+                10
+              ]
+            }
+          ]
+        },
+        "t-starts": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "email",
+              "op": "starts_with",
+              "values": [
+                "qa+",
+                "test+"
+              ]
+            }
+          ]
+        },
+        "t-ends": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "email",
+              "op": "ends_with",
+              "values": [
+                "@example.com"
+              ]
+            }
+          ]
+        },
+        "t-contains": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "locale",
+              "op": "contains",
+              "values": [
+                "-CA"
+              ]
+            }
+          ]
+        },
+        "t-and": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "in",
+              "values": [
+                "pro"
+              ]
+            },
+            {
+              "attribute": "seats",
+              "op": "gte",
+              "values": [
+                5
+              ]
+            }
+          ]
+        },
+        "t-user-id": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "moda.user_id",
+              "op": "in",
+              "values": [
+                "user-1"
+              ]
+            }
+          ]
+        },
+        "t-starts-half-pair": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "name",
+              "op": "starts_with",
+              "values": [
+                "\ud83d"
+              ]
+            }
+          ]
+        },
+        "t-ends-half-pair": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "name",
+              "op": "ends_with",
+              "values": [
+                "\ude00"
+              ]
+            }
+          ]
+        },
+        "t-contains-half-pair": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "name",
+              "op": "contains",
+              "values": [
+                "\ude00"
+              ]
+            }
+          ]
+        },
+        "t-in-half-pair": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "name",
+              "op": "in",
+              "values": [
+                "\ud83d"
+              ]
+            }
+          ]
+        },
+        "t-miss-then-unsupported": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          },
+          "targeting": [
+            {
+              "attribute": "plan",
+              "op": "in",
+              "values": [
+                "pro"
+              ]
+            },
+            {
+              "attribute": "plan",
+              "op": "matches_regex",
+              "values": [
+                "x"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "future-schema": {
+      "schemaVersion": 2,
+      "version": 99,
+      "experiments": {
+        "plain": {
+          "status": "running",
+          "unit": "user",
+          "salt": "edge",
+          "decision": "local",
+          "traffic": 10000,
+          "options": [
+            {
+              "name": "control"
+            },
+            {
+              "name": "candidate"
+            }
+          ],
+          "policy": {
+            "kind": "weights",
+            "epoch": 1,
+            "split": [
+              {
+                "option": "control",
+                "size": 5000
+              },
+              {
+                "option": "candidate",
+                "size": 5000
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "example: user-1 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-b",
+          "temperature": 0.2
+        }
+      }
+    },
+    {
+      "name": "example: user-2 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-2",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-2",
+        "value": {
+          "model": "model-a",
+          "temperature": 0.2
+        }
+      }
+    },
+    {
+      "name": "example: user-3 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-3",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-3"
+      }
+    },
+    {
+      "name": "example: user-4 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-4",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-4"
+      }
+    },
+    {
+      "name": "example: user-5 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-5",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-5"
+      }
+    },
+    {
+      "name": "example: user-6 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-6",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-6"
+      }
+    },
+    {
+      "name": "example: user-7 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-7",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-7"
+      }
+    },
+    {
+      "name": "example: user-8 on a pro plan",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-8",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-8"
+      }
+    },
+    {
+      "name": "example: free plan misses targeting",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "example: no plan attribute misses targeting",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-1",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-1"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-1"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-2",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-2"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-2"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-3",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-3"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-3"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-4",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-4"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-4"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-5",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-5"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v3",
+        "probability": 0.25,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-5"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-6",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-6"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-6"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-7",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-7"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v2",
+        "probability": 0.25,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-7"
+      }
+    },
+    {
+      "name": "example: name-only options by conversation, c-8",
+      "document": "example",
+      "key": "support-agent",
+      "context": {
+        "user": "user-1",
+        "conversation": "c-8"
+      },
+      "expect": {
+        "key": "support-agent",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 14,
+        "unit": "conversation",
+        "unitId": "c-8"
+      }
+    },
+    {
+      "name": "example: prompt rollout, user-1",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v6",
+        "probability": 0.9,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "example: prompt rollout, user-2",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-2"
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v6",
+        "probability": 0.9,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-2"
+      }
+    },
+    {
+      "name": "example: prompt rollout, user-3",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-3"
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v6",
+        "probability": 0.9,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-3"
+      }
+    },
+    {
+      "name": "example: paused experiment",
+      "document": "example",
+      "key": "checkout.tooling",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "checkout.tooling",
+        "option": null,
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 412,
+        "epoch": 2,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "example: prompt v6 when the deploy carries only v6, user-1",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "knownPromptVersions": [
+          "pv_6f1d2c"
+        ]
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v6",
+        "probability": 0.9,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "example: prompt v6 when the deploy carries both, user-1",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "knownPromptVersions": [
+          "pv_6f1d2c",
+          "pv_a90b37"
+        ]
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v6",
+        "probability": 0.9,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "example: prompt v7 when the deploy carries only v6, user-16",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-16"
+      },
+      "settings": {
+        "knownPromptVersions": [
+          "pv_6f1d2c"
+        ]
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": null,
+        "probability": null,
+        "reason": "unknown_option",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-16"
+      }
+    },
+    {
+      "name": "example: prompt v7 when the deploy carries both, user-16",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-16"
+      },
+      "settings": {
+        "knownPromptVersions": [
+          "pv_6f1d2c",
+          "pv_a90b37"
+        ]
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v7",
+        "probability": 0.1,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-16"
+      }
+    },
+    {
+      "name": "example: a prompt version list does not affect an option that is not a prompt",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "settings": {
+        "knownPromptVersions": []
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-b",
+          "temperature": 0.2
+        }
+      }
+    },
+    {
+      "name": "example: object value where an object is expected",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "settings": {
+        "valueKind": "object"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-b",
+          "temperature": 0.2
+        }
+      }
+    },
+    {
+      "name": "example: object value where a string is expected",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "settings": {
+        "valueKind": "string"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "example: a typed call does not change a decision that serves the default",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "valueKind": "string"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "typed value: a string",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-text"
+      },
+      "settings": {
+        "valueKind": "string"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "text",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-text",
+        "value": "hello"
+      }
+    },
+    {
+      "name": "typed value: an empty string is still a string",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-empty-text"
+      },
+      "settings": {
+        "valueKind": "string"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "empty-text",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-empty-text",
+        "value": ""
+      }
+    },
+    {
+      "name": "typed value: a number",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-count"
+      },
+      "settings": {
+        "valueKind": "number"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "count",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-count",
+        "value": 5
+      }
+    },
+    {
+      "name": "typed value: zero is still a number",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-zero"
+      },
+      "settings": {
+        "valueKind": "number"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "zero",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-zero",
+        "value": 0
+      }
+    },
+    {
+      "name": "typed value: false is still a boolean",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-flag-off"
+      },
+      "settings": {
+        "valueKind": "boolean"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "flag-off",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-flag-off",
+        "value": false
+      }
+    },
+    {
+      "name": "typed value: an array",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-list"
+      },
+      "settings": {
+        "valueKind": "array"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "list",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-list",
+        "value": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "name": "typed value: an object",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "valueKind": "object"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "config",
+        "probability": 1,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-b"
+        }
+      }
+    },
+    {
+      "name": "typed value: a number where a string is expected",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-count"
+      },
+      "settings": {
+        "valueKind": "string"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-count"
+      }
+    },
+    {
+      "name": "typed value: a string where a number is expected",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-text"
+      },
+      "settings": {
+        "valueKind": "number"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-text"
+      }
+    },
+    {
+      "name": "typed value: a boolean where a number is expected",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-flag-off"
+      },
+      "settings": {
+        "valueKind": "number"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-flag-off"
+      }
+    },
+    {
+      "name": "typed value: a number where a boolean is expected",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-zero"
+      },
+      "settings": {
+        "valueKind": "boolean"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-zero"
+      }
+    },
+    {
+      "name": "typed value: an array where an object is expected",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-list"
+      },
+      "settings": {
+        "valueKind": "object"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-list"
+      }
+    },
+    {
+      "name": "typed value: an object where an array is expected",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "valueKind": "array"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "typed value: null where an object is expected",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-nothing"
+      },
+      "settings": {
+        "valueKind": "object"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-nothing"
+      }
+    },
+    {
+      "name": "typed value: an option with no value",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-name-only"
+      },
+      "settings": {
+        "valueKind": "string"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-name-only"
+      }
+    },
+    {
+      "name": "typed value: an option with no value is fine when no value is asked for",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-name-only"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "name-only",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-name-only"
+      }
+    },
+    {
+      "name": "typed value: an option the process lacks is unknown_option before its value is looked at",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-count"
+      },
+      "settings": {
+        "knownOptions": [
+          "config"
+        ],
+        "valueKind": "string"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": null,
+        "probability": null,
+        "reason": "unknown_option",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-count"
+      }
+    },
+    {
+      "name": "prompt form: an option with a prompt reference the deploy carries",
+      "document": "example",
+      "key": "support.triage",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "valueKind": "prompt",
+        "knownPromptVersions": [
+          "pv_6f1d2c"
+        ]
+      },
+      "expect": {
+        "key": "support.triage",
+        "option": "v6",
+        "probability": 0.9,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "prompt form: an option with no prompt reference",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "settings": {
+        "valueKind": "prompt"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "prompt form: a name-only option",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "valueKind": "prompt"
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "default: the name is returned when no option is served",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "default": "control"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "control",
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "default: name and value are separate and both returned",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "default": "control",
+        "defaultValue": {
+          "model": "model-a"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "control",
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-a"
+        }
+      }
+    },
+    {
+      "name": "default: a value alone leaves the option null",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "defaultValue": "gpt-4o"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": "gpt-4o"
+      }
+    },
+    {
+      "name": "default: a string value that looks like an option name is still a value",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "settings": {
+        "defaultValue": "control"
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": "control"
+      }
+    },
+    {
+      "name": "default: null, false and zero are values",
+      "document": "edge",
+      "key": "paused",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "off",
+        "defaultValue": null
+      },
+      "expect": {
+        "key": "paused",
+        "option": "off",
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null,
+        "value": null
+      }
+    },
+    {
+      "name": "default: a default that is not a valid option name is ignored",
+      "document": "edge",
+      "key": "paused",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "You are a helpful assistant."
+      },
+      "expect": {
+        "key": "paused",
+        "option": null,
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "default: a default need not be one of the listed options",
+      "document": "edge",
+      "key": "paused",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "legacy"
+      },
+      "expect": {
+        "key": "paused",
+        "option": "legacy",
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "default: returned with no rules loaded",
+      "document": null,
+      "key": "plain",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "default": "control",
+        "defaultValue": 0
+      },
+      "expect": {
+        "key": "plain",
+        "option": "control",
+        "probability": null,
+        "reason": "no_rules",
+        "rulesVersion": null,
+        "epoch": null,
+        "unit": null,
+        "unitId": null,
+        "value": 0
+      }
+    },
+    {
+      "name": "default: returned for unknown_option",
+      "document": "edge",
+      "key": "code-options",
+      "context": {
+        "user": "user-3"
+      },
+      "settings": {
+        "knownOptions": [
+          "v1"
+        ],
+        "default": "v1"
+      },
+      "expect": {
+        "key": "code-options",
+        "option": "v1",
+        "probability": null,
+        "reason": "unknown_option",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-3"
+      }
+    },
+    {
+      "name": "default: returned for invalid_value",
+      "document": "edge",
+      "key": "value-kinds",
+      "context": {
+        "user": "u-count"
+      },
+      "settings": {
+        "valueKind": "string",
+        "default": "text",
+        "defaultValue": "fallback"
+      },
+      "expect": {
+        "key": "value-kinds",
+        "option": "text",
+        "probability": null,
+        "reason": "invalid_value",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "u-count",
+        "value": "fallback"
+      }
+    },
+    {
+      "name": "default: not used when an option is served",
+      "document": "example",
+      "key": "support-agent.config",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "settings": {
+        "default": "control",
+        "defaultValue": {
+          "model": "model-a"
+        }
+      },
+      "expect": {
+        "key": "support-agent.config",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 412,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-b",
+          "temperature": 0.2
+        }
+      }
+    },
+    {
+      "name": "example: experiment not in the document",
+      "document": "example",
+      "key": "does-not-exist",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "does-not-exist",
+        "option": null,
+        "probability": null,
+        "reason": "default",
+        "rulesVersion": 412,
+        "epoch": null,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "no rules document",
+      "document": null,
+      "key": "plain",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "no_rules",
+        "rulesVersion": null,
+        "epoch": null,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "a newer schema version is not read",
+      "document": "future-schema",
+      "key": "plain",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "no_rules",
+        "rulesVersion": null,
+        "epoch": null,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "plain 50/50, user-1",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "plain",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "plain 50/50, user-2",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "user-2"
+      },
+      "expect": {
+        "key": "plain",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-2"
+      }
+    },
+    {
+      "name": "plain 50/50, user-3",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "user-3"
+      },
+      "expect": {
+        "key": "plain",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-3"
+      }
+    },
+    {
+      "name": "plain 50/50, user-4",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "user-4"
+      },
+      "expect": {
+        "key": "plain",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-4"
+      }
+    },
+    {
+      "name": "paused",
+      "document": "edge",
+      "key": "paused",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "paused",
+        "option": null,
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "paused wins over an entry that is otherwise unreadable",
+      "document": "edge",
+      "key": "paused-and-broken",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "paused-and-broken",
+        "option": null,
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 4,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "unknown status is treated as not running",
+      "document": "edge",
+      "key": "unknown-status",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "unknown-status",
+        "option": null,
+        "probability": null,
+        "reason": "disabled",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "zero traffic",
+      "document": "edge",
+      "key": "zero-traffic",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "zero-traffic",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "full rollout of one option with a value",
+      "document": "edge",
+      "key": "full-rollout",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "full-rollout",
+        "option": "v2",
+        "probability": 1,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 3,
+        "unit": "user",
+        "unitId": "user-1",
+        "value": {
+          "model": "model-b"
+        }
+      }
+    },
+    {
+      "name": "unknown unit",
+      "document": "edge",
+      "key": "by-device",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "by-device",
+        "option": null,
+        "probability": null,
+        "reason": "unsupported",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "cloud decision mode without cloud support",
+      "document": "edge",
+      "key": "cloud",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "cloud",
+        "option": null,
+        "probability": null,
+        "reason": "unsupported",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "required feature the SDK lacks",
+      "document": "edge",
+      "key": "needs-segments",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "needs-segments",
+        "option": null,
+        "probability": null,
+        "reason": "unsupported",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": null,
+        "unitId": null
+      }
+    },
+    {
+      "name": "required feature the SDK has",
+      "document": "edge",
+      "key": "needs-segments",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "features": [
+          "segments"
+        ]
+      },
+      "expect": {
+        "key": "needs-segments",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "unknown policy kind without a fallback",
+      "document": "edge",
+      "key": "future-policy",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "future-policy",
+        "option": null,
+        "probability": null,
+        "reason": "unsupported",
+        "rulesVersion": 7,
+        "epoch": 9,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "unknown policy kind with a weights fallback, user-1",
+      "document": "edge",
+      "key": "future-policy-with-fallback",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "future-policy-with-fallback",
+        "option": "candidate",
+        "probability": 0.8,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 9,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "unknown policy kind with a weights fallback, user-2",
+      "document": "edge",
+      "key": "future-policy-with-fallback",
+      "context": {
+        "user": "user-2"
+      },
+      "expect": {
+        "key": "future-policy-with-fallback",
+        "option": "candidate",
+        "probability": 0.8,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 9,
+        "unit": "user",
+        "unitId": "user-2"
+      }
+    },
+    {
+      "name": "unknown policy kind with a weights fallback, user-3",
+      "document": "edge",
+      "key": "future-policy-with-fallback",
+      "context": {
+        "user": "user-3"
+      },
+      "expect": {
+        "key": "future-policy-with-fallback",
+        "option": "candidate",
+        "probability": 0.8,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 9,
+        "unit": "user",
+        "unitId": "user-3"
+      }
+    },
+    {
+      "name": "unknown targeting operator",
+      "document": "edge",
+      "key": "future-operator",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "future-operator",
+        "option": null,
+        "probability": null,
+        "reason": "unsupported",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "unknown condition shape",
+      "document": "edge",
+      "key": "future-condition-shape",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "future-condition-shape",
+        "option": null,
+        "probability": null,
+        "reason": "unsupported",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "a failed condition does not hide an unknown operator",
+      "document": "edge",
+      "key": "t-miss-then-unsupported",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "expect": {
+        "key": "t-miss-then-unsupported",
+        "option": null,
+        "probability": null,
+        "reason": "unsupported",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "salt outside the allowed characters",
+      "document": "edge",
+      "key": "bad-salt",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "bad-salt",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "traffic that is not an integer",
+      "document": "edge",
+      "key": "bad-traffic",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "bad-traffic",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "split that does not sum to 10000",
+      "document": "edge",
+      "key": "bad-split-sum",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "bad-split-sum",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "split naming an option that is not listed",
+      "document": "edge",
+      "key": "bad-split-option",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "bad-split-option",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "numeric operator with a string operand",
+      "document": "edge",
+      "key": "bad-operands",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "age": 30
+        }
+      },
+      "expect": {
+        "key": "bad-operands",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "unit is conversation",
+      "document": "edge",
+      "key": "by-conversation",
+      "context": {
+        "user": "user-1",
+        "conversation": "conv-1"
+      },
+      "expect": {
+        "key": "by-conversation",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "conversation",
+        "unitId": "conv-1"
+      }
+    },
+    {
+      "name": "unit is conversation, none given",
+      "document": "edge",
+      "key": "by-conversation",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "by-conversation",
+        "option": null,
+        "probability": null,
+        "reason": "missing_unit",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "conversation",
+        "unitId": null
+      }
+    },
+    {
+      "name": "unit is organization",
+      "document": "edge",
+      "key": "by-organization",
+      "context": {
+        "user": "user-1",
+        "organization": "org-1"
+      },
+      "expect": {
+        "key": "by-organization",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "organization",
+        "unitId": "org-1"
+      }
+    },
+    {
+      "name": "no user",
+      "document": "edge",
+      "key": "plain",
+      "context": {},
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "missing_unit",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "empty user ID",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": ""
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "missing_unit",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "integer user ID is hashed as its digits",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": 42
+      },
+      "expect": {
+        "key": "plain",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "42"
+      }
+    },
+    {
+      "name": "string \"42\" gives the same answer as the integer",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "42"
+      },
+      "expect": {
+        "key": "plain",
+        "option": "candidate",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "42"
+      }
+    },
+    {
+      "name": "fractional user ID is rejected",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": 1.5
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "missing_unit",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "boolean user ID is rejected",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": true
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "missing_unit",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "user ID over 512 bytes is rejected",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      },
+      "expect": {
+        "key": "plain",
+        "option": null,
+        "probability": null,
+        "reason": "missing_unit",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "non-ASCII user ID",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "ユーザー42"
+      },
+      "expect": {
+        "key": "plain",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "ユーザー42"
+      }
+    },
+    {
+      "name": "emoji user ID",
+      "document": "edge",
+      "key": "plain",
+      "context": {
+        "user": "😀"
+      },
+      "expect": {
+        "key": "plain",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "😀"
+      }
+    },
+    {
+      "name": "override beats zero traffic",
+      "document": "edge",
+      "key": "overrides",
+      "context": {
+        "user": "qa-1"
+      },
+      "expect": {
+        "key": "overrides",
+        "option": "candidate",
+        "probability": null,
+        "reason": "override",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "qa-1"
+      }
+    },
+    {
+      "name": "override naming an unlisted option is ignored",
+      "document": "edge",
+      "key": "overrides",
+      "context": {
+        "user": "qa-2"
+      },
+      "expect": {
+        "key": "overrides",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "qa-2"
+      }
+    },
+    {
+      "name": "no override for this unit",
+      "document": "edge",
+      "key": "overrides",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "overrides",
+        "option": null,
+        "probability": null,
+        "reason": "traffic_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "process only has v1, user-1",
+      "document": "edge",
+      "key": "code-options",
+      "context": {
+        "user": "user-1"
+      },
+      "settings": {
+        "knownOptions": [
+          "v1"
+        ]
+      },
+      "expect": {
+        "key": "code-options",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "process only has v1, user-2",
+      "document": "edge",
+      "key": "code-options",
+      "context": {
+        "user": "user-2"
+      },
+      "settings": {
+        "knownOptions": [
+          "v1"
+        ]
+      },
+      "expect": {
+        "key": "code-options",
+        "option": "v1",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-2"
+      }
+    },
+    {
+      "name": "process only has v1, user-3",
+      "document": "edge",
+      "key": "code-options",
+      "context": {
+        "user": "user-3"
+      },
+      "settings": {
+        "knownOptions": [
+          "v1"
+        ]
+      },
+      "expect": {
+        "key": "code-options",
+        "option": null,
+        "probability": null,
+        "reason": "unknown_option",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-3"
+      }
+    },
+    {
+      "name": "process only has v1, user-4",
+      "document": "edge",
+      "key": "code-options",
+      "context": {
+        "user": "user-4"
+      },
+      "settings": {
+        "knownOptions": [
+          "v1"
+        ]
+      },
+      "expect": {
+        "key": "code-options",
+        "option": null,
+        "probability": null,
+        "reason": "unknown_option",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-4"
+      }
+    },
+    {
+      "name": "in: match",
+      "document": "edge",
+      "key": "t-in",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "team"
+        }
+      },
+      "expect": {
+        "key": "t-in",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: no match",
+      "document": "edge",
+      "key": "t-in",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "expect": {
+        "key": "t-in",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: case matters",
+      "document": "edge",
+      "key": "t-in",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "Pro"
+        }
+      },
+      "expect": {
+        "key": "t-in",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: missing attribute",
+      "document": "edge",
+      "key": "t-in",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "t-in",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: number matches number",
+      "document": "edge",
+      "key": "t-in-number",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 5
+        }
+      },
+      "expect": {
+        "key": "t-in-number",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: string \"5\" does not match number 5",
+      "document": "edge",
+      "key": "t-in-number",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": "5"
+        }
+      },
+      "expect": {
+        "key": "t-in-number",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: true does not match number 1",
+      "document": "edge",
+      "key": "t-in-number",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": true
+        }
+      },
+      "expect": {
+        "key": "t-in-number",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: true matches true",
+      "document": "edge",
+      "key": "t-in-bool",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "beta": true
+        }
+      },
+      "expect": {
+        "key": "t-in-bool",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: number 1 does not match true",
+      "document": "edge",
+      "key": "t-in-bool",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "beta": 1
+        }
+      },
+      "expect": {
+        "key": "t-in-bool",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "not_in: listed value",
+      "document": "edge",
+      "key": "t-not-in",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "free"
+        }
+      },
+      "expect": {
+        "key": "t-not-in",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "not_in: other value",
+      "document": "edge",
+      "key": "t-not-in",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "t-not-in",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "not_in: missing attribute matches",
+      "document": "edge",
+      "key": "t-not-in",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "t-not-in",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "exists: present",
+      "document": "edge",
+      "key": "t-exists",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": ""
+        }
+      },
+      "expect": {
+        "key": "t-exists",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "exists: missing",
+      "document": "edge",
+      "key": "t-exists",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "t-exists",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "exists: null counts as missing",
+      "document": "edge",
+      "key": "t-exists",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": null
+        }
+      },
+      "expect": {
+        "key": "t-exists",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "exists: a list counts as missing",
+      "document": "edge",
+      "key": "t-exists",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": [
+            "pro"
+          ]
+        }
+      },
+      "expect": {
+        "key": "t-exists",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "not_exists: missing",
+      "document": "edge",
+      "key": "t-not-exists",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "t-not-exists",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "not_exists: present",
+      "document": "edge",
+      "key": "t-not-exists",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro"
+        }
+      },
+      "expect": {
+        "key": "t-not-exists",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gt: above",
+      "document": "edge",
+      "key": "t-gt",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 11
+        }
+      },
+      "expect": {
+        "key": "t-gt",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gt: equal",
+      "document": "edge",
+      "key": "t-gt",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 10
+        }
+      },
+      "expect": {
+        "key": "t-gt",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gt: string is never greater",
+      "document": "edge",
+      "key": "t-gt",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": "11"
+        }
+      },
+      "expect": {
+        "key": "t-gt",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gt: missing",
+      "document": "edge",
+      "key": "t-gt",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "t-gt",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gte: equal",
+      "document": "edge",
+      "key": "t-gte",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 10
+        }
+      },
+      "expect": {
+        "key": "t-gte",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gte: fraction below",
+      "document": "edge",
+      "key": "t-gte",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 9.5
+        }
+      },
+      "expect": {
+        "key": "t-gte",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "lt: below",
+      "document": "edge",
+      "key": "t-lt",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 9
+        }
+      },
+      "expect": {
+        "key": "t-lt",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "lt: equal",
+      "document": "edge",
+      "key": "t-lt",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 10
+        }
+      },
+      "expect": {
+        "key": "t-lt",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "lte: equal",
+      "document": "edge",
+      "key": "t-lte",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": 10
+        }
+      },
+      "expect": {
+        "key": "t-lte",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "lte: boolean is not a number",
+      "document": "edge",
+      "key": "t-lte",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "seats": false
+        }
+      },
+      "expect": {
+        "key": "t-lte",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "starts_with: second value matches",
+      "document": "edge",
+      "key": "t-starts",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "email": "test+1@example.com"
+        }
+      },
+      "expect": {
+        "key": "t-starts",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "starts_with: no match",
+      "document": "edge",
+      "key": "t-starts",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "email": "someone@example.com"
+        }
+      },
+      "expect": {
+        "key": "t-starts",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "ends_with: match",
+      "document": "edge",
+      "key": "t-ends",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "email": "someone@example.com"
+        }
+      },
+      "expect": {
+        "key": "t-ends",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "ends_with: case matters",
+      "document": "edge",
+      "key": "t-ends",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "email": "someone@EXAMPLE.com"
+        }
+      },
+      "expect": {
+        "key": "t-ends",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "contains: match",
+      "document": "edge",
+      "key": "t-contains",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "locale": "en-CA"
+        }
+      },
+      "expect": {
+        "key": "t-contains",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "contains: number is not a string",
+      "document": "edge",
+      "key": "t-contains",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "locale": 7
+        }
+      },
+      "expect": {
+        "key": "t-contains",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "starts_with: the first half of a surrogate pair matches",
+      "document": "edge",
+      "key": "t-starts-half-pair",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "name": "😀"
+        }
+      },
+      "expect": {
+        "key": "t-starts-half-pair",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "ends_with: the second half of a surrogate pair matches",
+      "document": "edge",
+      "key": "t-ends-half-pair",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "name": "😀"
+        }
+      },
+      "expect": {
+        "key": "t-ends-half-pair",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "contains: the second half of a surrogate pair matches",
+      "document": "edge",
+      "key": "t-contains-half-pair",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "name": "a😀b"
+        }
+      },
+      "expect": {
+        "key": "t-contains-half-pair",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "contains: half of a pair is not in a string without it",
+      "document": "edge",
+      "key": "t-contains-half-pair",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "name": "aÞ\u0000b"
+        }
+      },
+      "expect": {
+        "key": "t-contains-half-pair",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: half of a surrogate pair is not the whole character",
+      "document": "edge",
+      "key": "t-in-half-pair",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "name": "😀"
+        }
+      },
+      "expect": {
+        "key": "t-in-half-pair",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "all conditions hold",
+      "document": "edge",
+      "key": "t-and",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro",
+          "seats": 5
+        }
+      },
+      "expect": {
+        "key": "t-and",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "one condition fails",
+      "document": "edge",
+      "key": "t-and",
+      "context": {
+        "user": "user-1",
+        "attributes": {
+          "plan": "pro",
+          "seats": 4
+        }
+      },
+      "expect": {
+        "key": "t-and",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "built-in moda.user_id: match",
+      "document": "edge",
+      "key": "t-user-id",
+      "context": {
+        "user": "user-1"
+      },
+      "expect": {
+        "key": "t-user-id",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "built-in moda.user_id: other user",
+      "document": "edge",
+      "key": "t-user-id",
+      "context": {
+        "user": "user-2"
+      },
+      "expect": {
+        "key": "t-user-id",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-2"
+      }
+    },
+    {
+      "name": "a caller attribute named moda.* is ignored",
+      "document": "edge",
+      "key": "t-user-id",
+      "context": {
+        "user": "user-2",
+        "attributes": {
+          "moda.user_id": "user-1"
+        }
+      },
+      "expect": {
+        "key": "t-user-id",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-2"
+      }
+    }
+  ]
+}

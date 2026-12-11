@@ -4,10 +4,13 @@ Creates OpenTelemetry spans with proper parent-child relationships.
 """
 
 import json
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
 from opentelemetry import trace
 from opentelemetry.trace import Span, SpanKind, StatusCode
+
+from traceloop.sdk.conversation import _conversation_id_var, _user_id_var
 
 from moda.vapi.types import (
     VapiCall,
@@ -282,6 +285,34 @@ def _create_all_spans(
     Returns:
         Tuple of (parent_span, list of child_spans).
     """
+    # The call is its own conversation, with its own user. While its spans are
+    # created they are the current ones, so nothing that belongs to whoever is
+    # processing the webhook (an experiment decision, say) is written on them.
+    with _call_identity(call, options):
+        return _create_call_spans(call, options)
+
+
+@contextmanager
+def _call_identity(call: VapiCall, options: Optional[ProcessVapiOptions]) -> Iterator[None]:
+    conversation_id = (options.get("conversation_id") if options else None) or call.get("id")
+    user_id = (options.get("user_id") if options else None) or (call.get("customer") or {}).get("number")
+    tokens = []
+    try:
+        tokens.append((_conversation_id_var, _conversation_id_var.set(conversation_id or None)))
+        tokens.append((_user_id_var, _user_id_var.set(user_id or None)))
+        yield
+    finally:
+        for variable, token in reversed(tokens):
+            try:
+                variable.reset(token)
+            except Exception:
+                pass
+
+
+def _create_call_spans(
+    call: VapiCall,
+    options: Optional[ProcessVapiOptions] = None,
+) -> tuple[Span, list[Span]]:
     child_spans: list[Span] = []
 
     # Create parent call span
