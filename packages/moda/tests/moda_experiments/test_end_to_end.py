@@ -75,6 +75,15 @@ moda.flush()
 """
 
 
+def header(request, name):
+    """A header of a request the stub received. Header names are not case-sensitive,
+    and newer OTLP exporters send them in lower case."""
+    for key, value in request["headers"].items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
 def value_of(any_value):
     return getattr(any_value, any_value.WhichOneof("value"))
 
@@ -106,10 +115,10 @@ def test_a_sample_agent_run_exports_the_exposures_over_otlp(stub, capsys):
 
     # The rules were downloaded with the API key the SDK already has.
     assert stub.requests[0]["path"] == "/v1/rules?environment=production&schemaVersion=1"
-    assert stub.requests[0]["headers"]["Authorization"] == "Bearer test-key"
+    assert header(stub.requests[0], "Authorization") == "Bearer test-key"
     # The traces went out with the same key, as before.
     trace_posts = [post for post in stub.posts if post["path"] == "/v1/traces"]
-    assert trace_posts and all(post["headers"]["Authorization"] == "Bearer test-key" for post in trace_posts)
+    assert trace_posts and all(header(post, "Authorization") == "Bearer test-key" for post in trace_posts)
 
     spans = exported_spans(stub)
     names = [name for name, _ in spans]

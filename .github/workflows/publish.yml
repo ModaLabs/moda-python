@@ -7,6 +7,9 @@ on:
 
 jobs:
   publish-moda:
+    # moda-ai requires moda-openai and moda-anthropic at the versions released
+    # with it, so they must be on PyPI first.
+    needs: [publish-moda-openai, publish-moda-anthropic]
     runs-on: ubuntu-latest
     environment: pypi-moda
     permissions:
