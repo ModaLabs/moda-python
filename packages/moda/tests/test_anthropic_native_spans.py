@@ -5,20 +5,31 @@ From 1.14.0 the Anthropic SDK also traces its own calls. The lockfile has an old
 """
 
 import asyncio
+import gc
 import importlib.util
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import anthropic
 import httpx
+import pydantic
 import pytest
 from opentelemetry import trace
-from opentelemetry.instrumentation.anthropic.recorded_call import recorded_call
+from opentelemetry.context import attach, detach, set_value
+from opentelemetry.instrumentation.anthropic import streaming
+from opentelemetry.instrumentation.anthropic.config import Config
+from opentelemetry.instrumentation.anthropic.recorded_call import RECORDED_CALL_KEY, RecordedCall, recorded_call
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+from opentelemetry.trace import StatusCode
 from traceloop.sdk import Moda
+from traceloop.sdk.tracing.native_spans import NativeDuplicates
+from traceloop.sdk.tracing.tracing import get_default_span_processor
 
 NATIVE_SCOPE = "com.anthropic.sdk.python"
 SDK_TRACES_ITSELF = importlib.util.find_spec("anthropic._tracing") is not None
@@ -29,7 +40,7 @@ MESSAGE = {
 }
 EVENTS = [
     {"type": "message_start", "message": {
-        **MESSAGE, "content": [], "stop_reason": None, "usage": {"input_tokens": 3, "output_tokens": 0}}},
+        **MESSAGE, "content": [], "stop_reason": None, "usage": {"input_tokens": 3, "output_tokens": 1}}},
     {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
     {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}},
     {"type": "content_block_stop", "index": 0},
@@ -39,6 +50,14 @@ EVENTS = [
 ]
 # Clients this old pass httpx an argument that newer httpx versions removed, unless they are given a client.
 NEEDS_HTTP_CLIENT = tuple(map(int, anthropic.__version__.split(".")[:2])) < (0, 40)
+TOOL_EVENTS = [
+    EVENTS[0],
+    {"type": "content_block_start", "index": 0,
+     "content_block": {"type": "tool_use", "id": "toolu_1", "name": "search", "input": {}}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"que'}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": 'ry": 1}'}},
+    *EVENTS[3:],
+]
 PARAMS = {"model": "claude-test", "max_tokens": 5, "messages": [{"role": "user", "content": "Say hello"}]}
 
 
@@ -51,15 +70,20 @@ class FakeAnthropic(BaseHTTPRequestHandler):
         status, content_type, body = 200, "application/json", json.dumps(MESSAGE)
         if request["model"] == "fails":
             status = 529
-            body = json.dumps({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+            body = json.dumps({"type": "error", "error": {"type": "overloaded_error", "message": "busy: Say hello"}})
         elif request.get("stream"):
             content_type = "text/event-stream"
-            body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in EVENTS)
+            events = TOOL_EVENTS if request["model"] == "tool" else EVENTS
+            body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
         self.send_response(status)
         self.send_header("content-type", content_type)
+        stalls = request["model"] == "stalls"
         self.send_header("content-length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body.encode())
+        self.wfile.write(body.encode()[:body.index("event: message_delta") if stalls else None])
+        if stalls:
+            self.wfile.flush()
+            time.sleep(1)
 
 
 @pytest.fixture(scope="module")
@@ -183,6 +207,90 @@ def test_failed_call(exporter, client, async_client):
     assert_one_complete_span(exporter, output=None)
 
 
+def test_error_text_follows_the_content_setting(exporter, client, monkeypatch):
+    def failed_span():
+        exporter.clear()
+        with pytest.raises(anthropic.APIStatusError):
+            client.messages.create(**{**PARAMS, "model": "fails"})
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.events[0].attributes["exception.type"]
+        return span.to_json()
+
+    assert "Say hello" in failed_span()
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    assert "Say hello" not in failed_span()
+
+
+def test_cancelled_read_is_not_a_success(exporter, async_client):
+    async def call(helper):
+        params = {**PARAMS, "model": "stalls"}
+        if helper:
+            async with async_client.messages.stream(**params) as stream:
+                async for _ in stream:
+                    pass
+        else:
+            async for _ in await async_client.messages.create(**params, stream=True):
+                pass
+
+    async def cancel(helper):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(call(helper), 0.3)
+
+    for helper in (True, False):
+        exporter.clear()
+        asyncio.run(cancel(helper))
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["gen_ai.completion.0.content"] == "Hello"
+
+
+def test_an_error_in_the_callers_code_is_not_the_calls(exporter, client):
+    with pytest.raises(ZeroDivisionError):
+        with client.messages.stream(**PARAMS):
+            1 / 0
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is not StatusCode.ERROR
+
+
+def test_stopping_inside_a_tool_call_in_event_mode(exporter, client, monkeypatch):
+    monkeypatch.setattr(Config, "use_legacy_attributes", False)
+    events = []
+    original = streaming.AnthropicStream.__init__
+
+    def with_event_logger(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._event_logger = SimpleNamespace(emit=events.append)
+
+    monkeypatch.setattr(streaming.AnthropicStream, "__init__", with_event_logger)
+
+    def read_part():
+        for event in client.messages.create(**{**PARAMS, "model": "tool"}, stream=True):
+            if event.type == "content_block_delta":
+                break
+
+    read_part()
+    assert len(exporter.get_finished_spans()) == 1
+    (event,) = events
+    assert event.body["tool_calls"][0]["function"] == {"name": "search"}
+
+
+def test_error_after_the_response(exporter, client, monkeypatch):
+    class Refuses(pydantic.BaseModel):
+        @pydantic.model_validator(mode="before")
+        @classmethod
+        def refuse(cls, value):
+            raise TypeError("refused")
+
+    if not SDK_TRACES_ITSELF:
+        pytest.skip("without a native span, a TypeError counts as refused arguments")
+    monkeypatch.setitem(MESSAGE, "content", [{"type": "text", "text": "{}"}])
+    with pytest.raises(TypeError):
+        client.messages.parse(**PARAMS, output_format=Refuses)
+    assert_one_complete_span(exporter, output=None)
+    assert not exporter.get_finished_spans()[0].status.is_ok
+
+
 def test_the_apps_own_exporter_keeps_the_native_span(exporter, client):
     own = InMemorySpanExporter()
     processor = SimpleSpanProcessor(own)
@@ -225,3 +333,63 @@ def test_only_the_native_span_of_a_recorded_call_is_skipped():
         (NATIVE_SCOPE, "anthropic.messages.create"),
     ]
     assert len(names(own)) == 7
+
+
+def pipelines(**options):
+    """A provider that exports to Moda and to the app, and what each received."""
+    moda, own = InMemorySpanExporter(), InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=moda, **options))
+    provider.add_span_processor(SimpleSpanProcessor(own))
+    return provider, moda, own
+
+
+def test_spans_inside_the_native_span_move_under_modas():
+    provider, moda, own = pipelines()
+    recorded = provider.get_tracer("moda").start_span("anthropic.chat")
+    with recorded_call(recorded):
+        with provider.get_tracer(NATIVE_SCOPE).start_as_current_span("anthropic.messages.create") as native:
+            with provider.get_tracer("app").start_as_current_span("middleware"):
+                provider.get_tracer("app").start_span("http").end()
+    recorded.end()
+
+    exported = {span.name: span for span in moda.get_finished_spans()}
+    assert set(exported) == {"http", "middleware", "anthropic.chat"}
+    assert {span.context.trace_id for span in exported.values()} == {recorded.get_span_context().trace_id}
+    assert exported["middleware"].parent.span_id == recorded.get_span_context().span_id
+    assert exported["http"].parent.span_id == exported["middleware"].context.span_id
+    app = {span.name: span for span in own.get_finished_spans()}
+    assert app["middleware"].parent == native.get_span_context()
+    assert app["middleware"].context.trace_id == native.get_span_context().trace_id
+
+
+def test_native_span_is_kept_when_modas_is_not_sampled():
+    provider, moda, _ = pipelines()
+    unsampled = TracerProvider(sampler=ALWAYS_OFF).get_tracer("moda").start_span("anthropic.chat")
+    with recorded_call(unsampled):
+        provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create").end()
+    assert len(moda.get_finished_spans()) == 1
+
+
+def test_a_skipped_span_reaches_no_callback_and_leaves_nothing_behind():
+    seen = []
+    provider, _, own = pipelines(before_end=lambda span: seen.append(span.name))
+    recorded = provider.get_tracer("moda").start_span("anthropic.chat")
+    with recorded_call(recorded):
+        provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create").end()
+        never_ended = provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create")
+    recorded.end()
+    assert seen == ["anthropic.chat"]
+    assert len(own.get_finished_spans()) == 2
+
+    duplicates = NativeDuplicates()
+    call = RecordedCall(recorded.get_span_context())
+    token = attach(set_value(RECORDED_CALL_KEY, call))
+    try:
+        duplicates.watch(lambda *_: None)(never_ended)
+    finally:
+        detach(token)
+    assert duplicates._placements
+    del never_ended
+    gc.collect()
+    assert not duplicates._placements

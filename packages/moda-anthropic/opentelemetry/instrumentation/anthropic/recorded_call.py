@@ -1,10 +1,12 @@
 """The part of an Anthropic call that sends the request, while Moda records the call."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Iterator
 
 from opentelemetry import context as context_api
-from opentelemetry.trace import Span
+from opentelemetry.instrumentation.anthropic.utils import should_send_prompts
+from opentelemetry.trace import Span, SpanContext
 from opentelemetry.trace.status import Status, StatusCode
 
 # Anthropic's SDK (from 1.14.0) starts a span of its own as it sends a request. moda-ai reads
@@ -12,24 +14,47 @@ from opentelemetry.trace.status import Status, StatusCode
 RECORDED_CALL_KEY = "moda_recorded_model_call"
 
 
+@dataclass
+class RecordedCall:
+    """What moda-ai reads under `RECORDED_CALL_KEY`, and sets when it skips a native span."""
+
+    span_context: SpanContext
+    # A task started during the call keeps this context after the call has returned.
+    active: bool = True
+    native_span_skipped: bool = False
+
+
 def end_with_error(span: Span, error: BaseException) -> None:
-    if span.is_recording():
+    if not span.is_recording():
+        return
+    if should_send_prompts():
         span.record_exception(error)
-        span.set_status(Status(StatusCode.ERROR, str(error)))
-        span.end()
+        description = str(error)
+    else:
+        # An API error can repeat the request, so only its type is recorded.
+        description = type(error).__name__
+        span.add_event("exception", {"exception.type": description})
+    span.set_status(Status(StatusCode.ERROR, description))
+    span.end()
 
 
 @contextmanager
 def recorded_call(span: Span) -> Iterator[None]:
     """Marks the requests sent inside as recorded by `span`, and ends `span` if sending fails."""
-    token = context_api.attach(context_api.set_value(RECORDED_CALL_KEY, True))
+    span_context = span.get_span_context()
+    if not (span.is_recording() and span_context.trace_flags.sampled):
+        # Moda does not receive `span`, so it keeps the native one.
+        yield
+        return
+    call = RecordedCall(span_context)
+    token = context_api.attach(context_api.set_value(RECORDED_CALL_KEY, call))
     try:
         yield
-    except TypeError:
-        # The SDK refused the arguments or found no credentials: no request was made.
-        raise
     except BaseException as error:  # a cancelled call is a call too
-        end_with_error(span, error)
+        # Without a native span, a TypeError means that the SDK refused the arguments: no call was made.
+        if not isinstance(error, TypeError) or call.native_span_skipped:
+            end_with_error(span, error)
         raise
     finally:
+        call.active = False
         context_api.detach(token)

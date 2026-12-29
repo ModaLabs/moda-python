@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from typing import Optional
@@ -62,13 +63,10 @@ def _process_response_item(item, complete_response):
             event["finish_reason"] = item.delta.stop_reason
         if item.usage:
             if "usage" in complete_response:
-                item_output_tokens = dict(item.usage).get("output_tokens", 0)
-                existing_output_tokens = complete_response["usage"].get(
-                    "output_tokens", 0
-                )
-                complete_response["usage"]["output_tokens"] = (
-                    item_output_tokens + existing_output_tokens
-                )
+                # The count so far, which includes the one in message_start.
+                output_tokens = dict(item.usage).get("output_tokens")
+                if output_tokens is not None:
+                    complete_response["usage"]["output_tokens"] = output_tokens
             else:
                 complete_response["usage"] = dict(item.usage)
 
@@ -145,11 +143,26 @@ def _handle_streaming_response(span, event_logger, complete_response):
 class _RecordedStream(ObjectProxy):
     """Ends the span of a streamed call once, however the caller stops reading"""
 
-    def _complete_instrumentation(self):
-        """Ends the span with what was read from the stream"""
+    def _complete_instrumentation(self, error=None):
+        """Ends the span with what was read from the stream. Never raises."""
         if self._instrumentation_completed:
             return
+        self._instrumentation_completed = True
 
+        try:
+            self._record_response()
+        except Exception as e:
+            logger.debug("Failed to record a streamed response, error: %s", e)
+
+        if error is not None:
+            if self._exception_counter:
+                self._exception_counter.add(1, attributes=error_metrics_attributes(error))
+            end_with_error(self._span, error)
+        elif self._span.is_recording():
+            self._span.set_status(Status(StatusCode.OK))
+            self._span.end()
+
+    def _record_response(self):
         metric_attributes = shared_metrics_attributes(self._complete_response)
         set_span_attribute(self._span, GenAIAttributes.GEN_AI_RESPONSE_ID, self._complete_response.get("id"))
 
@@ -195,21 +208,16 @@ class _RecordedStream(ObjectProxy):
 
         _handle_streaming_response(self._span, self._event_logger, self._complete_response)
 
-        if self._span.is_recording():
-            self._span.set_status(Status(StatusCode.OK))
-            self._span.end()
-
-        self._instrumentation_completed = True
-
-    def _finish_early(self):
-        """For a caller that leaves before the last event. Never raises."""
-        try:
-            self._complete_instrumentation()
-        except Exception as e:
-            logger.debug("Could not finish the span of a stream, error: %s", e)
+    def _left(self, error):
+        """The caller leaves the stream's `with` block, maybe before the last event"""
+        # An error of the caller's own code says nothing about the model call.
+        self._complete_instrumentation(error if isinstance(error, asyncio.CancelledError) else None)
 
     def __del__(self):
-        self._finish_early()
+        try:
+            self._complete_instrumentation()
+        except Exception:
+            pass  # not fully constructed
 
 
 class AnthropicStream(_RecordedStream):
@@ -291,11 +299,11 @@ class AnthropicStream(_RecordedStream):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._finish_early()
+        self._left(exc_val)
         return self.__wrapped__.__exit__(exc_type, exc_val, exc_tb)
 
     def close(self):
-        self._finish_early()
+        self._complete_instrumentation()
         return self.__wrapped__.close()
 
     def __iter__(self):
@@ -306,16 +314,10 @@ class AnthropicStream(_RecordedStream):
             item = self.__wrapped__.__next__()
         except StopIteration:
             # Stream is complete - handle instrumentation
-            if not self._instrumentation_completed:
-                self._complete_instrumentation()
+            self._complete_instrumentation()
             raise
-        except Exception as e:
-            if not self._instrumentation_completed:
-                attributes = error_metrics_attributes(e)
-                if self._exception_counter:
-                    self._exception_counter.add(1, attributes=attributes)
-                end_with_error(self._span, e)
-                self._instrumentation_completed = True
+        except BaseException as e:  # a cancelled read is a failed one too
+            self._complete_instrumentation(error=e)
             raise
         _process_response_item(item, self._complete_response)
         return item
@@ -403,11 +405,11 @@ class AnthropicAsyncStream(_RecordedStream):
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        self._finish_early()
+        self._left(exc_val)
         return await self.__wrapped__.__aexit__(exc_type, exc_val, exc_tb)
 
     async def close(self):
-        self._finish_early()
+        self._complete_instrumentation()
         return await self.__wrapped__.close()
 
     def __aiter__(self):
@@ -418,17 +420,10 @@ class AnthropicAsyncStream(_RecordedStream):
             item = await self.__wrapped__.__anext__()
         except StopAsyncIteration:
             # Stream is complete - handle instrumentation
-            if not self._instrumentation_completed:
-                self._complete_instrumentation()
+            self._complete_instrumentation()
             raise
-        except Exception as e:
-            # Handle errors during streaming
-            if not self._instrumentation_completed:
-                attributes = error_metrics_attributes(e)
-                if self._exception_counter:
-                    self._exception_counter.add(1, attributes=attributes)
-                end_with_error(self._span, e)
-                self._instrumentation_completed = True
+        except BaseException as e:  # a cancelled read is a failed one too
+            self._complete_instrumentation(error=e)
             raise
         else:
             # Process the item for instrumentation
@@ -485,7 +480,7 @@ class WrappedMessageStreamManager:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self._stream is not None:
-            self._stream._finish_early()
+            self._stream._left(exc_val)
         return self._stream_manager.__exit__(exc_type, exc_val, exc_tb)
 
     def __getattr__(self, name):
@@ -547,7 +542,7 @@ class WrappedAsyncMessageStreamManager:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self._stream is not None:
-            self._stream._finish_early()
+            self._stream._left(exc_val)
         return await self._stream_manager.__aexit__(exc_type, exc_val, exc_tb)
 
     def __getattr__(self, name):
