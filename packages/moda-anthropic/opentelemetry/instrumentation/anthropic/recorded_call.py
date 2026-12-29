@@ -6,7 +6,7 @@ from typing import Iterator
 
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.anthropic.utils import should_send_prompts
-from opentelemetry.trace import Span, SpanContext
+from opentelemetry.trace import Span, SpanContext, set_span_in_context
 from opentelemetry.trace.status import Status, StatusCode
 
 # Anthropic's SDK (from 1.14.0) starts a span of its own as it sends a request. moda-ai reads
@@ -43,11 +43,16 @@ def recorded_call(span: Span) -> Iterator[None]:
     """Marks the requests sent inside as recorded by `span`, and ends `span` if sending fails."""
     span_context = span.get_span_context()
     if not (span.is_recording() and span_context.trace_flags.sampled):
-        # Moda does not receive `span`, so it keeps the native one.
-        yield
+        # Moda does not receive `span`, so it keeps the native one, even inside another recorded call.
+        token = context_api.attach(context_api.set_value(RECORDED_CALL_KEY, None))
+        try:
+            yield
+        finally:
+            context_api.detach(token)
         return
     call = RecordedCall(span_context)
-    token = context_api.attach(context_api.set_value(RECORDED_CALL_KEY, call))
+    # `span` is current, so that the native span, and the trace headers sent with the request, are in its trace.
+    token = context_api.attach(set_span_in_context(span, context_api.set_value(RECORDED_CALL_KEY, call)))
     try:
         yield
     except BaseException as error:  # a cancelled call is a call too

@@ -50,6 +50,8 @@ EVENTS = [
 ]
 # Clients this old pass httpx an argument that newer httpx versions removed, unless they are given a client.
 NEEDS_HTTP_CLIENT = tuple(map(int, anthropic.__version__.split(".")[:2])) < (0, 40)
+FINAL_USAGE = {"input_tokens": 30, "output_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10}
+USAGE_EVENTS = [*EVENTS[:4], {**EVENTS[4], "usage": FINAL_USAGE}, EVENTS[5]]
 TOOL_EVENTS = [
     EVENTS[0],
     {"type": "content_block_start", "index": 0,
@@ -73,7 +75,7 @@ class FakeAnthropic(BaseHTTPRequestHandler):
             body = json.dumps({"type": "error", "error": {"type": "overloaded_error", "message": "busy: Say hello"}})
         elif request.get("stream"):
             content_type = "text/event-stream"
-            events = TOOL_EVENTS if request["model"] == "tool" else EVENTS
+            events = {"tool": TOOL_EVENTS, "usage": USAGE_EVENTS}.get(request["model"], EVENTS)
             body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
         self.send_response(status)
         self.send_header("content-type", content_type)
@@ -186,6 +188,30 @@ def test_stream_the_caller_stops_reading(exporter, client):
     with client.messages.stream(**PARAMS):
         pass
     assert_one_complete_span(exporter, output=None)
+
+
+def test_stream_token_totals_are_the_final_ones(exporter, client):
+    for model, input_tokens in (("claude-test", 3), ("usage", 60)):
+        exporter.clear()
+        list(client.messages.create(**{**PARAMS, "model": model}, stream=True))
+        (span,) = exporter.get_finished_spans()
+        assert span.attributes["gen_ai.usage.input_tokens"] == input_tokens
+        assert span.attributes["gen_ai.usage.output_tokens"] == 2
+
+
+def test_a_raw_stream_has_no_final_message_helpers(client, async_client):
+    def missing(stream):
+        return [name for name in ("get_final_message", "get_final_text") if not hasattr(stream, name)]
+
+    stream = client.messages.create(**PARAMS, stream=True)
+    assert missing(stream) == ["get_final_message", "get_final_text"]
+    assert len(list(stream)) == len(EVENTS)
+
+    async def call():
+        async with await async_client.messages.create(**PARAMS, stream=True) as stream:
+            return missing(stream)
+
+    assert asyncio.run(call()) == ["get_final_message", "get_final_text"]
 
 
 def test_failed_call(exporter, client, async_client):
@@ -360,7 +386,9 @@ def test_spans_inside_the_native_span_move_under_modas():
     assert exported["http"].parent.span_id == exported["middleware"].context.span_id
     app = {span.name: span for span in own.get_finished_spans()}
     assert app["middleware"].parent == native.get_span_context()
-    assert app["middleware"].context.trace_id == native.get_span_context().trace_id
+    # The trace ID that a request inside carries to other services is the one Moda receives.
+    assert native.get_span_context().trace_id == recorded.get_span_context().trace_id
+    assert exported["http"].context == app["http"].context
 
 
 def test_native_span_is_kept_when_modas_is_not_sampled():
@@ -369,6 +397,19 @@ def test_native_span_is_kept_when_modas_is_not_sampled():
     with recorded_call(unsampled):
         provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create").end()
     assert len(moda.get_finished_spans()) == 1
+    moda.clear()
+
+    # The same inside a call that Moda does receive.
+    recorded = provider.get_tracer("moda").start_span("anthropic.chat")
+    with recorded_call(recorded):
+        with provider.get_tracer(NATIVE_SCOPE).start_as_current_span("anthropic.messages.create") as outer:
+            with recorded_call(unsampled):
+                inner = provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create")
+                inner.end()
+    recorded.end()
+    ids = {span.context.span_id for span in moda.get_finished_spans()}
+    assert ids == {recorded.get_span_context().span_id, inner.get_span_context().span_id}
+    assert outer.get_span_context().span_id not in ids
 
 
 def test_a_skipped_span_reaches_no_callback_and_leaves_nothing_behind():

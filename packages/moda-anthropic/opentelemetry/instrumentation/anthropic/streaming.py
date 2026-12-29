@@ -62,13 +62,9 @@ def _process_response_item(item, complete_response):
         for event in complete_response.get("events", []):
             event["finish_reason"] = item.delta.stop_reason
         if item.usage:
-            if "usage" in complete_response:
-                # The count so far, which includes the one in message_start.
-                output_tokens = dict(item.usage).get("output_tokens")
-                if output_tokens is not None:
-                    complete_response["usage"]["output_tokens"] = output_tokens
-            else:
-                complete_response["usage"] = dict(item.usage)
+            # Totals so far, which replace those in message_start. One that is left out has not changed.
+            totals = {name: value for name, value in dict(item.usage).items() if value is not None}
+            complete_response["usage"] = {**complete_response.get("usage", {}), **totals}
 
 
 def _set_token_usage(
@@ -253,7 +249,10 @@ class AnthropicStream(_RecordedStream):
 
     def __getattr__(self, name):
         """Override helper methods to ensure they go through our instrumented iteration"""
-        if name == 'get_final_message':
+        if name in ('get_final_message', 'get_final_text') and not hasattr(self.__wrapped__, name):
+            # A raw stream has neither. Fail before anything is read from it.
+            return super().__getattr__(name)
+        elif name == 'get_final_message':
             return self._instrumented_get_final_message
         elif name == 'get_final_text':
             return self._instrumented_get_final_text
@@ -356,7 +355,10 @@ class AnthropicAsyncStream(_RecordedStream):
 
     def __getattr__(self, name):
         """Override helper methods to ensure they go through our instrumented iteration"""
-        if name == 'get_final_message':
+        if name in ('get_final_message', 'get_final_text') and not hasattr(self.__wrapped__, name):
+            # A raw stream has neither. Fail before anything is read from it.
+            return super().__getattr__(name)
+        elif name == 'get_final_message':
             return self._instrumented_get_final_message
         elif name == 'get_final_text':
             return self._instrumented_get_final_text

@@ -24,10 +24,9 @@ OnEnd = Callable[[ReadableSpan], None]
 
 
 class _Placement(NamedTuple):
-    """Where Moda's export puts a span: in place of a skipped one, `context` is that of Moda's span."""
+    """What Moda's export does with a span: skips it, or puts it under `parent`, the span Moda recorded."""
 
-    context: SpanContext
-    parent: Optional[SpanContext]
+    parent: SpanContext
     skipped: bool
 
 
@@ -42,9 +41,10 @@ def _is_native_model_span(span: Span) -> bool:
 
 
 class NativeDuplicates:
-    """The spans one processor skips, and the spans inside those, which it puts under Moda's span.
+    """The spans one processor skips, and the spans directly inside those, which it puts under Moda's span.
 
-    The native span and Moda's can be in different traces, so the spans inside move to Moda's trace.
+    Both are in one trace, because Moda's span is current while the native one starts. Trace IDs never
+    change: the request may already have carried them to another service.
     A span ends as a copy of itself, so placements are kept by ID, for as long as the span exists.
     """
 
@@ -56,13 +56,9 @@ class NativeDuplicates:
         call: Any = get_value(RECORDED_CALL_KEY)
         if call is not None and call.active and _is_native_model_span(span):
             call.native_span_skipped = True
-            outer = self._placements.get(_key(call.span_context))
-            placement = _Placement(outer.context if outer else call.span_context, None, True)
-        elif span.parent is not None and (inside := self._placements.get(_key(span.parent))):
-            moved = SpanContext(
-                inside.context.trace_id, context.span_id, context.is_remote, context.trace_flags, context.trace_state
-            )
-            placement = _Placement(moved, inside.context, False)
+            placement = _Placement(call.span_context, True)
+        elif span.parent is not None and (inside := self._placements.get(_key(span.parent))) and inside.skipped:
+            placement = _Placement(inside.parent, False)
         else:
             return
         self._placements[_key(context)] = placement
@@ -83,7 +79,7 @@ class NativeDuplicates:
             elif not placement.skipped:
                 # Other processors get the same object, so this one changes a copy.
                 moved = copy.copy(span)
-                moved._context, moved._parent = placement.context, placement.parent
+                moved._parent = placement.parent
                 on_end(moved)
 
         return skipping
