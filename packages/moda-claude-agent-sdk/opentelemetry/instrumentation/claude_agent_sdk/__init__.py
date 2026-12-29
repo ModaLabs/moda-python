@@ -130,6 +130,20 @@ def _wrap_receive_response(tracer):
             _set_span_attribute(span, "moda.conversation_id", conversation_id)
         if user_id:
             _set_span_attribute(span, "moda.user_id", user_id)
+        try:
+            # Moda experiment decisions made for this conversation (moda.decide)
+            from traceloop.sdk.exposures import stamp_exposures
+
+            stamp_exposures(span)
+        except ImportError:
+            pass
+        try:
+            # The prompt version chosen by moda.prompt, as on other model calls
+            from traceloop.sdk.exposures import stamp_prompt_version
+
+            stamp_prompt_version(span)
+        except ImportError:
+            pass
 
         # Capture the prompt if stored by query() wrapper
         prompt = getattr(instance, "_moda_last_prompt", None)

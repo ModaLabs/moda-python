@@ -1,0 +1,229 @@
+{
+  "description": "document and context are JSON text. Parse each with the JSON parser the SDK uses, then decide(document, key, context) gives expect. They are text because the cases depend on how a number is written (5000.0, 5e3, an integer past 2^53), which a parsed vector file would not keep.",
+  "cases": [
+    {
+      "name": "slice sizes written with a decimal point",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000.0},{\"option\":\"candidate\",\"size\":5000.0}]}}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\"}",
+      "expect": {
+        "key": "x",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "slice sizes written with an exponent",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5e3},{\"option\":\"candidate\",\"size\":0.5E4}]}}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\"}",
+      "expect": {
+        "key": "x",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "slice size with a fraction",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":4999.5},{\"option\":\"candidate\",\"size\":5000.5}]}}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\"}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": null
+      }
+    },
+    {
+      "name": "traffic and epoch written with a decimal point",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000.0,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1.0,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]}}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\"}",
+      "expect": {
+        "key": "x",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: 5.0 is the number 5",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"in\",\"values\":[5.0]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":5}}",
+      "expect": {
+        "key": "x",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: integers past 2^53 that are the same double are equal",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"in\",\"values\":[9007199254740992]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":9007199254740993}}",
+      "expect": {
+        "key": "x",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: integers past 2^53 that are different doubles differ",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"in\",\"values\":[9007199254740992]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":9007199254740994}}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gt: an integer that rounds to the bound is not above it",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"gt\",\"values\":[9007199254740992]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":9007199254740993}}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gte: an integer that rounds to the bound reaches it",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"gte\",\"values\":[9007199254740993]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":9007199254740992}}",
+      "expect": {
+        "key": "x",
+        "option": "control",
+        "probability": 0.5,
+        "reason": "experiment",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "lt: an integer that rounds to the bound is not below it",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"lt\",\"values\":[9007199254740993]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":9007199254740992}}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "gt: a number too large for a double is an invalid operand",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"gt\",\"values\":[1e400]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":5}}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "in: an integer too large for a double is an invalid operand",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"in\",\"values\":[9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999]}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":5}}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "error",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "exists: an attribute too large for a double counts as missing",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"exists\"}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":1e400}}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    },
+    {
+      "name": "exists: an integer attribute too large for a double counts as missing",
+      "document": "{\"schemaVersion\":1,\"version\":7,\"experiments\":{\"x\":{\"status\":\"running\",\"unit\":\"user\",\"salt\":\"edge\",\"decision\":\"local\",\"traffic\":10000,\"options\":[{\"name\":\"control\"},{\"name\":\"candidate\"}],\"policy\":{\"kind\":\"weights\",\"epoch\":1,\"split\":[{\"option\":\"control\",\"size\":5000},{\"option\":\"candidate\",\"size\":5000}]},\"targeting\":[{\"attribute\":\"n\",\"op\":\"exists\"}]}}}",
+      "key": "x",
+      "context": "{\"user\":\"user-1\",\"attributes\":{\"n\":9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999}}",
+      "expect": {
+        "key": "x",
+        "option": null,
+        "probability": null,
+        "reason": "targeting_miss",
+        "rulesVersion": 7,
+        "epoch": 1,
+        "unit": "user",
+        "unitId": "user-1"
+      }
+    }
+  ]
+}

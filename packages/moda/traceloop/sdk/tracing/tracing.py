@@ -29,6 +29,7 @@ from opentelemetry.context import get_value, attach, set_value
 from opentelemetry.instrumentation.threading import ThreadingInstrumentor
 
 from opentelemetry.semconv_ai import SpanAttributes
+from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
@@ -340,6 +341,10 @@ def default_span_processor_on_start(span: Span, parent_context: Context | None =
     """
     Same as _span_processor_on_start but without the usage of self which comes from the sdk, good for standalone usage.
     """
+    # Experiment decisions made in this conversation scope (moda.decide). Nothing
+    # is written unless a decision was made.
+    stamp_exposures(span)
+
     workflow_name = get_value("workflow_name")
     if workflow_name is not None:
         span.set_attribute(SpanAttributes.TRACELOOP_WORKFLOW_NAME, str(workflow_name))
@@ -357,6 +362,9 @@ def default_span_processor_on_start(span: Span, parent_context: Context | None =
         _set_association_properties_attributes(span, association_properties)
 
     if is_llm_span(span):
+        # The prompt version chosen by moda.prompt, if any.
+        stamp_prompt_version(span)
+
         managed_prompt = get_value("managed_prompt")
         if managed_prompt is not None:
             span.set_attribute(

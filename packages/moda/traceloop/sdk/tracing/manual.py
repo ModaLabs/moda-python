@@ -7,6 +7,7 @@ from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace import Span, set_span_in_context
 from pydantic import BaseModel
 from typing import Optional
+from traceloop.sdk.exposures import stamp_prompt_version
 from traceloop.sdk.tracing.context_manager import get_tracer
 
 
@@ -78,6 +79,10 @@ def track_llm_call(vendor: str, type: str):
         span = tracer.start_span(name=f"{vendor}.{type}")
         span.set_attribute(GenAIAttributes.GEN_AI_SYSTEM, vendor)
         span.set_attribute(SpanAttributes.LLM_REQUEST_TYPE, type)
+        # The prompt version chosen by moda.prompt. The span processor only
+        # attributes spans that are model calls when they start, and this one
+        # is marked as one just above.
+        stamp_prompt_version(span)
         ctx = set_span_in_context(span)
         token = context.attach(ctx)
         try:

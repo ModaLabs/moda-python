@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "version": 412,
+  "generatedAt": "2026-12-04T19:02:11Z",
+  "environment": "production",
+  "experiments": {
+    "support-agent.config": {
+      "type": "ab",
+      "status": "running",
+      "unit": "user",
+      "salt": "k3f9",
+      "decision": "local",
+      "targeting": [{ "attribute": "plan", "op": "in", "values": ["pro", "team"] }],
+      "traffic": 2000,
+      "optionsFrom": "moda",
+      "options": [
+        { "name": "control", "value": { "model": "model-a", "temperature": 0.2 }, "version": "9c1e04b2" },
+        { "name": "candidate", "value": { "model": "model-b", "temperature": 0.2 }, "version": "51d7a3f0" }
+      ],
+      "policy": {
+        "kind": "weights",
+        "epoch": 1,
+        "split": [
+          { "option": "control", "size": 5000 },
+          { "option": "candidate", "size": 5000 }
+        ]
+      }
+    },
+    "support-agent": {
+      "type": "bandit",
+      "status": "running",
+      "unit": "conversation",
+      "salt": "Zr8_q2",
+      "decision": "local",
+      "traffic": 10000,
+      "optionsFrom": "code",
+      "options": [
+        { "name": "v1", "version": "a41c9e77" },
+        { "name": "v2", "version": "0be2d615" },
+        { "name": "v3", "version": "77f0c2aa" }
+      ],
+      "policy": {
+        "kind": "weights",
+        "epoch": 14,
+        "split": [
+          { "option": "v1", "size": 3334 },
+          { "option": "v2", "size": 2500 },
+          { "option": "v1", "size": 833 },
+          { "option": "v3", "size": 2500 },
+          { "option": "v1", "size": 833 }
+        ]
+      }
+    },
+    "support.triage": {
+      "type": "rollout",
+      "status": "running",
+      "unit": "user",
+      "salt": "p7Lm",
+      "decision": "local",
+      "traffic": 10000,
+      "optionsFrom": "moda",
+      "options": [
+        { "name": "v6", "prompt": { "key": "support.triage", "versionId": "pv_6f1d2c" } },
+        { "name": "v7", "prompt": { "key": "support.triage", "versionId": "pv_a90b37" } }
+      ],
+      "policy": {
+        "kind": "weights",
+        "epoch": 3,
+        "split": [
+          { "option": "v6", "size": 9000 },
+          { "option": "v7", "size": 1000 }
+        ]
+      }
+    },
+    "checkout.tooling": {
+      "type": "ab",
+      "status": "paused",
+      "unit": "organization",
+      "salt": "c0Ld",
+      "decision": "local",
+      "traffic": 5000,
+      "optionsFrom": "moda",
+      "options": [{ "name": "control" }, { "name": "parallel-tools" }],
+      "policy": {
+        "kind": "weights",
+        "epoch": 2,
+        "split": [
+          { "option": "control", "size": 5000 },
+          { "option": "parallel-tools", "size": 5000 }
+        ]
+      }
+    }
+  }
+}

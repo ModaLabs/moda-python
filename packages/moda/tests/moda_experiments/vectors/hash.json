@@ -1,0 +1,222 @@
+{
+  "description": "murmur3_32: MurmurHash3 x86 32-bit of the bytes in hex with the given seed, as an unsigned integer. These are the published reference answers, not output of the implementation under test. text, where present, is the same bytes as UTF-8. utf8: the bytes a string is hashed as. Lone surrogates become U+FFFD (ef bf bd); nothing is normalized.",
+  "murmur3_32": [
+    {
+      "hex": "",
+      "seed": 0,
+      "hash": 0
+    },
+    {
+      "hex": "",
+      "seed": 1,
+      "hash": 1364076727
+    },
+    {
+      "hex": "",
+      "seed": 4294967295,
+      "hash": 2180083513
+    },
+    {
+      "hex": "ffffffff",
+      "seed": 0,
+      "hash": 1982413648
+    },
+    {
+      "hex": "21436587",
+      "seed": 0,
+      "hash": 4116402539
+    },
+    {
+      "hex": "21436587",
+      "seed": 1350757870,
+      "hash": 593689054
+    },
+    {
+      "hex": "214365",
+      "seed": 0,
+      "hash": 2118813236
+    },
+    {
+      "hex": "2143",
+      "seed": 0,
+      "hash": 2700587130
+    },
+    {
+      "hex": "21",
+      "seed": 0,
+      "hash": 1919294708
+    },
+    {
+      "hex": "00000000",
+      "seed": 0,
+      "hash": 593689054
+    },
+    {
+      "hex": "000000",
+      "seed": 0,
+      "hash": 2247144487
+    },
+    {
+      "hex": "0000",
+      "seed": 0,
+      "hash": 821347078
+    },
+    {
+      "hex": "00",
+      "seed": 0,
+      "hash": 1364076727
+    },
+    {
+      "text": "aaaa",
+      "hex": "61616161",
+      "seed": 2538058380,
+      "hash": 1519878282
+    },
+    {
+      "text": "aaa",
+      "hex": "616161",
+      "seed": 2538058380,
+      "hash": 675152176
+    },
+    {
+      "text": "aa",
+      "hex": "6161",
+      "seed": 2538058380,
+      "hash": 1562449702
+    },
+    {
+      "text": "a",
+      "hex": "61",
+      "seed": 2538058380,
+      "hash": 2141232806
+    },
+    {
+      "text": "abcd",
+      "hex": "61626364",
+      "seed": 2538058380,
+      "hash": 4031219239
+    },
+    {
+      "text": "abc",
+      "hex": "616263",
+      "seed": 2538058380,
+      "hash": 3360318173
+    },
+    {
+      "text": "ab",
+      "hex": "6162",
+      "seed": 2538058380,
+      "hash": 1955026322
+    },
+    {
+      "text": "Hello, world!",
+      "hex": "48656c6c6f2c20776f726c6421",
+      "seed": 2538058380,
+      "hash": 612912314
+    },
+    {
+      "text": "ππππππππ",
+      "hex": "cf80cf80cf80cf80cf80cf80cf80cf80",
+      "seed": 2538058380,
+      "hash": 3581961153
+    },
+    {
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "seed": 2538058380,
+      "hash": 926964700
+    },
+    {
+      "text": "abc",
+      "hex": "616263",
+      "seed": 0,
+      "hash": 3017643002
+    },
+    {
+      "text": "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+      "hex": "6162636462636465636465666465666765666768666768696768696a68696a6b696a6b6c6a6b6c6d6b6c6d6e6c6d6e6f6d6e6f706e6f7071",
+      "seed": 0,
+      "hash": 4002569104
+    },
+    {
+      "text": "The quick brown fox jumps over the lazy dog",
+      "hex": "54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67",
+      "seed": 2538058380,
+      "hash": 799549133
+    }
+  ],
+  "utf8": [
+    {
+      "text": "",
+      "hex": ""
+    },
+    {
+      "text": "a",
+      "hex": "61"
+    },
+    {
+      "text": "user-1",
+      "hex": "757365722d31"
+    },
+    {
+      "text": "é",
+      "hex": "c3a9"
+    },
+    {
+      "text": "é",
+      "hex": "65cc81"
+    },
+    {
+      "text": "ユーザー42",
+      "hex": "e383a6e383bce382b6e383bc3432"
+    },
+    {
+      "text": "مستخدم",
+      "hex": "d985d8b3d8aad8aed8afd985"
+    },
+    {
+      "text": "😀",
+      "hex": "f09f9880"
+    },
+    {
+      "text": "😀",
+      "hex": "f09f9880"
+    },
+    {
+      "text": "\ud800",
+      "hex": "efbfbd"
+    },
+    {
+      "text": "\udc00",
+      "hex": "efbfbd"
+    },
+    {
+      "text": "\ud800a",
+      "hex": "efbfbd61"
+    },
+    {
+      "text": "a\udc00b",
+      "hex": "61efbfbd62"
+    },
+    {
+      "text": "\ud800\ud800",
+      "hex": "efbfbdefbfbd"
+    },
+    {
+      "text": "\ude00\ud83d",
+      "hex": "efbfbdefbfbd"
+    },
+    {
+      "text": "﻿bom",
+      "hex": "efbbbf626f6d"
+    },
+    {
+      "text": " padded ",
+      "hex": "2070616464656420"
+    },
+    {
+      "text": "line\nbreak\ttab\u0000nul",
+      "hex": "6c696e650a627265616b09746162006e756c"
+    }
+  ]
+}
