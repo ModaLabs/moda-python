@@ -33,6 +33,7 @@ from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
+from traceloop.sdk.tracing.native_spans import native_duplicates_of
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
 from typing import Callable, Dict, List, Optional, Set, Union
@@ -144,7 +145,9 @@ class TracerWrapper(object):
 
                     obj.__spans_processor.on_end = wrapped_on_end
 
-                obj.__spans_processor.on_start = obj._span_processor_on_start
+                obj.__spans_processor.on_start = native_duplicates_of(
+                    obj.__spans_processor
+                ).watch(obj._span_processor_on_start)
                 obj.__tracer_provider.add_span_processor(obj.__spans_processor)
 
             if propagator:
@@ -439,7 +442,7 @@ def get_default_span_processor(
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
-    processor.on_start = default_span_processor_on_start
+    processor.on_start = native_duplicates_of(processor).watch(default_span_processor_on_start)
     return processor
 
 

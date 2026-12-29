@@ -12,6 +12,7 @@ from opentelemetry.instrumentation.anthropic.event_emitter import (
     emit_input_events,
     emit_response_events,
 )
+from opentelemetry.instrumentation.anthropic.recorded_call import recorded_call
 from opentelemetry.instrumentation.anthropic.span_utils import (
     aset_input_attributes,
     set_response_attributes,
@@ -75,11 +76,23 @@ WRAPPED_METHODS = [
         "method": "stream",
         "span_name": "anthropic.chat",
     },
-    # This method is on an async resource, but is meant to be called as
+    # These methods are on async resources, but are meant to be called as
     # an async context manager (async with), which we don't need to await;
-    # thus, we wrap it with a sync wrapper
+    # thus, we wrap them with a sync wrapper
     {
         "package": "anthropic.resources.messages",
+        "object": "AsyncMessages",
+        "method": "stream",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.resources.beta.messages.messages",
+        "object": "AsyncMessages",
+        "method": "stream",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.lib.bedrock._beta_messages",
         "object": "AsyncMessages",
         "method": "stream",
         "span_name": "anthropic.chat",
@@ -110,6 +123,18 @@ WRAPPED_METHODS = [
         "method": "stream",
         "span_name": "anthropic.chat",
     },
+    {
+        "package": "anthropic.resources.messages",
+        "object": "Messages",
+        "method": "parse",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.resources.beta.messages.messages",
+        "object": "Messages",
+        "method": "parse",
+        "span_name": "anthropic.chat",
+    },
 ]
 
 WRAPPED_AMETHODS = [
@@ -132,12 +157,6 @@ WRAPPED_AMETHODS = [
         "method": "create",
         "span_name": "anthropic.chat",
     },
-    {
-        "package": "anthropic.resources.beta.messages.messages",
-        "object": "AsyncMessages",
-        "method": "stream",
-        "span_name": "anthropic.chat",
-    },
     # Beta API async methods (Bedrock SDK)
     {
         "package": "anthropic.lib.bedrock._beta_messages",
@@ -146,9 +165,15 @@ WRAPPED_AMETHODS = [
         "span_name": "anthropic.chat",
     },
     {
-        "package": "anthropic.lib.bedrock._beta_messages",
+        "package": "anthropic.resources.messages",
         "object": "AsyncMessages",
-        "method": "stream",
+        "method": "parse",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.resources.beta.messages.messages",
+        "object": "AsyncMessages",
+        "method": "parse",
         "span_name": "anthropic.chat",
     },
 ]
@@ -159,20 +184,18 @@ def is_streaming_response(response):
 
 
 def is_stream_manager(response):
-    """Check if response is a MessageStreamManager or AsyncMessageStreamManager"""
-    try:
-        from anthropic.lib.streaming._messages import (
-            MessageStreamManager,
-            AsyncMessageStreamManager,
-        )
+    """Check if response is what `messages.stream()` or `beta.messages.stream()` returns"""
+    return response.__class__.__name__ in (
+        "MessageStreamManager",
+        "BetaMessageStreamManager",
+    ) or is_async_stream_manager(response)
 
-        return isinstance(response, (MessageStreamManager, AsyncMessageStreamManager))
-    except ImportError:
-        # Check by class name as fallback
-        return (
-            response.__class__.__name__ == "MessageStreamManager"
-            or response.__class__.__name__ == "AsyncMessageStreamManager"
-        )
+
+def is_async_stream_manager(response):
+    return response.__class__.__name__ in (
+        "AsyncMessageStreamManager",
+        "BetaAsyncMessageStreamManager",
+    )
 
 
 @dont_throw
@@ -544,7 +567,8 @@ def _wrap(
 
     start_time = time.time()
     try:
-        response = wrapped(*args, **kwargs)
+        with recorded_call(span):
+            response = wrapped(*args, **kwargs)
     except Exception as e:  # pylint: disable=broad-except
         end_time = time.time()
         attributes = error_metrics_attributes(e)
@@ -574,7 +598,7 @@ def _wrap(
             kwargs,
         )
     elif is_stream_manager(response):
-        if response.__class__.__name__ == "AsyncMessageStreamManager":
+        if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
                 response,
                 span,
@@ -667,7 +691,8 @@ async def _awrap(
 
     start_time = time.time()
     try:
-        response = await wrapped(*args, **kwargs)
+        with recorded_call(span):
+            response = await wrapped(*args, **kwargs)
     except Exception as e:  # pylint: disable=broad-except
         end_time = time.time()
         attributes = error_metrics_attributes(e)
@@ -695,7 +720,7 @@ async def _awrap(
             kwargs,
         )
     elif is_stream_manager(response):
-        if response.__class__.__name__ == "AsyncMessageStreamManager":
+        if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
                 response,
                 span,
