@@ -49,14 +49,21 @@ class NativeDuplicates:
     """
 
     def __init__(self) -> None:
+        # The spans this processor gets. Moda's span can be in another provider, and then the native one is kept.
+        self._started: "weakref.WeakSet[Span]" = weakref.WeakSet()
         self._placements: Dict[Tuple[int, int], _Placement] = {}
 
     def _place(self, span: Span) -> None:
         context = span.get_span_context()
         call: Any = get_value(RECORDED_CALL_KEY)
+        is_duplicate = False
         if call is not None and call.active and _is_native_model_span(span):
-            call.native_span_skipped = True
-            placement = _Placement(call.span_context, True)
+            # Only the first: a later one is of another call made during this one, as by HTTP middleware.
+            if call.native_span is None:
+                call.native_span = context
+            is_duplicate = call.native_span == context and call.span in self._started
+        if is_duplicate:
+            placement = _Placement(call.span.get_span_context(), True)
         elif span.parent is not None and (inside := self._placements.get(_key(span.parent))) and inside.skipped:
             placement = _Placement(inside.parent, False)
         else:
@@ -66,6 +73,7 @@ class NativeDuplicates:
 
     def watch(self, on_start: OnStart) -> OnStart:
         def watched(span: Span, parent_context: Optional[Context] = None) -> None:
+            self._started.add(span)
             self._place(span)
             on_start(span, parent_context)
 

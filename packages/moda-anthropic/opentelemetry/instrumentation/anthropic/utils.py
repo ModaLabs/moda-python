@@ -25,6 +25,11 @@ def set_span_attribute(span, name, value):
     return
 
 
+# Named differently, or missing, across versions of opentelemetry-semantic-conventions-ai.
+CACHE_READ_INPUT_TOKENS = "gen_ai.usage.cache_read_input_tokens"
+CACHE_CREATION_INPUT_TOKENS = "gen_ai.usage.cache_creation_input_tokens"
+
+
 def should_send_prompts():
     return (
         os.getenv(TRACELOOP_TRACE_CONTENT) or "true"

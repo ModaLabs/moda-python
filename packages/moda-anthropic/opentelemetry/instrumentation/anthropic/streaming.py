@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import time
 from typing import Optional
@@ -16,6 +17,8 @@ from opentelemetry.instrumentation.anthropic.span_utils import (
     set_streaming_response_attributes,
 )
 from opentelemetry.instrumentation.anthropic.utils import (
+    CACHE_CREATION_INPUT_TOKENS,
+    CACHE_READ_INPUT_TOKENS,
     count_prompt_tokens_from_request,
     dont_throw,
     error_metrics_attributes,
@@ -30,6 +33,8 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace.status import Status, StatusCode
 from wrapt import ObjectProxy
+
+from anthropic._streaming import AsyncStream, Stream
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +70,8 @@ def _process_response_item(item, complete_response):
             # Totals so far, which replace those in message_start. One that is left out has not changed.
             totals = {name: value for name, value in dict(item.usage).items() if value is not None}
             complete_response["usage"] = {**complete_response.get("usage", {}), **totals}
+    elif item.type == "message_stop":
+        complete_response["finished"] = True
 
 
 def _set_token_usage(
@@ -91,6 +98,8 @@ def _set_token_usage(
         span, GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, completion_tokens
     )
     set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
+    set_span_attribute(span, CACHE_READ_INPUT_TOKENS, cache_read_tokens)
+    set_span_attribute(span, CACHE_CREATION_INPUT_TOKENS, cache_creation_tokens)
 
     set_span_attribute(
         span, GenAIAttributes.GEN_AI_RESPONSE_MODEL, complete_response.get("model")
@@ -139,7 +148,7 @@ def _handle_streaming_response(span, event_logger, complete_response):
 class _RecordedStream(ObjectProxy):
     """Ends the span of a streamed call once, however the caller stops reading"""
 
-    def _complete_instrumentation(self, error=None):
+    def _complete_instrumentation(self, error=None, exhausted=False):
         """Ends the span with what was read from the stream. Never raises."""
         if self._instrumentation_completed:
             return
@@ -155,7 +164,11 @@ class _RecordedStream(ObjectProxy):
                 self._exception_counter.add(1, attributes=error_metrics_attributes(error))
             end_with_error(self._span, error)
         elif self._span.is_recording():
-            self._span.set_status(Status(StatusCode.OK))
+            # The connection can close early, which the SDK does not raise. Text completions have no last event.
+            cut_off = exhausted and "messages" in self._kwargs and not self._complete_response.get("finished")
+            self._span.set_status(
+                Status(StatusCode.ERROR, "The stream ended before message_stop") if cut_off else Status(StatusCode.OK)
+            )
             self._span.end()
 
     def _record_response(self):
@@ -169,8 +182,8 @@ class _RecordedStream(ObjectProxy):
                 attributes=metric_attributes,
             )
 
-        # Calculate token usage
-        if Config.enrich_token_usage:
+        # What the API reported is always recorded. Only counting tokens here is optional.
+        if self._complete_response.get("usage") or Config.enrich_token_usage:
             try:
                 if usage := self._complete_response.get("usage"):
                     prompt_tokens = usage.get("input_tokens", 0) or 0
@@ -313,7 +326,7 @@ class AnthropicStream(_RecordedStream):
             item = self.__wrapped__.__next__()
         except StopIteration:
             # Stream is complete - handle instrumentation
-            self._complete_instrumentation()
+            self._complete_instrumentation(exhausted=True)
             raise
         except BaseException as e:  # a cancelled read is a failed one too
             self._complete_instrumentation(error=e)
@@ -422,7 +435,7 @@ class AnthropicAsyncStream(_RecordedStream):
             item = await self.__wrapped__.__anext__()
         except StopAsyncIteration:
             # Stream is complete - handle instrumentation
-            self._complete_instrumentation()
+            self._complete_instrumentation(exhausted=True)
             raise
         except BaseException as e:  # a cancelled read is a failed one too
             self._complete_instrumentation(error=e)
@@ -431,6 +444,64 @@ class AnthropicAsyncStream(_RecordedStream):
             # Process the item for instrumentation
             _process_response_item(item, self._complete_response)
             return item
+
+
+class DeferredStreamResponse(ObjectProxy):
+    """The response of `with_raw_response` or `with_streaming_response`, whose `parse()` returns the stream
+
+    The span ends with that stream, or with the response when the caller reads the bytes itself.
+    """
+
+    def __init__(self, span, response, *stream_args):
+        super().__init__(response)
+        self._self_span = span
+        self._self_stream_args = stream_args
+        self._self_stream = None
+
+    def parse(self, *args, **kwargs):
+        parsed = self.__wrapped__.parse(*args, **kwargs)
+        if inspect.isawaitable(parsed):
+            return self._parse_async(parsed)
+        return self._recorded(parsed)
+
+    async def _parse_async(self, parsed):
+        return self._recorded(await parsed)
+
+    def _recorded(self, parsed):
+        if self._self_stream is not None and self._self_stream.__wrapped__ is parsed:
+            return self._self_stream
+        if isinstance(parsed, AsyncStream):
+            self._self_stream = AnthropicAsyncStream(self._self_span, parsed, *self._self_stream_args)
+        elif isinstance(parsed, Stream):
+            self._self_stream = AnthropicStream(self._self_span, parsed, *self._self_stream_args)
+        else:
+            return parsed
+        return self._self_stream
+
+    def __getattr__(self, name):
+        value = super().__getattr__(name)
+        if name != "close":  # not every response has one
+            return value
+
+        def close():
+            self._finish()
+            return value()
+
+        return close
+
+    def _finish(self):
+        if self._self_stream is not None:
+            self._self_stream._complete_instrumentation()
+        elif self._self_span.is_recording():
+            self._self_span.set_status(Status(StatusCode.OK))
+            self._self_span.end()
+
+    def __del__(self):
+        try:
+            if self._self_stream is None:  # a stream can outlive its response
+                self._finish()
+        except Exception:
+            pass  # not fully constructed
 
 
 class WrappedMessageStreamManager:

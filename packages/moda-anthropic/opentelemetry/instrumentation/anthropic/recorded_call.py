@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Iterator, Optional
 
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.anthropic.utils import should_send_prompts
@@ -16,12 +16,13 @@ RECORDED_CALL_KEY = "moda_recorded_model_call"
 
 @dataclass
 class RecordedCall:
-    """What moda-ai reads under `RECORDED_CALL_KEY`, and sets when it skips a native span."""
+    """What moda-ai reads under `RECORDED_CALL_KEY`."""
 
-    span_context: SpanContext
+    span: Span
     # A task started during the call keeps this context after the call has returned.
     active: bool = True
-    native_span_skipped: bool = False
+    # Set by moda-ai: the first native span that starts during the call. Later ones are of other calls.
+    native_span: Optional[SpanContext] = None
 
 
 def end_with_error(span: Span, error: BaseException) -> None:
@@ -50,14 +51,14 @@ def recorded_call(span: Span) -> Iterator[None]:
         finally:
             context_api.detach(token)
         return
-    call = RecordedCall(span_context)
+    call = RecordedCall(span)
     # `span` is current, so that the native span, and the trace headers sent with the request, are in its trace.
     token = context_api.attach(set_span_in_context(span, context_api.set_value(RECORDED_CALL_KEY, call)))
     try:
         yield
     except BaseException as error:  # a cancelled call is a call too
         # Without a native span, a TypeError means that the SDK refused the arguments: no call was made.
-        if not isinstance(error, TypeError) or call.native_span_skipped:
+        if not isinstance(error, TypeError) or call.native_span is not None:
             end_with_error(span, error)
         raise
     finally:

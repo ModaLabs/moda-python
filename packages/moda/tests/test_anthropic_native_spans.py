@@ -52,6 +52,7 @@ EVENTS = [
 NEEDS_HTTP_CLIENT = tuple(map(int, anthropic.__version__.split(".")[:2])) < (0, 40)
 FINAL_USAGE = {"input_tokens": 30, "output_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10}
 USAGE_EVENTS = [*EVENTS[:4], {**EVENTS[4], "usage": FINAL_USAGE}, EVENTS[5]]
+CUT_EVENTS = EVENTS[:4]
 TOOL_EVENTS = [
     EVENTS[0],
     {"type": "content_block_start", "index": 0,
@@ -75,7 +76,7 @@ class FakeAnthropic(BaseHTTPRequestHandler):
             body = json.dumps({"type": "error", "error": {"type": "overloaded_error", "message": "busy: Say hello"}})
         elif request.get("stream"):
             content_type = "text/event-stream"
-            events = {"tool": TOOL_EVENTS, "usage": USAGE_EVENTS}.get(request["model"], EVENTS)
+            events = {"tool": TOOL_EVENTS, "usage": USAGE_EVENTS, "cut": CUT_EVENTS}.get(request["model"], EVENTS)
             body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
         self.send_response(status)
         self.send_header("content-type", content_type)
@@ -190,13 +191,78 @@ def test_stream_the_caller_stops_reading(exporter, client):
     assert_one_complete_span(exporter, output=None)
 
 
-def test_stream_token_totals_are_the_final_ones(exporter, client):
+@pytest.mark.parametrize("enrich", [True, False])
+def test_stream_token_totals_are_the_final_ones(exporter, client, monkeypatch, enrich):
+    monkeypatch.setattr(Config, "enrich_token_usage", enrich)
     for model, input_tokens in (("claude-test", 3), ("usage", 60)):
         exporter.clear()
         list(client.messages.create(**{**PARAMS, "model": model}, stream=True))
         (span,) = exporter.get_finished_spans()
         assert span.attributes["gen_ai.usage.input_tokens"] == input_tokens
         assert span.attributes["gen_ai.usage.output_tokens"] == 2
+    assert span.attributes["gen_ai.usage.cache_read_input_tokens"] == 20
+    assert span.attributes["gen_ai.usage.cache_creation_input_tokens"] == 10
+
+
+def test_cache_tokens_of_a_call(exporter, client, monkeypatch):
+    monkeypatch.setitem(MESSAGE, "usage", FINAL_USAGE)
+    client.messages.create(**PARAMS)
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.usage.cache_read_input_tokens"] == 20
+    assert span.attributes["gen_ai.usage.cache_creation_input_tokens"] == 10
+
+
+def test_stream_that_is_cut_off(exporter, client, async_client):
+    params = {**PARAMS, "model": "cut"}
+    assert len(list(client.messages.create(**params, stream=True))) == len(CUT_EVENTS)
+
+    async def call():
+        async for _ in await async_client.messages.create(**params, stream=True):
+            pass
+
+    asyncio.run(call())
+    spans = exporter.get_finished_spans()
+    assert [span.status.status_code for span in spans] == [StatusCode.ERROR] * 2
+    assert all(span.attributes["gen_ai.completion.0.content"] == "Hello" for span in spans)
+
+
+def test_stream_from_a_raw_response(exporter, client, async_client):
+    assert len(list(client.messages.with_raw_response.create(**PARAMS, stream=True).parse())) == len(EVENTS)
+    assert_one_complete_span(exporter)
+    exporter.clear()
+
+    with client.messages.with_streaming_response.create(**PARAMS, stream=True) as response:
+        stream = response.parse()
+        assert response.parse() is stream
+        assert len(list(stream)) == len(EVENTS)
+    assert_one_complete_span(exporter)
+    exporter.clear()
+
+    with client.messages.with_streaming_response.create(**PARAMS, stream=True) as response:
+        assert "event: message_stop" in list(response.iter_lines())
+    assert_one_complete_span(exporter, output=None)
+    exporter.clear()
+
+    async def call():
+        async with async_client.messages.with_streaming_response.create(**PARAMS, stream=True) as response:
+            assert len([event async for event in await response.parse()]) == len(EVENTS)
+
+    asyncio.run(call())
+    assert_one_complete_span(exporter)
+
+
+def test_streaming_response_without_a_stream(exporter, client, async_client):
+    with client.messages.with_streaming_response.create(**PARAMS) as response:
+        assert response.parse().content[0].text == "Hello"
+    assert_one_complete_span(exporter)
+    exporter.clear()
+
+    async def call():
+        async with async_client.messages.with_streaming_response.create(**PARAMS) as response:
+            assert (await response.parse()).content[0].text == "Hello"
+
+    asyncio.run(call())
+    assert_one_complete_span(exporter)
 
 
 def test_a_raw_stream_has_no_final_message_helpers(client, async_client):
@@ -341,13 +407,16 @@ def test_only_the_native_span_of_a_recorded_call_is_skipped():
     recorded = provider.get_tracer("moda").start_span("anthropic.chat")
 
     with recorded_call(recorded):
-        for scope in (NATIVE_SCOPE, f"{NATIVE_SCOPE}.bedrock", "app"):
-            provider.get_tracer(scope).start_span("anthropic.messages.create").end()
+        provider.get_tracer("app").start_span("anthropic.messages.create").end()
         provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.files.list").end()
         still_open = provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create")
     still_open.end()  # as the native span of a stream does
     recorded.end()
     provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create").end()
+    on_bedrock = provider.get_tracer("moda").start_span("anthropic.chat")
+    with recorded_call(on_bedrock):
+        provider.get_tracer(f"{NATIVE_SCOPE}.bedrock").start_span("anthropic.messages.create").end()
+    on_bedrock.end()
 
     def names(exporter):
         return [(span.instrumentation_scope.name, span.name) for span in exporter.get_finished_spans()]
@@ -357,8 +426,35 @@ def test_only_the_native_span_of_a_recorded_call_is_skipped():
         (NATIVE_SCOPE, "anthropic.files.list"),
         ("moda", "anthropic.chat"),
         (NATIVE_SCOPE, "anthropic.messages.create"),
+        ("moda", "anthropic.chat"),
     ]
     assert len(names(own)) == 7
+
+
+def test_native_span_of_another_call_is_kept():
+    """HTTP middleware can make a call of its own, which Moda does not record when told to suppress it."""
+    provider, moda, _ = pipelines()
+    second = InMemorySpanExporter()
+    provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=second))
+    recorded = provider.get_tracer("moda").start_span("anthropic.chat")
+    with recorded_call(recorded):
+        with provider.get_tracer(NATIVE_SCOPE).start_as_current_span("anthropic.messages.create"):
+            inner = provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create")
+            inner.end()
+    recorded.end()
+    for exporter in (moda, second):
+        kept, call = exporter.get_finished_spans()
+        assert kept.context == inner.get_span_context()
+        assert call.context == kept.parent == recorded.get_span_context()
+
+
+def test_native_span_is_kept_when_modas_goes_to_another_provider():
+    provider, moda, _ = pipelines()
+    recorded = TracerProvider().get_tracer("moda").start_span("anthropic.chat")
+    with recorded_call(recorded):
+        provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create").end()
+    recorded.end()
+    assert [span.name for span in moda.get_finished_spans()] == ["anthropic.messages.create"]
 
 
 def pipelines(**options):
@@ -418,13 +514,14 @@ def test_a_skipped_span_reaches_no_callback_and_leaves_nothing_behind():
     recorded = provider.get_tracer("moda").start_span("anthropic.chat")
     with recorded_call(recorded):
         provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create").end()
-        never_ended = provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create")
     recorded.end()
     assert seen == ["anthropic.chat"]
     assert len(own.get_finished_spans()) == 2
+    never_ended = provider.get_tracer(NATIVE_SCOPE).start_span("anthropic.messages.create")
 
     duplicates = NativeDuplicates()
-    call = RecordedCall(recorded.get_span_context())
+    duplicates.watch(lambda *_: None)(recorded)
+    call = RecordedCall(recorded)
     token = attach(set_value(RECORDED_CALL_KEY, call))
     try:
         duplicates.watch(lambda *_: None)(never_ended)

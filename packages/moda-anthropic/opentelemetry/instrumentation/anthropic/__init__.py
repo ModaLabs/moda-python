@@ -1,5 +1,6 @@
 """OpenTelemetry Anthropic instrumentation"""
 
+import inspect
 import logging
 import os
 import time
@@ -20,10 +21,13 @@ from opentelemetry.instrumentation.anthropic.span_utils import (
 from opentelemetry.instrumentation.anthropic.streaming import (
     AnthropicAsyncStream,
     AnthropicStream,
+    DeferredStreamResponse,
     WrappedAsyncMessageStreamManager,
     WrappedMessageStreamManager,
 )
 from opentelemetry.instrumentation.anthropic.utils import (
+    CACHE_CREATION_INPUT_TOKENS,
+    CACHE_READ_INPUT_TOKENS,
     acount_prompt_tokens_from_request,
     count_prompt_tokens_from_request,
     dont_throw,
@@ -183,6 +187,21 @@ def is_streaming_response(response):
     return isinstance(response, Stream) or isinstance(response, AsyncStream)
 
 
+async def _parsed(response):
+    """The message in the response of an async `with_streaming_response`, whose `parse()` is a coroutine"""
+    if inspect.iscoroutinefunction(getattr(response, "parse", None)):
+        try:
+            return await response.parse()
+        except Exception as e:
+            logger.debug("Failed to parse a response, error: %s", e)
+    return response
+
+
+def is_deferred_stream(response, kwargs):
+    """Check if response is a raw one, whose `parse()` returns the stream"""
+    return bool(kwargs.get("stream")) and hasattr(response, "parse")
+
+
 def is_stream_manager(response):
     """Check if response is what `messages.stream()` or `beta.messages.stream()` returns"""
     return response.__class__.__name__ in (
@@ -306,11 +325,11 @@ async def _aset_token_usage(
     set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
 
     set_span_attribute(
-        span, SpanAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read_tokens
+        span, CACHE_READ_INPUT_TOKENS, cache_read_tokens
     )
     set_span_attribute(
         span,
-        SpanAttributes.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+        CACHE_CREATION_INPUT_TOKENS,
         cache_creation_tokens,
     )
 
@@ -420,11 +439,11 @@ def _set_token_usage(
     set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
 
     set_span_attribute(
-        span, SpanAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read_tokens
+        span, CACHE_READ_INPUT_TOKENS, cache_read_tokens
     )
     set_span_attribute(
         span,
-        SpanAttributes.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+        CACHE_CREATION_INPUT_TOKENS,
         cache_creation_tokens,
     )
 
@@ -597,6 +616,19 @@ def _wrap(
             event_logger,
             kwargs,
         )
+    elif is_deferred_stream(response, kwargs):
+        return DeferredStreamResponse(
+            span,
+            response,
+            instance._client,
+            start_time,
+            token_histogram,
+            choice_counter,
+            duration_histogram,
+            exception_counter,
+            event_logger,
+            kwargs,
+        )
     elif is_stream_manager(response):
         if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
@@ -719,6 +751,19 @@ async def _awrap(
             event_logger,
             kwargs,
         )
+    elif is_deferred_stream(response, kwargs):
+        return DeferredStreamResponse(
+            span,
+            response,
+            instance._client,
+            start_time,
+            token_histogram,
+            choice_counter,
+            duration_histogram,
+            exception_counter,
+            event_logger,
+            kwargs,
+        )
     elif is_stream_manager(response):
         if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
@@ -751,7 +796,8 @@ async def _awrap(
             ashared_metrics_attributes,
         )
 
-        metric_attributes = await ashared_metrics_attributes(response)
+        message = await _parsed(response)
+        metric_attributes = await ashared_metrics_attributes(message)
 
         if duration_histogram:
             duration = time.time() - start_time
@@ -760,14 +806,14 @@ async def _awrap(
                 attributes=metric_attributes,
             )
 
-        await _ahandle_response(span, event_logger, response)
+        await _ahandle_response(span, event_logger, message)
 
         if span.is_recording():
             await _aset_token_usage(
                 span,
                 instance._client,
                 kwargs,
-                response,
+                message,
                 metric_attributes,
                 token_histogram,
                 choice_counter,
