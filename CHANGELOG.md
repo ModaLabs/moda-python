@@ -1,7 +1,8 @@
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
 Upgrade both packages together: `pip install -U moda-ai`. With `moda-ai` 0.1.7
-and `moda-anthropic` 0.1.4, Anthropic calls are still sent twice.
+and `moda-anthropic` 0.1.4, calls are still sent twice with `anthropic` 1.14.0
+and later.
 
 ### Fixed
 
