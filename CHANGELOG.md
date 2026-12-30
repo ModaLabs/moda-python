@@ -1,3 +1,28 @@
+## Unreleased
+
+### Fixed
+
+- **OpenAI Responses API calls no longer raise errors from Moda in the app.** After
+  a background `responses.create()` without tools, `responses.retrieve()` raised a
+  `TypeError`. So did retrieving a response that another process created, and a
+  request without `input`. `with_streaming_response`, and `with_raw_response` with
+  `stream=True`, raised an `AttributeError`. These two now have a span with the
+  prompt, and no output or tokens, because the app reads the response itself.
+- **Every response has one span, however it ends.** Failed, incomplete and cancelled
+  responses had none, or one marked as successful if they were streamed. The span
+  now says how the response ended, with the error if it failed.
+- **A background response is recorded when the app sees it end,** through
+  `retrieve()`, `cancel()` or a stream, with its prompt, output and tokens. Polling,
+  and reading a finished response again, record nothing more. Neither does
+  retrieving a response that another process created.
+- **Function calls and their results in the input are recorded,** and pair up: a
+  function call is now recorded with its `call_id` instead of the ID of its item.
+- **Finished responses are no longer kept in memory.** At most 1,000 background
+  responses are kept while they are pending. Past that, the oldest is recorded
+  without its output.
+- A stream that breaks or that the app stops reading early keeps its prompt and the
+  text received so far.
+
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
 Upgrade both packages together: `pip install -U moda-ai`. With `moda-ai` 0.1.7
