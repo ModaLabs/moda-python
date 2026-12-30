@@ -6,7 +6,9 @@ Anthropic API instrumentation doesn't capture any calls. This instrumentor wraps
 the SDK's own methods and records the prompts and messages that pass through them.
 """
 
+import contextlib
 import logging
+import weakref
 from collections.abc import AsyncIterable
 from typing import Collection
 
@@ -34,8 +36,10 @@ class ClaudeAgentSDKInstrumentor(BaseInstrumentor):
         for method, wrapper in (
             ("connect", _wrap_connect(tracer)),
             ("query", _wrap_client_query(tracer)),
-            # `receive_response()` reads through this one too.
-            ("receive_messages", _wrap_receive_messages(tracer)),
+            # `receive_response()` reads through `receive_messages()`, but not with
+            # `wait_for_background_agents`. The recorder takes each message once.
+            ("receive_messages", _wrap_receive(tracer, until_the_end=True)),
+            ("receive_response", _wrap_receive(tracer, until_the_end=False)),
             ("disconnect", _wrap_disconnect),
         ):
             self._wrap("claude_agent_sdk", f"ClaudeSDKClient.{method}", wrapper)
@@ -67,6 +71,8 @@ def _recorder(tracer, client) -> Recorder:
     recorder = getattr(client, "_moda_recorder", None)
     if recorder is None:
         recorder = client._moda_recorder = Recorder(tracer, getattr(client, "options", None))
+        # For an app that stops reading and never disconnects.
+        weakref.finalize(client, recorder.close)
     return recorder
 
 
@@ -93,33 +99,35 @@ def _wrap_client_query(tracer):
 
 
 async def _send(recorder, wrapped, args, kwargs):
-    prompt, args, kwargs = _record_prompt(recorder, args, kwargs)
+    prompt, stream, args, kwargs = _record_prompt(recorder, args, kwargs)
     try:
         return await wrapped(*args, **kwargs)
     except BaseException:
         recorder.not_sent(prompt)
+        if stream is not None:
+            with contextlib.suppress(RuntimeError):  # the SDK is still reading it
+                await stream.aclose()
         raise
 
 
-def _wrap_receive_messages(tracer):
+def _wrap_receive(tracer, until_the_end):
     async def wrapper(wrapped, instance, args, kwargs):
         stream = wrapped(*args, **kwargs)
         recorder = _recorder(tracer, instance) if is_instrumentation_enabled() else None
-        reader = object()
         try:
             async for message in stream:
                 if recorder:
-                    recorder.message(message, reader)
+                    recorder.message(message)
                 yield message
-            if recorder:
+            if recorder and until_the_end:
                 recorder.close()
         except Exception as e:
             if recorder:
                 recorder.close(e)
             raise
         finally:
-            if recorder:
-                recorder.stop_reading(reader)
+            # An app that stops early can read the rest later, so what is unfinished
+            # is recorded then, or when it disconnects.
             await _close_stream(stream)
 
     return wrapper
@@ -137,7 +145,7 @@ def _wrap_query(tracer):
         recorder = None
         if is_instrumentation_enabled():
             recorder = Recorder(tracer, kwargs.get("options") or (args[1] if len(args) > 1 else None))
-            _, args, kwargs = _record_prompt(recorder, args, kwargs)
+            _, _, args, kwargs = _record_prompt(recorder, args, kwargs)
         stream = wrapped(*args, **kwargs)
         try:
             async for message in stream:
@@ -160,21 +168,29 @@ def _record_prompt(recorder, args, kwargs):
     """Record the prompt of this call, or each one of a stream when the SDK takes it."""
     prompt = args[0] if args else kwargs.get("prompt")
     if isinstance(prompt, str):
-        return recorder.prompt(prompt), args, kwargs
-    if isinstance(prompt, AsyncIterable):
-        recorded = _record_prompt_stream(recorder, prompt)
-        if args:
-            args = (recorded, *args[1:])
-        else:
-            kwargs = {**kwargs, "prompt": recorded}
-    return None, args, kwargs
+        return recorder.prompt(prompt), None, args, kwargs
+    if not isinstance(prompt, AsyncIterable):
+        return None, None, args, kwargs
+    stream = _record_prompt_stream(recorder, prompt)
+    if args:
+        args = (stream, *args[1:])
+    else:
+        kwargs = {**kwargs, "prompt": stream}
+    return None, stream, args, kwargs
 
 
 async def _record_prompt_stream(recorder, prompts):
     async for prompt in prompts:
+        recorded = None
         if isinstance(prompt, dict) and prompt.get("type") == "user" and isinstance(prompt.get("message"), dict):
-            recorder.prompt(prompt["message"].get("content"))
-        yield prompt
+            recorded = recorder.prompt(prompt["message"].get("content"), prompt.get("uuid"), sent=False)
+        try:
+            yield prompt
+        except GeneratorExit:
+            recorder.not_sent(recorded)
+            raise
+        if recorded:
+            recorded.sent = True  # the SDK asks for the next one after that
 
 
 async def _close_stream(stream) -> None:

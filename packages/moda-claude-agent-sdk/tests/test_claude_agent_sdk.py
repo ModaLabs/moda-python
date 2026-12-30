@@ -6,6 +6,7 @@ messages have no message ID, token counts or session ID.
 
 import asyncio
 import contextlib
+import gc
 import json
 
 import claude_agent_sdk
@@ -30,6 +31,7 @@ from fake_cli import (
 )
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.trace import StatusCode
 
 FIELDS = AssistantMessage.__dataclass_fields__
@@ -238,34 +240,39 @@ async def test_early_break_keeps_what_was_seen(instrumentor, span_exporter, cli)
     async with ClaudeSDKClient(OPTIONS) as client:
         await client.query("find a tent")
         await first_messages(client.receive_response(), 4)
-        assert messages(span_exporter) == conversation()[:2]
-        assert totals(span_exporter) == (2012, 1800, 200, 1)
+    assert messages(span_exporter) == conversation()[:2]
+    assert totals(span_exporter) == (2012, 1800, 200, 1)
     assert len(span_exporter.get_finished_spans()) == 1
     assert span_exporter.get_finished_spans()[0].status.status_code == StatusCode.OK
 
 
-@needs_message_ids
+async def test_an_early_break_is_recorded_without_a_disconnect(instrumentor, span_exporter, cli):
+    cli.turns = [turn()]
+    client = ClaudeSDKClient(OPTIONS)
+    await client.connect()
+    await client.query("find a tent")
+    await first_messages(client.receive_response(), 4)
+    transport = client._transport
+    client._query = None
+    del client
+    gc.collect()
+    assert messages(span_exporter) == conversation()[:2]
+    await transport.close()
+
+
 @pytest.mark.parametrize("stop_after", range(1, 7))
 async def test_the_rest_of_a_turn_can_be_read_later(instrumentor, span_exporter, cli, stop_after):
-    cli.turns = [turn()]
+    cli.turns = [turn(1), turn(2)]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await client.query("find a tent")
+        await client.query("one")
         await first_messages(client.receive_response(), stop_after)
         await read(client)
-
-    def blocks(recorded):
-        """A message can be on two spans, so compare its parts."""
-        return [
-            (role, block)
-            for role, content in recorded
-            for block in (content if isinstance(content, list) else [text(content)])
-        ]
-
-    assert blocks(messages(span_exporter)) == blocks(conversation())
-    if stop_after < 6:
+        assert messages(span_exporter) == conversation(1, "one")
         assert totals(span_exporter) == (4081, 3800, 260, 95)
-    else:  # stopped before the result, after the last reply: no span is left for the final count
-        assert totals(span_exporter) == (4081, 3800, 260, 2)
+        span_exporter.clear()
+        await ask(client, "two")
+    assert messages(span_exporter) == conversation(2, "two")
+    assert totals(span_exporter) == (4081, 3800, 260, 95)
 
 
 def partial_turn():
@@ -318,6 +325,32 @@ async def test_break_in_a_partial_message(instrumentor, span_exporter, cli, stop
     for (_, content), reply in zip(recorded[1:], replies):
         assert reply in str(content)
     assert totals(span_exporter) == tokens
+
+
+@pytest.mark.parametrize("stop_after", range(1, 13))
+async def test_the_rest_of_a_partial_message_can_be_read_later(instrumentor, span_exporter, cli, stop_after):
+    cli.turns = [partial_turn()]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await client.query("x")
+        await first_messages(client.receive_response(), stop_after)
+        await read(client)
+    assert [role for role, _ in messages(span_exporter)] == ["user", "assistant", "tool", "assistant"]
+    assert messages(span_exporter)[-1] == ("assistant", "ANSWER")
+    assert totals(span_exporter) == (4081, 3800, 260, 95)
+
+
+@pytest.mark.skipif(
+    "wait_for_background_agents" not in ClaudeAgentOptions.__dataclass_fields__, reason="this SDK has no such option"
+)
+async def test_waiting_for_background_agents(instrumentor, span_exporter, cli):
+    """`receive_response()` does not read through `receive_messages()` then."""
+    cli.turns = [turn(1), turn(2)]
+    async with ClaudeSDKClient(ClaudeAgentOptions(wait_for_background_agents=True)) as client:
+        for n, prompt in ((1, "one"), (2, "two")):
+            assert len(await ask(client, prompt)) == 7
+            assert messages(span_exporter) == conversation(n, prompt)
+            assert totals(span_exporter) == (4081, 3800, 260, 95)
+            span_exporter.clear()
 
 
 # Content off
@@ -447,6 +480,33 @@ async def test_a_prompt_that_was_not_sent_is_not_recorded(instrumentor, span_exp
     await client.connect()
     await client.disconnect()
     assert span_exporter.get_finished_spans() == ()
+
+
+def with_client_query(prompts):
+    async def run():
+        async with ClaudeSDKClient(OPTIONS) as client:
+            await client.query(prompts)
+
+    return run()
+
+
+async def with_connect(prompts):
+    client = ClaudeSDKClient(OPTIONS)
+    await client.connect(prompts)
+    await asyncio.sleep(0.01)
+    await client.disconnect()
+
+
+@pytest.mark.parametrize("send", [with_client_query, with_connect])
+async def test_a_streamed_prompt_that_fails_to_send_is_not_recorded(instrumentor, span_exporter, cli, send):
+    async def prompts():
+        yield user("sent")
+        yield {**user("not sent"), "extra": object()}  # not JSON
+
+    cli.turns = [[], []]
+    with contextlib.suppress(TypeError):
+        await send(prompts())
+    assert messages(span_exporter) == [("user", "sent")]
 
 
 async def test_an_answer_that_is_only_in_the_result(instrumentor, span_exporter, cli):
@@ -670,8 +730,8 @@ async def test_concurrent_sessions_in_one_conversation_have_their_own_seconds(in
 
 
 async def test_a_reply_belongs_to_the_request_that_asked(instrumentor, span_exporter, cli, moda):
-    """One task reads for every request, and started in the context of the first."""
-    cli.turns = [turn(1), turn(2)]
+    """One task reads for every request, with the IDs of an unrelated one."""
+    cli.turns = [turn(1), turn(2), turn(3)]
     async with ClaudeSDKClient(OPTIONS) as client:
         answered = asyncio.Queue()
 
@@ -680,26 +740,133 @@ async def test_a_reply_belongs_to_the_request_that_asked(instrumentor, span_expo
                 if isinstance(message, ResultMessage):
                     answered.put_nowait(message)
 
-        task = asyncio.create_task(in_request(moda, reader(), "conv-1", "ada"))
-        await in_request(moda, client.query("one"), "conv-1", "ada")
-        await answered.get()
-        await in_request(moda, client.query("two"), "conv-2", None)
-        await answered.get()
+        task = asyncio.create_task(in_request(moda, reader(), "reader", "eve"))
+        for sender, expected in (
+            ((None, None), (SESSION, None)),
+            (("conv", "ada"), ("conv", "ada")),
+            ((None, "bob"), (SESSION, "bob")),  # not ada's conversation
+        ):
+            await in_request(moda, client.query("x"), *sender)
+            await answered.get()
+            assert ids(span_exporter) == {expected}
+            span_exporter.clear()
         task.cancel()
-    assert ids(span_exporter) == {("conv-1", "ada"), ("conv-2", None)}
 
 
-async def test_prompts_of_two_requests_are_not_mixed(instrumentor, span_exporter, cli, moda):
-    lines = turn()
-    cli.turns = [lines[:1], lines[1:]]
+def by_sender(exporter):
+    """What each user, or None, has in each conversation."""
+    found = {}
+    for span in attributes(exporter):
+        for role, kind in (("user", "prompts"), ("assistant", "completions")):
+            if span.get(f"llm.{kind}.0.role") == role:
+                key = span["moda.conversation_id"], span.get("moda.user_id")
+                found.setdefault(key, []).append(span[f"llm.{kind}.0.content"])
+    return found
+
+
+def answer(n, **listed):
+    return [init(), assistant(f"msg_{n}", text(f"ANSWER_{n}"), **listed), result(usage(1, 0, 0, 1), **listed)]
+
+
+async def queue(moda, client, *senders):
+    for conversation_id, user_id in senders:
+        await in_request(moda, client.query(f"from {user_id}"), conversation_id, user_id)
+
+
+ADA, BOB, CID = ("conv-1", "ada"), ("conv-2", "bob"), ("conv-3", "cid")
+
+
+async def test_the_first_reply_to_queued_prompts_belongs_to_the_first(instrumentor, span_exporter, cli, moda):
+    cli.turns = [[], [*answer(1), *answer(2)]]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, client.query("from ada"), "conv-1", "ada")
-        await in_request(moda, client.query("from bob"), "conv-2", "bob")
+        await queue(moda, client, ADA, BOB)
         await read(client)
-    spans = attributes(span_exporter)
-    prompts = {span["moda.user_id"]: span["llm.prompts.0.content"] for span in spans if "llm.prompts.0.role" in span
-               and span["llm.prompts.0.role"] == "user"}
-    assert prompts == {"ada": "from ada", "bob": "from bob"}
+        assert by_sender(span_exporter) == {ADA: ["from ada", "ANSWER_1"]}
+        await read(client)
+    assert by_sender(span_exporter) == {ADA: ["from ada", "ANSWER_1"], BOB: ["from bob", "ANSWER_2"]}
+
+
+async def test_a_reply_that_can_be_anyones_is_given_to_no_one(instrumentor, span_exporter, cli, moda):
+    """Some CLI versions answer queued prompts together, others one by one."""
+    cli.turns = [[], [], [*answer(1), *answer(2)], answer(3)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await queue(moda, client, ADA, BOB, CID)
+        await read(client)
+        await read(client)
+        await queue(moda, client, ADA)  # the CLI may still owe an answer to cid
+        await read(client)
+    assert by_sender(span_exporter) == {
+        ADA: ["from ada", "ANSWER_1", "from ada"],
+        BOB: ["from bob"],
+        CID: ["from cid"],
+        (SESSION, None): ["ANSWER_2", "ANSWER_3"],
+    }
+
+
+async def test_a_prompt_of_another_request_during_a_turn(instrumentor, span_exporter, cli, moda):
+    cli.turns = [turn()[:4], turn()[4:]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await queue(moda, client, ADA)
+        await first_messages(client.receive_response(), 4)
+        await queue(moda, client, BOB)
+        await read(client)
+    found = by_sender(span_exporter)
+    assert "LOOKING_1" in found[ADA][1]
+    assert found[BOB] == ["from bob"]
+    assert found[(SESSION, None)] == ["ANSWER_1"]
+
+
+@pytest.mark.skipif(
+    "user_message_uuids" not in ResultMessage.__dataclass_fields__, reason="this SDK does not say what a turn answers"
+)
+async def test_the_cli_says_which_prompts_a_turn_answers(instrumentor, span_exporter, cli, moda):
+    async def prompt(name):
+        yield {**user(f"from {name}"), "uuid": name}
+
+    cli.turns = [[], [], [*answer(1, user_message_uuids=["ada"]), *answer(2, user_message_uuids=["bob"])], []]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        for sender in (ADA, BOB, CID):
+            await in_request(moda, client.query(prompt(sender[1])), *sender)
+        await read(client)
+        await read(client)
+    assert by_sender(span_exporter) == {
+        ADA: ["from ada", "ANSWER_1"],
+        BOB: ["from bob", "ANSWER_2"],
+        CID: ["from cid"],
+    }
+
+
+@pytest.mark.parametrize("allowed", [(True, False), (False, True)])
+async def test_each_prompt_needs_its_own_permission(instrumentor, span_exporter, cli, monkeypatch, allowed):
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    cli.turns = [[], turn()]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        for n, value in enumerate(allowed):
+            token = context_api.attach(context_api.set_value("override_enable_content_tracing", value))
+            await client.query(f"prompt {n}")
+            context_api.detach(token)
+        await read(client)
+    # The reply can repeat either of them.
+    assert messages(span_exporter) == [("user", f"prompt {allowed.index(True)}")]
+
+
+async def test_the_content_allowlist_applies(tracer_provider, span_exporter, instrumentor, cli, monkeypatch):
+    """Moda applies it in a span processor, when a span starts."""
+
+    class Allowlist(SpanProcessor):
+        def on_start(self, span, parent_context=None):
+            allowed = (context_api.get_value("association_properties") or {}).get("customer") == "allowed"
+            context_api.attach(context_api.set_value("override_enable_content_tracing", allowed))
+
+    tracer_provider.add_span_processor(Allowlist())
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    cli.turns = [turn(1), turn(2)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        for name in ("other", "allowed"):
+            token = context_api.attach(context_api.set_value("association_properties", {"customer": name}))
+            await ask(client, name)
+            context_api.detach(token)
+    assert messages(span_exporter) == conversation(2, "allowed")
 
 
 async def test_experiment_decisions_and_prompt_version(instrumentor, span_exporter, cli, moda):

@@ -38,7 +38,8 @@ claude_agent.chat         llm.completions.0.role     assistant
 ```
 
 Content that is one piece of text is sent as it is. Anything else is a JSON list of blocks,
-and so is text that starts with `[`, which could be mistaken for one. Nothing is cut.
+and so is text that starts with `[`, which could be mistaken for one. Nothing is cut,
+unless you set OpenTelemetry's `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`.
 
 A model message is every part that the CLI prints with the same message ID. With an SDK
 that gives no message ID (before 0.1.60), it ends at a tool result, or where the token
@@ -78,9 +79,9 @@ tokens. The CLI prints a message before its output is counted, so the output of 
 turn is on the last span, unless the app reads partial messages
 (`include_partial_messages=True`), which have the count of each message.
 
-If the app stops reading early, the spans have the counts printed so far. Those can be low
-for the output. If it reads the rest later, that is recorded then, without counting
-anything twice.
+If the app stops reading in the middle of a turn, the last reply stays open. Reading on
+completes it. Otherwise it is sent when the client disconnects or is discarded, with the
+counts printed so far, which can be low for the output.
 
 ### Errors
 
@@ -91,9 +92,17 @@ An exception marks it too, with the name of its class. Stopping early is not an 
 ## How sessions are recorded
 
 - **Several turns of one client** stay in one conversation: the one set with Moda when the
-  prompt was sent, or else the last one set for that client, or else the agent's own session
-  ID. The user is the one set when the prompt was sent, also if another task reads the reply.
+  prompt was sent, or else the last one set for that client, unless that was for another
+  user, or else the agent's own session ID. The user is the one set when the prompt was
+  sent. The IDs of a task that only reads the replies are not used.
 - **A prompt sent during a turn** goes with the next reply.
+- **A client shared by several users or conversations** is recorded correctly when each
+  prompt is sent after the last answer is complete. If prompts wait together, it depends on
+  the CLI's version whether they are answered together or one by one. The first reply
+  belongs to the first prompt. One that could answer several senders gets only the IDs that
+  they share, and otherwise the agent's session ID and no user, so that it never ends up
+  with the wrong one. Newer SDKs say which prompts a turn answers if you send them as
+  messages with a `uuid`, and that is used.
 - **Parallel tool calls** are in the one reply that made them. Each result has its own span
   and names its call in `tool_use_id`.
 - **Subagents** are in the same conversation. `claude_agent.parent_tool_use_id` is the ID of
@@ -119,3 +128,6 @@ Not recorded: the system prompt, and text that the CLI adds or repeats as a user
 Set `TRACELOOP_TRACE_CONTENT=false` to send no text: no prompts, replies, thinking, tool
 names, inputs or results, subagent names or error messages. Models, tokens, times, IDs and
 error types are still sent, and `claude_agent.tool_result` spans are not.
+
+When it is allowed for some requests only, each prompt needs its own permission, and a reply
+needs that of every prompt that it can answer.
