@@ -357,18 +357,20 @@ with track_llm_call(vendor="my-provider", type="chat") as span:
   memory for up to 24 hours and sent by a later `capture`, `retry_pending()` or
   flush. A snapshot that still fails is lost.
 - **Nothing is sent when Moda is disabled**, with `moda.init(enabled=False)` or
-  `TRACELOOP_TRACING_ENABLED=false`.
+  `TRACELOOP_TRACING_ENABLED=false`. What was still waiting is dropped.
 
 `TurnSnapshots` also takes `timeout` in seconds, `tool_source`, a function that
-names where an offered tool comes from, and `api_key` and `endpoint`. Those two
-default to what the traces use: the `headers` given to the first `moda.init` or
-`MODA_HEADERS`, else the API key, else `OTEL_EXPORTER_OTLP_HEADERS`. A second
-`moda.init` moves neither traces nor snapshots. An `endpoint` other than the one
-the traces go to needs its own `api_key`.
+names where an offered tool comes from, and `api_key` and `endpoint`.
 
-With a custom `exporter` or `processor` in `moda.init`, Moda cannot tell where the
-traces go. Pass both `api_key` and `endpoint` then. Until you do, no snapshot is
-sent and `on_error` says so.
+Leave those two out after a plain `moda.init`: snapshots go where the traces go,
+with the same credentials, even if `moda.init` runs again. Pass both if you don't
+call `moda.init`, or if you give it a custom `exporter` or `processor`, because
+Moda can't tell where those send. Until you do, no snapshot is sent and
+`on_error` says so.
+
+Snapshots don't use the OpenTelemetry certificate variables. For an endpoint with
+a private certificate authority, set `SSL_CERT_FILE`. An endpoint that requires a
+client certificate gets traces, but no snapshots.
 
 ## OpenClaw Integration
 

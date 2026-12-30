@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import functools
 import json
 import logging
 import math
@@ -138,10 +137,9 @@ class TurnSnapshots:
         Args:
             harness: The agent's name, recorded on every snapshot.
             commit: The agent's own version, normally its deployed git commit. At most 64 characters.
-            api_key: Defaults to the headers or key of the first `moda.init`, as the traces do, and before
-                it runs to MODA_API_KEY. Required for another endpoint, or with a custom exporter.
-            endpoint: Any http(s) value `moda.init` takes. Defaults to the one it uses. As there,
-                MODA_BASE_URL wins.
+            api_key: Leave it and `endpoint` out to send where `moda.init` sends the traces, with the same
+                headers. Pass both without `moda.init`, or if it was given a custom exporter or processor.
+            endpoint: Any http(s) value `moda.init` takes. As there, MODA_BASE_URL wins.
             state_artifact_keys: `state` keys always sent as a separate file, whatever their size.
             tool_source: Names where an offered tool comes from. Defaults to "native".
             on_error: Receives every failure, usually on a background thread. Defaults to a log warning.
@@ -352,35 +350,27 @@ class TurnSnapshots:
     # ------------------------------------------------------- reading the inputs
 
     def _target(self) -> Optional[_upload.Ingest]:
-        """Where to send, as `moda.init` would resolve it now. None when nothing should be sent."""
+        """Where to send: with an `api_key` where the caller says, else where the traces go. None for nowhere."""
+        from traceloop.sdk.tracing.tracing import TracerWrapper
+
         if not self._usable or _upload.disabled():
             return None
         try:
-            traces_to, trace_headers = _trace_exporter()
-            from_environment = os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL")
-            if traces_to == "" and not (self._api_key and (from_environment or self._endpoint)):
+            endpoint, headers = TracerWrapper.exports_to or (None, {})
+            if self._api_key:
+                endpoint = os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL") or self._endpoint or endpoint
+                headers = {"Authorization": f"Bearer {self._api_key.strip()}"}
+            if not endpoint:
                 raise ValueError(
-                    "Moda turn snapshots need their own api_key and endpoint: "
-                    "moda.init got a custom exporter or processor, so where the traces go is unknown"
+                    "Moda turn snapshots need their own api_key and endpoint, "
+                    "unless moda.init has set up Moda's own trace exporter"
                 )
-            base = _upload.ingest_base(from_environment or self._endpoint or traces_to or _default_endpoint())
-            if not self._api_key:
-                # Another key may belong to another tenant, so use what the traces are sent with, and
-                # only where they are sent. Before moda.init, that is what the environment says.
-                if traces_to and not _same_ingest(base, traces_to):
-                    raise ValueError(
-                        "Moda turn snapshots need their own api_key: they go to another endpoint than the traces"
-                    )
-                if trace_headers and (traces_to or from_environment or not self._endpoint):
-                    return _upload.ingest_for(base, _checked(trace_headers))
-            # After moda.init, a key set in the environment since then is not the one the traces use.
-            from_env = "" if traces_to else os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY") or ""
-            api_key = (self._api_key or from_env).strip()
-            if not api_key:
-                raise ValueError("Moda turn snapshots need an API key: pass api_key, or set MODA_API_KEY")
-            if not api_key.isascii() or not api_key.isprintable():
-                raise ValueError("Moda turn snapshots cannot use this API key: it has characters a header cannot hold")
-            return _upload.ingest_for(base, {"Authorization": f"Bearer {api_key}"})
+            base = _upload.ingest_base(endpoint)
+            if not self._api_key and self._endpoint and _upload.ingest_base(self._endpoint) != base:
+                raise ValueError(
+                    "Moda turn snapshots need their own api_key: they go to another endpoint than the traces"
+                )
+            return _upload.ingest_for(base, _checked(headers))
         except Exception as error:
             message = str(error) if isinstance(error, ValueError) else why(error)
             if message not in self._reported:  # a setup mistake is the same on every turn
@@ -618,39 +608,9 @@ def _inspect(value: Any) -> Tuple[int, bool]:
     return deepest, exact
 
 
-def _trace_exporter() -> Tuple[Optional[str], Mapping[str, str]]:
-    """Where the traces go ("" if unknown) and the headers they are sent with, or will be once `moda.init` runs."""
-    from traceloop.sdk.tracing.tracing import TracerWrapper
-
-    if TracerWrapper.exports_to is not None:
-        return TracerWrapper.exports_to
-    headers = TracerWrapper.headers or os.getenv("MODA_HEADERS") or os.getenv("TRACELOOP_HEADERS") or {}
-    return TracerWrapper.endpoint, _parse_headers(headers) if isinstance(headers, str) else headers
-
-
-@functools.lru_cache(maxsize=8)  # it logs a header it cannot parse, which once is enough
-def _parse_headers(text: str) -> Mapping[str, str]:
-    from opentelemetry.util.re import parse_env_headers
-
-    return parse_env_headers(text)
-
-
 def _checked(headers: Mapping[str, str]) -> Dict[str, str]:
     # Of names that differ only in case the last counts, as for the trace exporter.
     checked = {str(name).strip().lower(): str(value).strip() for name, value in headers.items()}
     if not all(text.isascii() and text.isprintable() for field in checked.items() for text in field):
-        raise ValueError("Moda turn snapshots cannot use the headers of moda.init: they have characters not allowed")
+        raise ValueError("Moda turn snapshots cannot use this API key or these headers: they have invalid characters")
     return checked
-
-
-def _same_ingest(base: str, endpoint: Optional[str]) -> bool:
-    try:
-        return endpoint is not None and _upload.ingest_base(endpoint) == base
-    except ValueError:
-        return False
-
-
-def _default_endpoint() -> str:
-    from traceloop.sdk import DEFAULT_ENDPOINT
-
-    return DEFAULT_ENDPOINT

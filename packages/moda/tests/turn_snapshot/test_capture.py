@@ -16,14 +16,14 @@ import pytest
 
 import moda
 from moda.turn_snapshot import _snapshots, _upload, canonical_json, sha256_hex, tool_schema_hash
+from traceloop.sdk.tracing.tracing import TracerWrapper
 
 SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
 
 
 def test_code_review_agent(ingest, monkeypatch):
-    """The README example, from moda.init to the stored snapshot."""
-    monkeypatch.setenv("MODA_API_KEY", "test-key")
-    monkeypatch.setenv("MODA_BASE_URL", f"{ingest.url}/v1/traces")
+    """The README example, after moda.init."""
+    monkeypatch.setattr(TracerWrapper, "exports_to", (ingest.url, {"Authorization": "Bearer test-key"}))
     tools = [{"name": "read_file", "description": "Read a file", "input_schema": SCHEMA}]
     snapshots = moda.TurnSnapshots("code-review", commit="3e972a5")
     moda.conversation_id = "acme/web#42"

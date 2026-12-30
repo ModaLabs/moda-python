@@ -229,9 +229,8 @@ class Moda:
         TracerWrapper.set_static_params(
             resource_attributes, enable_content_tracing, api_endpoint, headers
         )
-        if not hasattr(TracerWrapper, "instance"):  # else the exporter exists, and stays
-            custom = exporter or processor is not None  # as TracerWrapper decides it
-            TracerWrapper.exports_to = ("", {}) if custom else (api_endpoint, dict(headers or otlp_env_headers()))
+        if not hasattr(TracerWrapper, "instance") and not exporter and processor is None:
+            TracerWrapper.exports_to = (api_endpoint, dict(headers or otlp_env_headers()))
         Moda.__tracer_wrapper = TracerWrapper(
             disable_batch=disable_batch,
             processor=processor,

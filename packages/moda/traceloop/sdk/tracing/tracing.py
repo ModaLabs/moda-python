@@ -70,9 +70,8 @@ class TracerWrapper(object):
     enable_content_tracing: bool = True
     endpoint: str = None
     headers: Dict[str, str] = {}
-    #: The endpoint and headers the span exporter was created with. Unlike the two
-    #: above, a later init does not change them, because the exporter is kept. The
-    #: endpoint is "" for a custom exporter or processor: where it sends is unknown.
+    #: The endpoint and headers Moda's own span exporter was created with, if it was. Unlike
+    #: the two above, a later init does not change them, because the exporter is kept.
     exports_to: Optional[Tuple[str, Dict[str, str]]] = None
     __tracer_provider: TracerProvider = None
     __image_uploader: ImageUploader = None

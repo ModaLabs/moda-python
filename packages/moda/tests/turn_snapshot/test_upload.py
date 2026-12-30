@@ -301,109 +301,58 @@ def test_an_endpoint_without_http_is_reported_once(make, errors, endpoint):
     assert len(errors) == 1 and "http" in errors[0]
 
 
-def test_the_key_comes_from_the_argument_then_the_environment(make, ingest, errors, monkeypatch):
-    make(api_key=None).capture("t", conversation_id="c")
-    assert "API key" in errors.pop()
-    make(api_key="test-key\u20ac").capture("t", conversation_id="c")
-    assert "test-key" not in errors.pop()
-    monkeypatch.setenv("MODA_API_KEY", "test-key\n")
-    monkeypatch.setenv("MODA_BASE_URL", f"{ingest.url}/v1/traces")
-    snapshots = make(api_key=None, endpoint="https://elsewhere.invalid")  # the variable wins, as in moda.init
-    snapshots.capture("t", conversation_id="c")
-    assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
-
-
 @pytest.fixture
-def init(ingest, exporter, monkeypatch):
-    """What moda.init leaves behind for the trace exporter, without starting a second tracer."""
+def init(ingest, monkeypatch):
+    """What moda.init leaves behind for its own trace exporter, without starting a second tracer."""
     from traceloop.sdk.tracing.tracing import TracerWrapper
 
-    def configure(headers, endpoint=None):
-        endpoint = f"{ingest.url}/v1/traces" if endpoint is None else endpoint
-        monkeypatch.setattr(TracerWrapper, "exports_to", (endpoint, headers))
-
-    return configure
+    return lambda headers: monkeypatch.setattr(TracerWrapper, "exports_to", (f"{ingest.url}/v1/traces", headers))
 
 
-def test_snapshots_and_files_use_the_headers_of_the_traces(make, ingest, errors, init, monkeypatch):
+def test_snapshots_and_files_use_what_the_traces_use(make, ingest, errors, init, monkeypatch):
+    # Set after moda.init, so the traces do not use them.
     monkeypatch.setenv("MODA_API_KEY", "another-tenant")
-    init({"authorization": "Bearer test-key", "X-Route": "eu", "content-type": "x"})
+    monkeypatch.setenv("MODA_BASE_URL", "https://elsewhere.invalid")
+    # Of names that differ only in case the last counts, as for the traces.
+    init({"Authorization": "old", "authorization": "Bearer test-key", "X-Route": "eu", "content-type": "x"})
     snapshots = make(api_key=None, endpoint=None)
     snapshots.capture("t", conversation_id="c", state=PAGE)
-    assert snapshots.flush() and errors == [] and len(ingest.requests) == 2
+    make(api_key=None).capture("u", conversation_id="c")  # the same endpoint, given explicitly
+    assert snapshots.flush() and errors == [] and len(ingest.requests) == 3
     for _, _, headers, _ in ingest.requests:
         headers = {name.lower(): value for name, value in headers.items()}
         assert headers["x-route"] == "eu" and headers["content-type"] == "application/json"
-    # The same ingest given explicitly is still the traces' own.
-    make(api_key=None).capture("u", conversation_id="c")
-    assert snapshots.flush() and errors == []
 
 
-def test_an_explicit_key_wins_over_the_headers_of_the_traces(make, ingest, errors, init):
+def test_an_explicit_key_and_endpoint_win(make, ingest, errors, init, monkeypatch):
     init({"Authorization": "Bearer another-tenant"})
-    snapshots = make()
-    snapshots.capture("t", conversation_id="c")
-    assert snapshots.flush() and errors == []
-
-
-@pytest.mark.parametrize("moved_by", ["argument", "environment"])
-def test_another_endpoint_does_not_get_the_credentials_of_the_traces(
-    make, ingest, errors, init, monkeypatch, moved_by
-):
-    init({"Authorization": "Bearer secret-header"}, "https://elsewhere.invalid/v1/traces")
-    monkeypatch.setenv("MODA_API_KEY", "secret-key")
-    if moved_by == "environment":  # after moda.init, so the traces still go to the first one
-        monkeypatch.setenv("MODA_BASE_URL", ingest.url)
-    snapshots = make(api_key=None, endpoint=ingest.url if moved_by == "argument" else None)
-    snapshots.capture("t", conversation_id="c")
-    assert snapshots.flush() and ingest.requests == []
-    assert len(errors) == 1 and "their own api_key" in errors[0] and "secret" not in errors[0]
     make().capture("t", conversation_id="c")
-    assert snapshots.flush() and len(errors) == 1 and len(ingest.snapshots) == 1
+    monkeypatch.setenv("MODA_BASE_URL", ingest.url)
+    make(endpoint="https://elsewhere.invalid").capture("t", conversation_id="c")  # the variable wins, as in moda.init
+    assert _upload.flush() and errors == [] and len(ingest.snapshots) == 2
 
 
-def test_of_header_names_that_differ_in_case_the_last_counts(make, ingest, errors, init):
-    init({"Authorization": "Bearer old-key", "authorization": "Bearer test-key"})
-    snapshots = make(api_key=None, endpoint=None)
-    snapshots.capture("t", conversation_id="c")
-    assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
+def test_another_endpoint_does_not_get_the_credentials_of_the_traces(make, ingest, errors, init):
+    init({"Authorization": "Bearer secret"})
+    make(api_key=None, endpoint="https://elsewhere.invalid").capture("t", conversation_id="c")
+    assert len(errors) == 1 and "their own api_key" in errors[0] and "secret" not in errors[0]
 
 
-@pytest.mark.parametrize("given", [{}, {"api_key": "test-key"}, {"endpoint": "ingest"}])
-def test_a_custom_trace_exporter_needs_an_explicit_key_and_endpoint(make, ingest, errors, init, monkeypatch, given):
-    monkeypatch.setenv("MODA_API_KEY", "secret-key")
-    init({}, "")
-    options = {"api_key": None, "endpoint": None, **given}
-    snapshots = make(**{**options, "endpoint": options["endpoint"] and ingest.url})
+@pytest.mark.parametrize("given", [{"api_key": None, "endpoint": None}, {"api_key": None}, {"endpoint": None}])
+def test_without_the_exporter_of_moda_both_are_needed(make, ingest, errors, monkeypatch, given):
+    monkeypatch.setenv("MODA_API_KEY", "secret")
+    snapshots = make(**given)
     snapshots.capture("t", conversation_id="c")
     assert snapshots.flush() and ingest.requests == []
     assert len(errors) == 1 and "api_key and endpoint" in errors[0] and "secret" not in errors[0]
-    make(api_key="test-key", endpoint=ingest.url).capture("t", conversation_id="c")
-    assert snapshots.flush() and len(errors) == 1 and len(ingest.snapshots) == 1
 
 
-def test_an_endpoint_before_init_uses_the_key_in_the_environment(make, ingest, errors, monkeypatch):
-    monkeypatch.setenv("MODA_API_KEY", "test-key")
-    snapshots = make(api_key=None)
-    snapshots.capture("t", conversation_id="c")
-    assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
-
-
-def test_headers_from_the_environment(make, ingest, errors, monkeypatch):
-    monkeypatch.setenv("MODA_API_KEY", "another-tenant")
-    monkeypatch.setenv("MODA_BASE_URL", f"{ingest.url}/v1/traces")
-    monkeypatch.setenv("MODA_HEADERS", "authorization=Bearer%20test-key")
-    snapshots = make(api_key=None, endpoint=None)  # before moda.init, which would use the same ones
-    snapshots.capture("t", conversation_id="c")
-    assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
-
-
-def test_unusable_headers_are_reported_without_their_values(make, ingest, errors, init):
+def test_unusable_credentials_are_reported_without_their_values(make, ingest, errors, init):
     init({"Authorization": "Bearer secret\nheader"})
-    snapshots = make(api_key=None, endpoint=None)
-    snapshots.capture("t", conversation_id="c")
-    assert snapshots.flush() and ingest.requests == []
-    assert "headers of moda.init" in errors[0] and "secret" not in errors[0]
+    for key in (None, "secret\u20ac"):
+        make(api_key=key).capture("t", conversation_id="c")
+        assert "invalid characters" in errors[-1] and "secret" not in errors[-1]
+    assert ingest.requests == []
 
 
 def test_flush_is_true_when_ingest_refused_the_snapshot(make, ingest, errors):
@@ -524,7 +473,7 @@ def test_a_script_that_exits_right_away(ingest):
         ingest,
         """
         import moda
-        snapshots = moda.TurnSnapshots("script")
+        snapshots = moda.TurnSnapshots("script", api_key="test-key")
         snapshots.capture("flushed", conversation_id="c", state={"page": "x" * 9000})
         moda.flush()
         snapshots.capture("at-exit", conversation_id="c")
@@ -586,16 +535,6 @@ TRACES_AND_SNAPSHOTS = ["/v1/traces", "/v1/turn-snapshots"]
         pytest.param(
             CUSTOM
             + """
-        moda.init("first-key", endpoint="{second}", processor=SimpleSpanProcessor(custom))
-        moda.init("second-key", endpoint="{second}")
-        """,
-            {"/v1/traces": "Bearer custom-key"},
-            {},
-            id="custom-processor",
-        ),
-        pytest.param(
-            CUSTOM
-            + """
         class Empty(SimpleSpanProcessor):
             def __len__(self):
                 return 0
@@ -603,7 +542,7 @@ TRACES_AND_SNAPSHOTS = ["/v1/traces", "/v1/turn-snapshots"]
         """,
             {"/v1/traces": "Bearer custom-key"},
             {},
-            id="custom-processor-that-is-falsy",
+            id="custom-processor",
         ),
         pytest.param(
             """
@@ -623,19 +562,7 @@ TRACES_AND_SNAPSHOTS = ["/v1/traces", "/v1/turn-snapshots"]
             {},
             id="enabled-then-disabled",
         ),
-        pytest.param('moda.init("first-key", endpoint="{first}", enabled=False)', {}, {}, id="disabled"),
-        # An init that stops for want of a key turns nothing back on.
-        pytest.param(
-            """
-        moda.init("first-key", endpoint="{first}")
-        moda.init("first-key", endpoint="{first}", enabled=False)
-        moda.init()
-        """,
-            {"/v1/traces": "Bearer first-key"},
-            {},
-            id="disabled-then-an-init-without-a-key",
-        ),
-        # Nor does one that raises.
+        # An init that raises turns nothing back on.
         pytest.param(
             """
         import os
@@ -721,7 +648,7 @@ def test_a_hanging_ingest_does_not_hold_the_process_for_long(ingest):
         """
         import moda
         from moda.turn_snapshot import _upload
-        snapshots = moda.TurnSnapshots("script")
+        snapshots = moda.TurnSnapshots("script", api_key="test-key")
         for turn in range(50):
             snapshots.capture(str(turn), conversation_id="c")
         """,
@@ -737,7 +664,7 @@ def test_a_forked_child_sends_its_own_and_not_its_parents(ingest):
         """
         import os, moda
         from moda.turn_snapshot import _snapshots, _upload
-        snapshots = moda.TurnSnapshots("server")
+        snapshots = moda.TurnSnapshots("server", api_key="test-key")
         snapshots.capture("warm", conversation_id="c")
         moda.flush()
         snapshots.record_tool_list("mcp", "server", [{"name": "listed"}])
