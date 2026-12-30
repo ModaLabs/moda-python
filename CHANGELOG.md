@@ -2,6 +2,9 @@
 
 ### Fixed
 
+- **Moda no longer records request headers on OpenAI spans.** The `llm.headers`
+  attribute is gone.
+- The base URL on OpenAI spans and metrics no longer includes a login or a query.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.
