@@ -7,7 +7,7 @@ import threading
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
@@ -313,7 +313,12 @@ def test_moda_flush_sends_writes_on_finished_spans(turn, ingest, make_writer, mo
     assert [write["key"] for write in events(turn.exporter)] == ["k"]
 
 
-def test_a_batch_with_much_state_is_sent_in_several_requests(ingest, make_writer):
+@pytest.mark.parametrize(
+    "spans,writes,text,ordinary",
+    [(24, 4, "x" * 60_000, 0), (20, 1, "x" * 20_000, 240_000), (30, 4, "😀" * 15_000, 0)],
+    ids=["much state", "much else", "not ASCII"],
+)
+def test_a_large_batch_is_sent_in_several_requests(ingest, make_writer, spans, writes, text, ordinary):
     """With the real exporter: ingest refuses a request over 5 MB, and its traces with it."""
     processor = tracing.get_default_span_processor(
         api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}
@@ -322,16 +327,16 @@ def test_a_batch_with_much_state_is_sent_in_several_requests(ingest, make_writer
     provider = TracerProvider()
     provider.add_span_processor(processor)
     writer = make_writer()
-    for turn in range(24):
-        with provider.get_tracer("t").start_as_current_span("turn"):
-            for i in range(4):
-                writer.record_state_write(**ROW, key=f"{turn}/{i}", value="x" * 60_000)
+    for turn in range(spans):
+        with provider.get_tracer("t").start_as_current_span("turn", attributes={"ordinary": "o" * ordinary}):
+            for i in range(writes):
+                writer.record_state_write(**ROW, key=f"{turn}/{i}", value=text)
     processor.force_flush()
     assert {path for path, _, _ in ingest.requests} == {"/v1/traces"}
     sizes = [len(body) for _, _, body in ingest.requests]
-    assert max(sizes) < 1_300_000 and len(sizes) < 24
+    assert max(sizes) <= 4_000_000 and 1 < len(sizes) <= 4
     bodies = b"".join(body for _, _, body in ingest.requests)
-    assert all(f'"key":"{turn}/{i}"'.encode() in bodies for turn in range(24) for i in range(4))
+    assert all(bodies.count(f'"key":"{turn}/{i}"'.encode()) == 1 for turn in range(spans) for i in range(writes))
     processor.shutdown()
 
 
@@ -350,3 +355,51 @@ def test_span_postprocess_callback_can_filter_the_writes(turn, ingest, make_writ
         writer.record_state_write(**ROW, key="k", value="PRIVATE")
     assert seen == [state.STATE_WRITE_EVENT]
     assert len(turn.exporter.get_finished_spans()) == 1 and not events(turn.exporter)
+
+
+def test_later_processors_see_what_the_callback_changed(turn, ingest, make_writer):
+    def scrub(span):
+        span._events = [event for event in span.events if event.name != "private"]
+        span._attributes = {"scrubbed": True}
+
+    processor = tracing.get_default_span_processor(
+        disable_batch=True, api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}, before_end=scrub
+    )
+    later = InMemorySpanExporter()
+    writer = make_writer()
+    with turn(processors=[processor, SimpleSpanProcessor(later)]) as span:
+        span.add_event("private")
+        span.add_event("public")
+        writer.record_state_write(**ROW, key="k", value=1)
+    (seen,), (exported,) = later.get_finished_spans(), turn.exporter.get_finished_spans()
+    assert [event.name for event in seen.events] == ["public"]
+    assert [event.name for event in exported.events] == ["public", state.STATE_WRITE_EVENT]
+    assert seen.attributes == exported.attributes == {"scrubbed": True}
+
+
+def test_a_write_that_comes_as_the_span_ends_does_not_remove_earlier_ones(turn, ingest, make_writer):
+    writer = make_writer()
+
+    class LateWrite(SpanProcessor):
+        """Runs before Moda's processor, when the span has ended but Moda has not taken its writes."""
+
+        def on_end(self, ended):
+            events_ = processor._moda_state_events
+            # What a thread does that saw the span still recording a moment ago.
+            assert events_.add(live, state.STATE_WRITE_EVENT, state.STATE_WRITE_ATTRIBUTE, "{}", lambda: True) is False
+
+    processor = moda_processor(ingest.url)
+    with turn(processors=[LateWrite(), processor]) as live:
+        writer.record_state_write(**ROW, key="earlier", value=1)
+    assert [write["key"] for write in events(turn.exporter)] == ["earlier"]
+
+
+def test_turning_moda_off_stops_writes_waiting_on_a_span(turn, ingest, monkeypatch):
+    state._use_init_settings("test-key", ingest.url, True)
+    follows, own = state.StateWriter(), state.StateWriter(api_key="test-key")
+    with turn():
+        follows.record_state_write(**ROW, key="follows", value=1)
+        own.record_state_write(**ROW, key="own", value=1)
+        monkeypatch.setenv("TRACELOOP_TRACING_ENABLED", "false")
+    assert [write["key"] for write in events(turn.exporter)] == ["own"]
+    assert len(turn.exporter.get_finished_spans()) == 1

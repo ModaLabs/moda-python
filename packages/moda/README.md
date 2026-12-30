@@ -271,8 +271,9 @@ moda.record_state_write(store="memories", op="delete", key="m_1", user_id="u_42"
 moda.flush()  # before a script or a sandbox ends
 ```
 
-State writes are enabled per workspace. Ask Moda to turn them on; until then
-they are refused with a 404, which is logged.
+State writes are enabled per workspace. Ask Moda to turn them on. Until then,
+writes over HTTP are refused with a 404, which is logged, but writes on a span
+are ignored without a warning, even though the trace itself arrives.
 
 | Field | |
 |---|---|

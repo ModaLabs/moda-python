@@ -446,11 +446,13 @@ def get_default_span_processor(
     export = processor.on_end
 
     def on_end(span: ReadableSpan) -> None:
-        if state_events:
-            span = state_events.attach(span)  # first, so that before_end can filter the state writes too
+        # First, so that before_end can filter the state writes too.
+        exported = state_events.attach(span) if state_events else span
         if before_end:
-            before_end(span)
-        export(span)
+            before_end(exported)
+            if state_events and exported is not span:
+                state_events.copy_back(exported, span)
+        export(exported)
 
     processor.on_start = native_duplicates.watch(on_start)
     processor.on_end = native_duplicates.skip(on_end)

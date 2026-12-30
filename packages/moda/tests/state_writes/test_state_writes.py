@@ -292,6 +292,15 @@ def test_invalid_at(at):
         state._iso_time(at)
 
 
+def test_sizes_count_numbers_as_moda_does(ingest, make_writer, errors):
+    writer = make_writer()
+    writer.record_state_write(**ROW, value=[1e20] * 4000)
+    writer.record_state_write(**ROW, value=[1e20, 2.0, 1.5, 1e21, -0.0])
+    assert writer.flush(10)
+    assert errors == ["Moda state write to memories is over the 65536-byte limit; dropped"]
+    assert b"[100000000000000000000,2,1.5,1e+21,0]" in ingest.requests[0][2]
+
+
 def test_the_redact_hook_changes_and_drops_writes(ingest, make_writer, errors):
     row = {"text": "call 555", "nested": {"ssn": "1"}}
 
@@ -571,6 +580,18 @@ def test_headers_given_to_init_replace_its_key(ingest):
     state.StateWriter(api_key="own").record_state_write(**ROW, value=1)
     assert state.flush_state_writes(10)
     assert {sent["Authorization"] for _, sent, _ in ingest.requests} == {"Bearer header-key", "Bearer own"}
+
+
+def test_turning_moda_off_stops_the_retries(ingest, monkeypatch):
+    def refuse_and_turn_off(n):
+        monkeypatch.setenv("TRACELOOP_TRACING_ENABLED", "false")
+        return 503
+
+    ingest.respond = refuse_and_turn_off
+    state._use_init_settings("init-key", ingest.url, True)
+    state.StateWriter().record_state_write(**ROW, value=1)
+    assert state.flush_state_writes(10)
+    assert len(ingest.requests) == 1
 
 
 @pytest.mark.parametrize("switch", ["init", "environment"])

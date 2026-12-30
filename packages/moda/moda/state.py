@@ -66,7 +66,7 @@ from opentelemetry.trace import Span
 from moda.experiments._rules import USER_AGENT, _suppress_instrumentation
 from traceloop.sdk import DEFAULT_ENDPOINT
 from traceloop.sdk.config import is_tracing_enabled
-from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_CHARS, SpanStateEvents, authorization_of
+from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_BYTES, SpanStateEvents, authorization_of
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -209,7 +209,10 @@ def _clean(value: Any, pattern: Optional[Pattern[str]], budget: Optional[List[in
         # Moda reads JSON numbers as doubles, which would change a larger integer.
         return value if abs(value) <= _MAX_SAFE_INTEGER else str(value)
     if isinstance(value, float):
-        return value if math.isfinite(value) else None
+        if not math.isfinite(value):
+            return None
+        # As JavaScript writes it, so that Moda counts the same bytes: 1e20 has 21 digits there.
+        return int(value) if value.is_integer() and abs(value) < 1e21 else value
     if isinstance(value, (datetime, date, clock_time)):
         return value.isoformat()
     if isinstance(value, (Decimal, uuid.UUID, PurePath)):
@@ -359,8 +362,9 @@ def _use_init_settings(
     _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled, authorization=authorization_of(headers))
 
 
-def _moda_is_on() -> bool:
-    return bool(_init_settings.get("enabled", True)) and is_tracing_enabled()
+def _still_on(follows_init: bool) -> bool:
+    """Whether a writer may send. One with a key of its own does not follow moda.init's switches."""
+    return not follows_init or (bool(_init_settings.get("enabled", True)) and is_tracing_enabled())
 
 
 def _state_writes_url(endpoint: str) -> str:
@@ -449,8 +453,8 @@ def _has_room(span: Span, size: int) -> bool:
         return False
     if limits.max_attribute_length is not None and size > limits.max_attribute_length:
         return False
-    carried = sum(len(event.attributes.get(STATE_WRITE_ATTRIBUTE, "")) for event in events if event.attributes)
-    return bool(carried + size <= MAX_SPAN_STATE_CHARS)
+    carried = sum(len(event.attributes.get(STATE_WRITE_ATTRIBUTE, "").encode()) for event in events if event.attributes)
+    return bool(carried + size <= MAX_SPAN_STATE_BYTES)
 
 
 # ------------------------------------------------------------------------ writer
@@ -545,7 +549,7 @@ class StateWriter:
             _writers.add(self)
 
     def _is_off(self) -> bool:
-        return self._follows_init and not _moda_is_on()
+        return not _still_on(self._follows_init)
 
     def _reset(self) -> None:
         # Reentrant, for a signal handler or a finalizer that reports a write on a thread already in here.
@@ -623,9 +627,10 @@ class StateWriter:
             with self._changed:
                 text = self._stamp(_dumps(wire))
             if moda_events is not None:
-                if moda_events.add(span, STATE_WRITE_EVENT, STATE_WRITE_ATTRIBUTE, text):  # type: ignore[arg-type]
+                wanted = functools.partial(_still_on, self._follows_init)
+                if moda_events.add(span, STATE_WRITE_EVENT, STATE_WRITE_ATTRIBUTE, text, wanted):  # type: ignore[arg-type]
                     return True
-            elif _has_room(span, len(text)):
+            elif _has_room(span, len(text.encode())):
                 span.add_event(STATE_WRITE_EVENT, {STATE_WRITE_ATTRIBUTE: text})
                 return True
         # Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner.
@@ -754,11 +759,11 @@ class StateWriter:
         if not batch:
             return
         try:
-            if self._is_off():
-                return  # turned off since: what was waiting stays in the app too
             # One body for every attempt: a repeat carries the same IDs, times and sequences.
             body = _BODY_START + b",".join(batch) + _BODY_END
             for attempt in range(_ATTEMPTS):
+                if self._is_off():
+                    return  # turned off since: what was waiting stays in the app too
                 try:
                     left = self._timeout if deadline is None else deadline - time.monotonic()
                     self._post(body, len(batch), max(0.001, min(self._timeout, left)))
