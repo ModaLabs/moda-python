@@ -31,12 +31,13 @@ from opentelemetry.instrumentation.threading import ThreadingInstrumentor
 from opentelemetry.semconv_ai import SpanAttributes
 from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
-from traceloop.sdk.instruments import Instruments
+from traceloop.sdk.instruments import DEFAULT_INSTRUMENTS, Instruments
+from traceloop.sdk.tracing.capture import limit_capture
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
-from typing import Callable, Dict, List, Optional, Set, Union
+from typing import AbstractSet, Callable, Dict, List, Optional, Set, Union
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_AGENT_NAME,
 )
@@ -79,7 +80,7 @@ class TracerWrapper(object):
         exporter: SpanExporter = None,
         sampler: Optional[Sampler] = None,
         should_enrich_metrics: bool = True,
-        instruments: Optional[Set[Instruments]] = None,
+        instruments: Optional[AbstractSet[Instruments]] = None,
         block_instruments: Optional[Set[Instruments]] = None,
         image_uploader: ImageUploader = None,
         span_postprocess_callback: Optional[Callable[[ReadableSpan], None]] = None,
@@ -136,6 +137,10 @@ class TracerWrapper(object):
                     before_end=span_postprocess_callback,
                 )
                 obj.__tracer_provider.add_span_processor(obj.__spans_processor)
+
+            record_embeddings = Instruments.EMBEDDINGS in select_instruments(instruments, block_instruments)
+            for proc in processor if isinstance(processor, list) else [obj.__spans_processor]:
+                limit_capture(proc, record_embeddings)
 
             if propagator:
                 set_global_textmap(propagator)
@@ -469,22 +474,23 @@ def init_tracer_provider(
     return provider
 
 
+def select_instruments(
+    instruments: Optional[AbstractSet[Instruments]], block_instruments: Optional[Set[Instruments]]
+) -> AbstractSet[Instruments]:
+    # explicitly test for None since empty set is a False value
+    return (DEFAULT_INSTRUMENTS if instruments is None else instruments) - (block_instruments or set())
+
+
 def init_instrumentations(
     should_enrich_metrics: bool,
     base64_image_uploader: Callable[[str, str, str, str], str],
-    instruments: Optional[Set[Instruments]] = None,
+    instruments: Optional[AbstractSet[Instruments]] = None,
     block_instruments: Optional[Set[Instruments]] = None,
     file_uploader: Optional[Callable[[bytes, str, Optional[str]], Optional[dict]]] = None,
 ):
-    block_instruments = block_instruments or set()
-    # explictly test for None since empty set is a False value
-    instruments = instruments if instruments is not None else set(Instruments)
-
-    # Remove any instruments that were explicitly blocked
-    instruments = instruments - block_instruments
-
     instrument_set = False
-    for instrument in instruments:
+    # EMBEDDINGS has no instrumentor: it selects calls of the others (limit_capture).
+    for instrument in select_instruments(instruments, block_instruments) - {Instruments.EMBEDDINGS}:
         if instrument == Instruments.AGNO:
             if init_agno_instrumentor():
                 instrument_set = True
@@ -603,12 +609,13 @@ def init_instrumentations(
             )
             print(Fore.RESET)
 
-    if not instrument_set:
+    # With the defaults, an app without a supported library is not a mistake.
+    if not instrument_set and instruments is not None:
         print(
             Fore.RED
             + "Warning: No valid instruments set. "
             + "Ensure the instrumented libraries are installed, specify valid instruments, "
-            + "or remove 'instruments' argument to use all instruments."
+            + "or remove 'instruments' argument to use the default instruments."
         )
         print(Fore.RESET)
 

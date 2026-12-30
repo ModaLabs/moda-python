@@ -1,3 +1,36 @@
+## Unreleased
+
+### Changed
+
+- **`moda.init` records only model calls by default.** It used to record every
+  instrumented library it found, including the full URL of each `requests` and
+  `urllib3` call, with any token in it. These are now off until you name them:
+  - `REQUESTS`, `URLLIB3`
+  - `PYMYSQL` (SQLAlchemy), `REDIS`
+  - `CHROMA`, `LANCEDB`, `MARQO`, `MILVUS`, `PINECONE`, `QDRANT`, `WEAVIATE`
+  - Embedding calls, with the new `EMBEDDINGS`. This one also applies if you
+    already pass `instruments`: `{Instruments.OPENAI}` no longer includes them.
+
+  To turn some back on, add them to the new `moda.DEFAULT_INSTRUMENTS`. A set
+  without it still replaces the defaults:
+
+  ```python
+  from moda import DEFAULT_INSTRUMENTS, Instruments
+
+  moda.init(api_key, instruments=DEFAULT_INSTRUMENTS | {Instruments.REQUESTS, Instruments.EMBEDDINGS})
+  ```
+
+  `instruments=set(Instruments)` records everything, as before.
+- With `REQUESTS` and `URLLIB3` off, Moda no longer adds a `traceparent` header to
+  those requests. If another service continues your traces from it, turn them back
+  on or use OpenTelemetry's own instrumentation.
+
+### Security
+
+- **Recorded HTTP calls no longer contain query strings, fragments or `user:pass@`**,
+  in any URL attribute, captured header or error. Stack traces of failed calls keep
+  files and line numbers, without the lines of source code.
+
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
 Upgrade both packages together: `pip install -U moda-ai`. With `moda-ai` 0.1.7

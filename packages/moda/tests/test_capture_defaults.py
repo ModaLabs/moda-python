@@ -1,0 +1,272 @@
+"""What `moda.init` records by default, what it records when asked, and what never leaves the process.
+
+Each run is a process of its own, because instrumentation is global. It exports over HTTP to a local fake of Moda.
+MODA_TEST_PYTHON runs them with another interpreter, such as one with the built wheel installed.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from traceloop.sdk.instruments import DEFAULT_INSTRUMENTS, Instruments
+from traceloop.sdk.tracing.capture import limit_capture
+
+USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+CHAT = {"id": "c", "object": "chat.completion", "created": 1, "model": "gpt-test", "usage": USAGE, "choices": [
+    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hello"}}]}
+MESSAGE = {"id": "m", "type": "message", "role": "assistant", "model": "claude-test", "stop_reason": "end_turn",
+           "stop_sequence": None, "content": [{"type": "text", "text": "Hello"}],
+           "usage": {"input_tokens": 3, "output_tokens": 2}}
+EMBEDDING = {"object": "list", "model": "embed-test", "usage": USAGE,
+             "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}]}
+
+# The app: `KIND()` makes one call. DOWN refuses connections.
+APP = '''
+import asyncio, sys
+import anthropic, httpx, moda, openai, requests, urllib3
+from moda import DEFAULT_INSTRUMENTS, Instruments
+BASE, DOWN = sys.argv[1], "http://user:S3CRET@127.0.0.1:9/down?token=S3CRET'S3CRET)#S3CRET"
+AUTH = BASE.replace("//", "//user:S3CRET@")
+messages = [{"role": "user", "content": "Hi"}]
+moda.init("test-key", endpoint=BASE + "/v1/traces", disable_batch=True, INIT)
+moda.conversation_id = "conv?1"
+
+def openai_chat():
+    openai.OpenAI(api_key="x", base_url=BASE).chat.completions.create(model="gpt-test", messages=messages)
+def anthropic_chat():
+    # The locked version needs a client of its own with a current httpx.
+    client = {"http_client": httpx.Client()} if anthropic.__version__.startswith("0.25.") else {}
+    anthropic.Anthropic(api_key="x", base_url=BASE, **client).messages.create(
+        model="claude-test", max_tokens=5, messages=messages)
+def langchain():
+    from langchain_openai import ChatOpenAI
+    ChatOpenAI(model="gpt-test", api_key="x", base_url=BASE).invoke("Hi")
+def embeddings():
+    openai.OpenAI(api_key="x", base_url=BASE).embeddings.create(model="embed-test", input="S3CRET")
+    asyncio.run(openai.AsyncOpenAI(api_key="x", base_url=BASE).embeddings.create(model="embed-test", input="S3CRET"))
+    try: openai.OpenAI(api_key="x", base_url=DOWN, max_retries=0).embeddings.create(model="embed-test", input="S3CRET")
+    except openai.APIConnectionError: pass
+def http_requests():
+    requests.get(AUTH + "/ok?token=S3CRET#S3CRET")
+    requests.get(BASE + "/redirect", params={"token": "S3CRET"})
+    try: requests.get("http://127.0.0.1:9/down", params={"token": "S3CRET"}, auth=("user", "S3CRET"))
+    except requests.ConnectionError: pass
+    try: requests.get(DOWN)
+    except requests.ConnectionError: pass
+def http_urllib3():
+    pool = urllib3.PoolManager()
+    pool.request("GET", AUTH + "/ok?token=S3CRET")
+    pool.request("GET", BASE + "/redirect?token=S3CRET")
+    try: pool.request("GET", DOWN, retries=0)
+    except urllib3.exceptions.HTTPError: pass
+    pool = urllib3.HTTPConnectionPool("127.0.0.1", 9)
+    try: pool.urlopen("GET", "/down?token=a S3CRET", retries=0)
+    except urllib3.exceptions.HTTPError: pass
+def sql():
+    import sqlalchemy
+    with sqlalchemy.create_engine("sqlite://").connect() as connection:
+        connection.execute(sqlalchemy.text("select 'S3CRET'"))
+def redis():
+    import redis
+    try: redis.Redis(port=9).get("S3CRET")
+    except redis.ConnectionError: pass
+
+for kind in "CALLS".split():
+    globals()[kind]()
+moda.flush()
+'''
+EVERYTHING = "openai_chat anthropic_chat langchain embeddings http_requests http_urllib3 sql redis"
+
+
+@pytest.fixture
+def run_app():
+    exports, traceparents = [], {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            path = self.path.split("?")[0]
+            if path.startswith("/v1/traces"):
+                exports.append(body)
+            else:
+                traceparents[path] = self.headers.get("traceparent")
+            answer = {"/chat/completions": CHAT, "/v1/messages": MESSAGE, "/embeddings": EMBEDDING}.get(path, {})
+            body = b"" if path.startswith("/v1/traces") else json.dumps(answer).encode()
+            self.send_response(302 if path == "/redirect" else 200)
+            if path == "/redirect":
+                self.send_header("location", "/landed?token=S3CRET")
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def run(calls, init="", **env):
+        base = f"http://127.0.0.1:{server.server_port}"
+        python = os.getenv("MODA_TEST_PYTHON") or sys.executable
+        ours = ("MODA_", "TRACELOOP_", "OTEL_")
+        clean = {key: value for key, value in os.environ.items() if not key.startswith(ours)}
+        result = subprocess.run(
+            [python, "-c", APP.replace("INIT", init).replace("CALLS", calls), base],
+            env={**clean, "TRACELOOP_METRICS_ENABLED": "false", **env}, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        spans = []
+        for request in map(ExportTraceServiceRequest.FromString, exports):
+            for scope in (scope for resource in request.resource_spans for scope in resource.scope_spans):
+                for span in scope.spans:
+                    attributes = {item.key: item.value.string_value or item.value.int_value for item in span.attributes}
+                    spans.append(SimpleNamespace(
+                        name=span.name, scope=scope.scope.name, attributes=attributes, trace_id=span.trace_id.hex(),
+                        span_id=span.span_id.hex(), status=span.status, events=span.events))
+        return SimpleNamespace(
+            spans=spans, names=sorted(span.name for span in spans), sent=b"".join(exports),
+            traceparents=traceparents, output=result.stdout)
+
+    yield run
+    server.shutdown()
+    server.server_close()
+
+
+def test_the_default_records_model_calls_and_nothing_else(run_app):
+    app = run_app(EVERYTHING)
+    assert app.names == ["anthropic.chat", "openai.chat", "openai.chat"]
+    assert b"S3CRET" not in app.sent
+    for span in app.spans:
+        assert span.attributes["moda.conversation_id"] == "conv?1"
+        assert span.attributes["gen_ai.prompt.0.content"] == "Hi"
+        assert span.attributes["gen_ai.completion.0.content"] == "Hello"
+        assert span.attributes["gen_ai.usage.input_tokens"] == 3
+    # Model calls still carry their own trace to the provider. Other requests carry none.
+    assert app.traceparents["/chat/completions"].split("-")[1:3] in [[s.trace_id, s.span_id] for s in app.spans]
+    assert app.traceparents["/ok"] is None
+
+
+def test_each_instrument_needs_a_decision():
+    assert {instrument.name for instrument in set(Instruments) - DEFAULT_INSTRUMENTS} == {
+        "EMBEDDINGS", "PYMYSQL", "REDIS", "REQUESTS", "URLLIB3",
+        "CHROMA", "LANCEDB", "MARQO", "MILVUS", "PINECONE", "QDRANT", "WEAVIATE"}
+
+
+@pytest.mark.parametrize("semconv,url_keys", [
+    ("", {"http.url"}), ("http", {"url.full"}), ("http/dup", {"http.url", "url.full"})])
+@pytest.mark.parametrize("instrument,call,paths", [
+    # `requests` follows a redirect inside the call that is recorded.
+    ("REQUESTS", "http_requests", ["/down", "/down", "/ok", "/redirect"]),
+    ("URLLIB3", "http_urllib3", ["/down", "/down", "/landed", "/ok", "/redirect"])])
+def test_http_calls_are_sent_without_queries_or_credentials(run_app, semconv, url_keys, instrument, call, paths):
+    app = run_app(call, "instruments={Instruments.%s}" % instrument, OTEL_SEMCONV_STABILITY_OPT_IN=semconv,
+                  OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_RESPONSE="location")
+    assert b"S3CRET" not in app.sent and b"token" not in app.sent and b"user:" not in app.sent
+    for key in {"http.url", "url.full"}:
+        found = sorted("/" + span.attributes[key].split("/", 3)[3] for span in app.spans if key in span.attributes)
+        assert found == (paths if key in url_keys else [])
+    failed = [span for span in app.spans if span.events]
+    assert len(failed) == 2
+    for span in failed:
+        event = {item.key: item.value.string_value for item in span.events[0].attributes}
+        assert "127.0.0.1" in event["exception.message"] and "127.0.0.1" in span.status.message
+        assert 'File "' in event["exception.stacktrace"] and "raise " not in event["exception.stacktrace"]
+    assert app.traceparents["/ok"]
+
+
+def test_naming_an_instrument_replaces_the_defaults(run_app):
+    app = run_app("openai_chat embeddings http_requests sql redis",
+                  "instruments={Instruments.PYMYSQL, Instruments.REDIS}")
+    assert app.names == ["GET", "connect", "select"]
+
+
+def test_adding_to_the_defaults_keeps_model_calls(run_app):
+    app = run_app("openai_chat anthropic_chat embeddings http_requests",
+                  "instruments=DEFAULT_INSTRUMENTS | {Instruments.REQUESTS, Instruments.EMBEDDINGS}")
+    assert app.names == ["GET"] * 4 + ["anthropic.chat", "openai.chat"] + ["openai.embeddings"] * 3
+
+
+def test_embeddings_need_their_own_name(run_app):
+    assert run_app("openai_chat embeddings", "instruments={Instruments.OPENAI}").names == ["openai.chat"]
+
+
+def test_blocking_still_removes_from_the_defaults(run_app):
+    app = run_app("openai_chat anthropic_chat", "block_instruments={Instruments.OPENAI, Instruments.REQUESTS}")
+    assert app.names == ["anthropic.chat"]
+
+
+@pytest.mark.parametrize("init,warns", [
+    ("block_instruments=set(DEFAULT_INSTRUMENTS)", False), ("instruments={Instruments.EMBEDDINGS}", True)])
+def test_only_a_chosen_set_that_records_nothing_is_warned_about(run_app, init, warns):
+    assert ("No valid instruments set" in run_app("", init).output) == warns
+
+
+def pipeline(record_embeddings=False):
+    """A provider that exports to Moda and to the app, and what each received."""
+    moda, own = InMemorySpanExporter(), InMemorySpanExporter()
+    provider, processor = TracerProvider(), SimpleSpanProcessor(moda)
+    limit_capture(processor, record_embeddings)
+    provider.add_span_processor(processor)
+    provider.add_span_processor(SimpleSpanProcessor(own))
+    return provider, moda, own
+
+
+@pytest.mark.parametrize("scope,name,attributes,embedding", [
+    ("openai.v1", "openai.embeddings", {"llm.request.type": "embedding"}, True),
+    ("cohere", "cohere.embed", {"llm.request.type": "embedding"}, True),
+    ("mistralai", "embeddings", {"gen_ai.operation.name": "embeddings"}, True),
+    ("bedrock", "bedrock.completion", {"gen_ai.request.model": "titan-embed-text-v2:0"}, True),
+    ("bedrock", "bedrock.completion", {"gen_ai.request.model": "embed-english-v3"}, True),
+    ("bedrock", "chat", {"gen_ai.request.model": "nova-2-multimodal-embeddings-v1:0"}, True),
+    ("bedrock", "chat", {"gen_ai.request.model": "acme-embedded-assistant"}, False),
+    ("llamaindex", "OpenAIEmbedding.task", {}, True),
+    ("llamaindex", "OpenAI.task", {}, False),
+    ("cohere", "cohere.rerank", {"llm.request.type": "rerank"}, False),
+    ("openai_v2", "an app's own instrumentation", {"gen_ai.operation.name": "embeddings"}, False),
+])
+def test_embedding_calls_by_instrumentation(scope, name, attributes, embedding):
+    for record_embeddings in (False, True):
+        provider, moda, own = pipeline(record_embeddings)
+        span = provider.get_tracer("opentelemetry.instrumentation." + scope).start_span(name)
+        span.set_attributes(attributes)
+        span.end()
+        assert len(moda.get_finished_spans()) == (0 if embedding and not record_embeddings else 1)
+        assert len(own.get_finished_spans()) == 1
+
+
+def test_spans_inside_an_embedding_call_move_to_its_parent():
+    provider, moda, own = pipeline()
+    app = provider.get_tracer("app")
+    embeddings = provider.get_tracer("opentelemetry.instrumentation.openai.v1")
+    attributes = {"llm.request.type": "embedding"}
+    with app.start_as_current_span("workflow") as workflow:
+        with embeddings.start_as_current_span("openai.embeddings", attributes=attributes) as embedding:
+            app.start_span("http").end()
+    with embeddings.start_as_current_span("openai.embeddings", attributes=attributes):
+        app.start_span("root").end()
+
+    parents = {span.name: span.parent for span in moda.get_finished_spans()}
+    assert parents == {"http": workflow.get_span_context(), "workflow": None, "root": None}
+    assert own.get_finished_spans()[0].parent == embedding.get_span_context()
+
+
+def test_the_app_still_exports_the_whole_url():
+    provider, moda, own = pipeline()
+    url = "http://user:pass@host/x?q=1"
+    attributes = {"http.target": "/x?q=1", "url.query": "q=1", "url.full": url, "moda.conversation_id": "a?b"}
+    provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes=attributes).end()
+    assert dict(own.get_finished_spans()[0].attributes) == attributes
+    assert dict(moda.get_finished_spans()[0].attributes) == {
+        "http.target": "/x", "url.full": "http://host/x", "moda.conversation_id": "a?b"}

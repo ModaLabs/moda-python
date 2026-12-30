@@ -66,6 +66,8 @@ test = [
   "anthropic>=0.25.2,<0.26.0",
   "pandas>=1.0.0",
   "langchain-openai>=0.1.0",
+  "redis>=5",
+  "sqlalchemy>=2,<2.1",
 ]
 
 [build-system]

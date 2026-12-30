@@ -11,6 +11,7 @@ class Instruments(Enum):
     COHERE = "cohere"
     CREWAI = "crewai"
     CREW = "crewai"  # deprecated alias; remove in future major version
+    EMBEDDINGS = "embeddings"  # embedding calls of the model instruments that are on
     GOOGLE_GENERATIVEAI = "google_generativeai"
     GROQ = "groq"
     HAYSTACK = "haystack"
@@ -38,3 +39,23 @@ class Instruments(Enum):
     WATSONX = "watsonx"
     WEAVIATE = "weaviate"
     WRITER = "writer"
+
+
+# On when `instruments` is not given: model calls, and the frameworks that make them. The rest can carry
+# application data or credentials, so it is recorded only when named.
+DEFAULT_INSTRUMENTS = frozenset(Instruments) - {
+    Instruments.EMBEDDINGS,
+    # HTTP, SQL and Redis
+    Instruments.PYMYSQL,
+    Instruments.REDIS,
+    Instruments.REQUESTS,
+    Instruments.URLLIB3,
+    # Vector databases
+    Instruments.CHROMA,
+    Instruments.LANCEDB,
+    Instruments.MARQO,
+    Instruments.MILVUS,
+    Instruments.PINECONE,
+    Instruments.QDRANT,
+    Instruments.WEAVIATE,
+}
