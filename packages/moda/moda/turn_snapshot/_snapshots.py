@@ -64,11 +64,12 @@ if hasattr(os, "register_at_fork"):
 class _ToolList(_upload.Shared):
     """A recorded tool list. Hashing it waits for the first snapshot that needs it, on a worker thread."""
 
-    def __init__(self, provider: str, name: str, text: str) -> None:
+    def __init__(self, provider: str, name: str, text: str, count: int) -> None:
         self.provider = provider
         self.name = name
         self.text = text
-        self.size = 2 * sys.getsizeof(text)  # and the file made from it
+        # The text, the file made from it, and about 256 bytes for the name and hash kept per tool.
+        self.size = sys.getsizeof(provider) + sys.getsizeof(name) + 2 * sys.getsizeof(text) + 256 * count
         self._read: Optional[Tuple[str, bytes, List[Tuple[str, str]]]] = None
 
     def read(self) -> Tuple[str, bytes, List[Tuple[str, str]]]:
@@ -138,7 +139,7 @@ class TurnSnapshots:
             harness: The agent's name, recorded on every snapshot.
             commit: The agent's own version, normally its deployed git commit. At most 64 characters.
             api_key: Defaults to what the traces are sent with: the headers or key given to
-                `moda.init`, then MODA_API_KEY.
+                `moda.init`, then MODA_API_KEY. Required for an endpoint other than the traces' one.
             endpoint: Any http(s) value `moda.init` takes. Defaults to the one it uses. As there,
                 MODA_BASE_URL wins.
             state_artifact_keys: `state` keys always sent as a separate file, whatever their size.
@@ -247,7 +248,7 @@ class TurnSnapshots:
             if _inspect(json.loads(text))[0] > MAX_DEPTH:  # it could not be hashed later
                 raise _Skipped(f"nested deeper than {MAX_DEPTH} levels")
             with _lock:
-                self._tool_lists[(provider, name)] = _ToolList(provider, name, text)
+                self._tool_lists[(provider, name)] = _ToolList(provider, name, text, len(tools))
         except Exception as error:
             cause = str(error) if isinstance(error, _Skipped) else why(error)
             self._report(f"Moda tool list not recorded: {cause}", error)
@@ -358,11 +359,15 @@ class TurnSnapshots:
             traces_to, trace_headers = _trace_exporter()
             from_environment = os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL")
             base = _upload.ingest_base(from_environment or self._endpoint or traces_to or _default_endpoint())
-            # Another key may belong to another tenant, so use what the traces are sent with. Only
-            # an endpoint of the caller's own does not get it.
-            elsewhere = self._endpoint and not from_environment and not _same_ingest(base, traces_to)
-            if trace_headers and not self._api_key and not elsewhere:
-                return _upload.ingest_for(base, _checked(trace_headers))
+            if not self._api_key:
+                # Another key may belong to another tenant, so use what the traces are sent with, and
+                # only where they are sent. Before moda.init, that is what the environment says.
+                if traces_to and not _same_ingest(base, traces_to):
+                    raise ValueError(
+                        "Moda turn snapshots need their own api_key: they go to another endpoint than the traces"
+                    )
+                if trace_headers and (traces_to or from_environment or not self._endpoint):
+                    return _upload.ingest_for(base, _checked(trace_headers))
             api_key = (
                 self._api_key
                 or getattr(_client(), "api_key", None)

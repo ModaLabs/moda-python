@@ -362,8 +362,8 @@ with track_llm_call(vendor="my-provider", type="chat") as span:
 `TurnSnapshots` also takes `timeout` in seconds, `tool_source`, a function that
 names where an offered tool comes from, and `api_key` and `endpoint`. Those two
 default to what the traces use: the `headers` given to `moda.init` or
-`MODA_HEADERS`, else the API key. An `endpoint` on another ingest doesn't get
-those headers, so give it its own `api_key`.
+`MODA_HEADERS`, else the API key. An `endpoint` other than the one the traces go
+to needs its own `api_key`.
 
 ## OpenClaw Integration
 

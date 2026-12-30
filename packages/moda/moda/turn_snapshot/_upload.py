@@ -249,15 +249,18 @@ class Ingest:
             self._claim(sha256)
         return self._start(sha256, _File(data, content_type, report, timeout, created, now))
 
-    def retry(self, *, wait: bool = True) -> None:
+    def retry(self, *, wait: bool = True, only: Optional[Sequence[str]] = None) -> None:
         """Send again what failed before, oldest first, a bounded number at a time.
 
-        With `wait`, only files that have not been tried for a while.
+        With `wait`, only files that have not been tried for a while. With `only`, those files.
         """
         now = time.monotonic()
         due: List[Tuple[str, _File]] = []
         with self._lock:
-            for sha256, failed in list(self._failed.items()):
+            for sha256 in list(self._failed) if only is None else only:
+                failed = self._failed.get(sha256)
+                if failed is None:
+                    continue
                 if now - failed.created > KEEP_FAILED_SECONDS:
                     self._drop(sha256)
                 elif failed.data is not None and len(due) < MAX_RETRIES_PER_PASS:
@@ -267,10 +270,10 @@ class Ingest:
         for sha256, failed in due:
             self._start(sha256, failed)
 
-    @property
-    def has_failed_files(self) -> bool:
+    def failed_files(self) -> List[str]:
+        """The files kept for a retry, oldest first."""
         with self._lock:
-            return any(failed.data is not None for failed in self._failed.values())
+            return [sha256 for sha256, failed in self._failed.items() if failed.data is not None]
 
     def _claim(self, sha256: str) -> None:
         """Make a file this caller's to `_start`. Called under the lock that found it needs sending."""
@@ -375,10 +378,15 @@ def flush(timeout: float = FLUSH_SECONDS) -> bool:
     if not background.flush(timeout):
         return False
     with _ingests_lock:
-        ingests = [ingest for ingest in _ingests.values() if ingest.has_failed_files]
-    for ingest in ingests:
-        ingest.retry(wait=False)
-    return background.flush(deadline - time.monotonic()) and not any(ingest.has_failed_files for ingest in ingests)
+        ingests = list(_ingests.values())
+    failed = {ingest: ingest.failed_files() for ingest in ingests}
+    # A few of each at a time, so that little is started that the deadline leaves unfinished.
+    for start in range(0, max(map(len, failed.values()), default=0), MAX_RETRIES_PER_PASS):
+        for ingest, files in failed.items():
+            ingest.retry(wait=False, only=files[start : start + MAX_RETRIES_PER_PASS])
+        if not background.flush(deadline - time.monotonic()):
+            return False
+    return not any(ingest.failed_files() for ingest in failed)
 
 
 def _after_fork_in_child() -> None:

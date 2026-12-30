@@ -142,6 +142,22 @@ def test_failed_files_are_kept_and_sent_by_flush(make, ingest, errors):
     assert snapshots.flush() is True and len(ingest.files) == before + 2
 
 
+def test_flush_tries_every_failed_file_once(make, ingest, errors):
+    ingest.answer = lambda method, path: 503
+    snapshots = make()
+    images = {f"image-{number}".encode() for number in range(2 * _upload.MAX_RETRIES_PER_PASS + 1)}
+    for image in images:
+        snapshots.upload_media(image, "image/png")
+    assert _upload.background.flush(10)
+    ingest.requests.clear()
+    assert snapshots.flush() is False
+    assert len(ingest.files) == 2 * len(images)  # each request is tried once more after a 5xx
+    ingest.requests.clear()
+    ingest.answer = lambda method, path: None
+    assert snapshots.flush() is True
+    assert len(ingest.files) == len(images) and {body for _, body in ingest.files} == images
+
+
 def test_failed_files_are_sent_by_a_later_capture_or_retry_pending(make, ingest, errors, monkeypatch):
     ingest.answer = lambda method, path: 503 if method == "PUT" else None
     snapshots = make()
@@ -180,7 +196,7 @@ def test_failed_files_are_bounded_in_size_and_age(make, ingest, errors, monkeypa
     assert any("dropped 1 file" in error for error in errors)
     monkeypatch.setattr(_upload, "KEEP_FAILED_SECONDS", 0.0)
     snapshots.retry_pending()
-    assert target._failed_bytes == 0 and not target.has_failed_files
+    assert target._failed_bytes == 0 and not target.failed_files()
 
 
 def test_timeouts(make, ingest, errors):
@@ -281,13 +297,31 @@ def test_an_explicit_key_wins_over_the_headers_of_the_traces(make, ingest, error
     assert snapshots.flush() and errors == []
 
 
-def test_another_endpoint_does_not_get_the_headers_of_the_traces(make, ingest, errors, init, monkeypatch):
+@pytest.mark.parametrize("moved_by", ["argument", "environment"])
+def test_another_endpoint_does_not_get_the_credentials_of_the_traces(
+    make, ingest, errors, init, monkeypatch, moved_by
+):
+    class Client:
+        api_key = "secret-key"
+
     init({"Authorization": "Bearer secret-header"}, "https://elsewhere.invalid/v1/traces")
-    monkeypatch.setattr("moda.turn_snapshot._snapshots._client", lambda: None)
-    snapshots = make(api_key=None)
+    monkeypatch.setattr("moda.turn_snapshot._snapshots._client", Client)
+    monkeypatch.setenv("MODA_API_KEY", "secret-key")
+    if moved_by == "environment":  # after moda.init, so the traces still go to the first one
+        monkeypatch.setenv("MODA_BASE_URL", ingest.url)
+    snapshots = make(api_key=None, endpoint=ingest.url if moved_by == "argument" else None)
     snapshots.capture("t", conversation_id="c")
     assert snapshots.flush() and ingest.requests == []
-    assert "API key" in errors[0] and "secret-header" not in errors[0]
+    assert len(errors) == 1 and "their own api_key" in errors[0] and "secret" not in errors[0]
+    make().capture("t", conversation_id="c")
+    assert snapshots.flush() and len(errors) == 1 and len(ingest.snapshots) == 1
+
+
+def test_an_endpoint_before_init_uses_the_key_in_the_environment(make, ingest, errors, monkeypatch):
+    monkeypatch.setenv("MODA_API_KEY", "test-key")
+    snapshots = make(api_key=None)
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
 
 
 def test_headers_from_the_environment(make, ingest, errors, monkeypatch):

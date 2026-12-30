@@ -381,6 +381,18 @@ def test_a_tool_list_counts_once_and_its_old_versions_too(make, ingest, errors, 
     snapshots.flush()
 
 
+def test_the_names_of_replaced_tool_lists_count(make, ingest, errors, monkeypatch):
+    monkeypatch.setattr(_upload, "MAX_WAITING_BYTES", 12_000)
+    monkeypatch.setattr(_upload.Ingest, "upload", lambda *args: True)
+    ingest.delay = 0.3
+    for number in range(4):  # a recorder each, so no list is shared
+        snapshots = make()
+        snapshots.record_tool_list("mcp", f"{number}" + "x" * 5000, [])
+        snapshots.capture(str(number), conversation_id="c")
+    assert len(errors) == 2 and all("too much is waiting" in error for error in errors)
+    snapshots.flush()
+
+
 def test_a_tool_list_nested_too_deep_keeps_the_previous_one(make, ingest, errors):
     deep = {}
     for _ in range(250):
