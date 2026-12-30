@@ -40,12 +40,11 @@ claude_agent.chat         llm.completions.0.role     assistant
 Content that is one piece of text is sent as it is. Anything else is a JSON list of blocks,
 and so is text that starts with `[`, which could be mistaken for one.
 
-The prompts on one span, a reply, or a message of tool results is made smaller when it has
-more than 1,000,000 bytes,
-because Moda refuses a request of more than 5 MB with every span in it. The texts inside are
-cut, with a note of how much was left out, and large images and files are replaced by a
-note, so the JSON stays valid. For a lower limit, set OpenTelemetry's
-`OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, which cuts the JSON itself.
+A reply, a message of tool results, or the prompts on one span are made smaller if they have
+more than 1,000,000 bytes, because Moda refuses a request of more than 5 MB with every span
+in it. The texts inside are cut, with a note of how much was left out, and large images and
+files are replaced by a note, so the JSON stays valid. For a lower limit, set
+OpenTelemetry's `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, which cuts the JSON itself.
 
 A model message is every part that the CLI prints with the same message ID. With an SDK
 that gives no message ID (before 0.1.60), it ends at a tool result, or where the token

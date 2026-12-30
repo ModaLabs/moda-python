@@ -256,7 +256,11 @@ async def test_an_early_break_is_recorded_without_a_disconnect(instrumentor, spa
     transport = client._transport
     client._query = None
     del client
-    gc.collect()
+    for _ in range(500):  # the event loop closes the stream when it gets to it
+        gc.collect()
+        if span_exporter.get_finished_spans():
+            break
+        await asyncio.sleep(0.01)
     assert messages(span_exporter) == conversation()[:2]
     await transport.close()
 
@@ -1028,14 +1032,17 @@ async def test_the_answer_to_a_background_task_belongs_to_who_started_it(
     assert ("NOTIFIED_3" in str(span)) == (before and named)
 
 
-async def test_a_background_task_that_ends_in_the_turn_of_another(instrumentor, span_exporter, cli, moda):
-    """CLIs before 0.2 answer it in the turn that is going on."""
+@pytest.mark.parametrize(
+    "ended", [task_ended(tool_use_id="toolu_a"), task("task_updated", patch={"status": "completed"})]
+)
+async def test_a_background_task_that_ends_in_the_turn_of_another(instrumentor, span_exporter, cli, moda, ended):
+    """The CLI tells the model about it in the turn that is going on."""
     cli.turns = [
         background_agent(1),
         [
             init(),
             assistant("msg_2", text("ANSWER_2")),
-            task_ended(tool_use_id="toolu_a"),
+            ended,
             assistant("msg_3", text("ABOUT THE TASK")),
             result(usage(1, 0, 0, 1)),
         ],

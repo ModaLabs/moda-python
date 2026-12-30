@@ -384,11 +384,11 @@ class Recorder:
             call.running = False  # not in the background: its result comes next
             return
         call = call or self._ended.get(tool_use_id)
-        if subtype == "task_notification":
-            # The CLI tells the model, in the turn that is going on or in one of its own.
-            if None in self._open:
-                self._open[None].before_notice = True
-            self._notices[tool_use_id or task] = call.place if call else _Place(None, self._anyone)
+        # The CLI tells the model, in the turn that is going on or in one of its own. In the
+        # first case some versions tell the app only with a `task_updated`.
+        if None in self._open:
+            self._open[None].before_notice = True
+        self._notices[tool_use_id or task] = call.place if call else _Place(None, self._anyone)
         if tool_use_id in self._calls:
             self._end_call(tool_use_id)
 
