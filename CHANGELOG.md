@@ -6,6 +6,11 @@
   instrumented library it found, including the full URL of each `requests` and
   `urllib3` call, with any token in it. These are now off until you name them:
   - `REQUESTS`, `URLLIB3`
+  - Web requests that other libraries record, with the new `WEB`. FastAPI has recorded
+    each request it receives since 0.142.0, with its whole address. This also covers
+    OpenTelemetry instrumentation that your app turns on, such as that of `httpx`,
+    `asgi` or `requests`. The model calls inside those requests are still recorded,
+    and your own exporters still get every span.
   - `PYMYSQL` (SQLAlchemy), `REDIS`
   - `CHROMA`, `LANCEDB`, `MARQO`, `MILVUS`, `PINECONE`, `QDRANT`, `WEAVIATE`
   - Embedding calls and their metrics, with the new `EMBEDDINGS`. This one also
@@ -45,6 +50,8 @@
 - **HTTP calls recorded by `REQUESTS` and `URLLIB3` no longer contain query strings,
   fragments or `user:pass@`**, in any URL attribute, captured header or error. Stack
   traces of failed calls keep files and line numbers, without the lines of source code.
+- **Query strings, fragments and `user:pass@` are removed from the URL and header
+  attributes of every span sent to Moda**, whichever library or app code recorded it.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 

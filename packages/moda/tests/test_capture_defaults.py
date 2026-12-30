@@ -190,11 +190,13 @@ def run_app():
 
     def run(calls, init="", **env):
         base = f"http://127.0.0.1:{server.server_port}"
-        python = os.getenv("MODA_TEST_PYTHON") or sys.executable
+        other = os.getenv("MODA_TEST_PYTHON")
+        # Without `-I`, `-c` imports Moda from the working directory, and not the wheel installed there.
+        python = [other, "-I"] if other else [sys.executable]
         ours = ("MODA_", "TRACELOOP_", "OTEL_")
         clean = {key: value for key, value in os.environ.items() if not key.startswith(ours)}
         result = subprocess.run(
-            [python, "-c", APP.replace("INIT", init).replace("CALLS", calls), base],
+            [*python, "-c", APP.replace("INIT", init).replace("CALLS", calls), base],
             env={**clean, "TRACELOOP_METRICS_ENABLED": "false", **env}, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stderr
         spans = []
@@ -231,7 +233,7 @@ def test_the_default_records_model_calls_and_nothing_else(run_app):
 
 def test_each_instrument_needs_a_decision():
     assert {instrument.name for instrument in set(Instruments) - DEFAULT_INSTRUMENTS} == {
-        "EMBEDDINGS", "PYMYSQL", "REDIS", "REQUESTS", "URLLIB3",
+        "EMBEDDINGS", "PYMYSQL", "REDIS", "REQUESTS", "URLLIB3", "WEB",
         "CHROMA", "LANCEDB", "MARQO", "MILVUS", "PINECONE", "QDRANT", "WEAVIATE"}
 
 
@@ -348,7 +350,7 @@ def pipeline(record_embeddings=False, limits=None):
     """A provider that exports to Moda and to the app, and what each received."""
     moda, own = InMemorySpanExporter(), InMemorySpanExporter()
     provider, processor = TracerProvider(span_limits=limits), SimpleSpanProcessor(moda)
-    limit_capture(processor, record_embeddings)
+    limit_capture(processor, set(Instruments) - (set() if record_embeddings else {Instruments.EMBEDDINGS}))
     provider.add_span_processor(processor)
     provider.add_span_processor(SimpleSpanProcessor(own))
     return provider, moda, own
@@ -532,7 +534,7 @@ def test_a_processor_sees_a_start_for_each_end():
             seen.append(("end", span.name))
 
     provider, tracker = TracerProvider(), Tracker()
-    limit_capture(tracker, record_embeddings=False)
+    limit_capture(tracker, DEFAULT_INSTRUMENTS)
     provider.add_span_processor(tracker)
     embeddings = provider.get_tracer("opentelemetry.instrumentation.cohere")
     with embeddings.start_as_current_span("cohere.embed", attributes={"llm.request.type": "embedding"}):

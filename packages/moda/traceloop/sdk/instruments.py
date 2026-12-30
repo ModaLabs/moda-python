@@ -38,6 +38,7 @@ class Instruments(Enum):
     VERTEXAI = "vertexai"
     WATSONX = "watsonx"
     WEAVIATE = "weaviate"
+    WEB = "web"  # web requests that web libraries, or instrumentations the app turned on, record
     WRITER = "writer"
 
 
@@ -50,6 +51,7 @@ DEFAULT_INSTRUMENTS = frozenset(Instruments) - {
     Instruments.REDIS,
     Instruments.REQUESTS,
     Instruments.URLLIB3,
+    Instruments.WEB,
     # Vector databases
     Instruments.CHROMA,
     Instruments.LANCEDB,

@@ -1,17 +1,18 @@
-"""Limits what the processors given to `init` export: embedding calls only when asked for, and HTTP calls without
-the query strings and credentials of their URLs.
+"""Limits what the processors given to `init` export: embedding calls and web requests only when asked for, and URLs
+without their query strings and credentials.
 
 Embedding calls of OpenAI, Bedrock and Ollama are not instrumented at all, because those also have metrics. The spans
 of the others are left out here. Other processors of the app's tracer provider still receive those as recorded.
 """
 
+import contextvars
 import copy
 import functools
 import inspect
 import re
 import weakref
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
 from opentelemetry.attributes import BoundedAttributes
@@ -27,10 +28,13 @@ from opentelemetry.semconv_ai import (
 from opentelemetry.trace import SpanContext, Status
 from wrapt import wrap_function_wrapper
 
+from traceloop.sdk.instruments import Instruments
+from traceloop.sdk.tracing.web_spans import WebSpans, is_app_data
+
 _SCOPES = "opentelemetry.instrumentation."
-_HTTP_SCOPES = (_SCOPES + "requests", _SCOPES + "urllib3")
 _EMBEDDING_SCOPES = tuple(_SCOPES + name for name in ("openai", "cohere", "mistralai", "ollama"))
-_URL_ATTRIBUTES = ("http.url", "http.target", "url.full", "url.path")
+_URL_ATTRIBUTES = ("http.url", "http.target", "http.path", "url.full", "url.original", "url.path")
+_QUERY_ATTRIBUTES = ("url.query", "url.fragment")
 _URL_CREDENTIALS = re.compile(r"^([\s<\"']*(?:[a-z][a-z0-9+.-]*:)?)//[^/?#]*@", re.IGNORECASE)
 # In a text, `//` starts a URL after a colon, a quote, a space or `<`. Elsewhere it is part of a path.
 _TEXT_CREDENTIALS = re.compile(r"(?:^|(?<=[\s<\"':]))//[^/?#\s]*@")
@@ -191,9 +195,19 @@ def _is_url(value: Any) -> bool:
         return False
 
 
-def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
-    """A copy of an HTTP client span without query strings, fragments and `user:pass@`, also in its error."""
+def _can_have_url(key: str) -> bool:
+    return (
+        key in _URL_ATTRIBUTES or key in _QUERY_ATTRIBUTES or key == "user_agent.original"
+        or (key.startswith("http.") and ".header." in key)
+    )
+
+
+def _without_url_secrets(span: ReadableSpan, is_web: bool) -> ReadableSpan:
+    """A copy without the query strings, fragments and `user:pass@` in its URLs and headers. Those of a web span are
+    also removed from its error. Other spans can have a text of the app there."""
     recorded = span.attributes or {}
+    if not is_web and not any(map(_can_have_url, recorded)):
+        return span
     # A URL can contain spaces, so its query is also looked for as a whole in the texts.
     urls = [str(recorded[key]) for key in _URL_ATTRIBUTES if key in recorded]
     queries = [match.group() for url in urls if (match := re.search(r"[?#].+", url, re.DOTALL))]
@@ -222,8 +236,8 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
         return clean(value)
 
     def can_be_sent(key: str, value: Any) -> bool:
-        if key not in _URL_ATTRIBUTES and ".header." not in key and key != "user_agent.original":
-            return key != "url.query"
+        if key in _QUERY_ATTRIBUTES or not _can_have_url(key):
+            return key not in _QUERY_ATTRIBUTES
         is_url = key in _URL_ATTRIBUTES or _URL_HEADER.search(key)
         return _is_whole(value, span._attributes) and (not is_url or _is_url(value))
 
@@ -239,9 +253,12 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
         return Event(event.name, cleaned, event.timestamp)
 
     cleaned = copy.copy(span)
-    cleaned._attributes = BoundedAttributes(
-        attributes={key: clean_attribute(key, value) for key, value in recorded.items() if can_be_sent(key, value)})
+    cleaned._attributes = BoundedAttributes(attributes={
+        key: clean_attribute(key, value) if is_web or _can_have_url(key) else value
+        for key, value in recorded.items() if can_be_sent(key, value)})
     cleaned._attributes.dropped = span.dropped_attributes
+    if not is_web:
+        return cleaned
     cleaned._events = BoundedList.from_seq(None, [clean_event(event) for event in span.events])
     cleaned._events.dropped = span.dropped_events
     cleaned._status = Status(
@@ -253,36 +270,72 @@ def _key(context: SpanContext) -> Tuple[int, int]:
     return context.trace_id, context.span_id
 
 
-def limit_capture(processor: SpanProcessor, record_embeddings: bool) -> None:
+class _HeldStart(NamedTuple):
+    """The start of a web span, for when it turns out to be needed."""
+
+    span: "weakref.ref[Span]"
+    parent_context: Optional[Context]
+    variables: contextvars.Context
+
+
+def _only_app_data(held: _HeldStart, ended: ReadableSpan, on_start: Callable) -> Optional[ReadableSpan]:
+    """What the app or Moda put on a web span while it was the current one, such as `moda.decide`, or None.
+
+    It is a copy with nothing else of the request. It gets the `on_start` that the span would have had."""
+    span, recorded = held.span(), ended._attributes
+    attributes = {key: value for key, value in (ended.attributes or {}).items() if is_app_data(key)}
+    if span is None or not attributes:
+        return None
+    started = copy.copy(span)
+    started._attributes = BoundedAttributes(
+        maxlen=getattr(recorded, "maxlen", None), attributes=attributes, immutable=False,
+        max_value_len=getattr(recorded, "max_value_len", None))
+    started._events = BoundedList.from_seq(None, [event for event in ended.events if is_app_data(event.name)])
+    started._status = Status(ended.status.status_code)
+    started._end_time = None
+    held.variables.run(on_start, started, held.parent_context)
+    started._end_time = ended.end_time
+    return started._readable_span()
+
+
+def limit_capture(processor: SpanProcessor, instruments: AbstractSet[Instruments]) -> None:
     """Applies the limits to every span `processor` receives from now on."""
     on_start, on_end = processor.on_start, processor.on_end
-    # The parent of each embedding call left out, and the new parent of each span started inside one, such as an
-    # HTTP call. A span can end after the embedding call around it is gone, so it has an entry of its own.
+    record_embeddings = Instruments.EMBEDDINGS in instruments
+    web_spans = WebSpans(instruments)
+    # The parent of each span left out, and the new parent of each span started inside one, such as an HTTP call in an
+    # embedding call. A span can end after the one around it is gone, so it has an entry of its own.
     left_out: Dict[Tuple[int, int], Optional[SpanContext]] = {}
     moved: Dict[Tuple[int, int], Optional[SpanContext]] = {}
+    held: Dict[Tuple[int, int], _HeldStart] = {}
 
     def limited_on_start(span: Span, parent_context: Optional[Context] = None) -> None:
-        if not record_embeddings:
-            parent = left_out.get(_key(span.parent), span.parent) if span.parent else None
-            is_embedding = _is_embedding_call(span)
-            if is_embedding or parent != span.parent:
-                entries, key = left_out if is_embedding else moved, _key(span.get_span_context())
-                entries[key] = parent
-                weakref.finalize(span, entries.pop, key, None).atexit = False
-            if is_embedding:
-                return  # `processor` sees neither its start nor its end
+        parent = left_out.get(_key(span.parent), span.parent) if span.parent else None
+        is_embedding = not record_embeddings and _is_embedding_call(span)
+        is_left_out = is_embedding or web_spans.leaves_out(span)
+        if is_left_out or parent != span.parent:
+            entries, key = left_out if is_left_out else moved, _key(span.get_span_context())
+            entries[key] = parent
+            weakref.finalize(span, entries.pop, key, None).atexit = False
+        if is_left_out:
+            if not is_embedding:
+                held[key] = _HeldStart(weakref.ref(span), parent_context, contextvars.copy_context())
+                weakref.finalize(span, held.pop, key, None).atexit = False
+            return  # `processor` sees neither its start nor its end
         on_start(span, parent_context)
 
     def limited_on_end(span: ReadableSpan) -> None:
         key = _key(span.get_span_context())
         if key in left_out:
-            return
-        if _in_scope(span, *_HTTP_SCOPES):
-            span = _without_url_secrets(span)
-        if key in moved:
+            data = _only_app_data(held[key], span, on_start) if key in held else None
+            if data is None:
+                return
+            span = data
+        span = _without_url_secrets(span, web_spans.is_web(span))
+        if key in moved or key in left_out:
             # Other processors get the same object, so this one changes a copy.
             span = copy.copy(span)
-            span._parent = moved[key]
+            span._parent = moved[key] if key in moved else left_out[key]
         on_end(span)
 
     processor.on_start = limited_on_start  # type: ignore[method-assign]

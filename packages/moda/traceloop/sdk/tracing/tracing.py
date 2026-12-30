@@ -146,9 +146,9 @@ class TracerWrapper(object):
                 )
                 obj.__tracer_provider.add_span_processor(obj.__spans_processor)
 
-            record_embeddings = Instruments.EMBEDDINGS in select_instruments(instruments, block_instruments)
+            selected = select_instruments(instruments, block_instruments)
             for proc in processor if isinstance(processor, list) else [obj.__spans_processor]:
-                limit_capture(proc, record_embeddings)
+                limit_capture(proc, selected)
 
             if propagator:
                 set_global_textmap(propagator)
@@ -496,11 +496,11 @@ def init_instrumentations(
     block_instruments: Optional[Set[Instruments]] = None,
     file_uploader: Optional[Callable[[bytes, str, Optional[str]], Optional[dict]]] = None,
 ):
-    instrument_set = False
     selected = select_instruments(instruments, block_instruments)
     record_embeddings = Instruments.EMBEDDINGS in selected
-    # EMBEDDINGS has no instrumentor: it selects calls of the others.
-    for instrument in selected - {Instruments.EMBEDDINGS}:
+    # EMBEDDINGS and WEB have no instrumentor: they select spans that others make.
+    instrument_set = Instruments.WEB in selected
+    for instrument in selected - {Instruments.EMBEDDINGS, Instruments.WEB}:
         if instrument == Instruments.AGNO:
             if init_agno_instrumentor():
                 instrument_set = True
