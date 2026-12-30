@@ -11,6 +11,7 @@ from contextvars import copy_context
 from typing import Any, Callable, Generator, Optional, TypeVar
 
 from opentelemetry.context import attach, detach, get_current
+from opentelemetry.instrumentation.threading import ThreadingInstrumentor
 
 from traceloop.sdk.conversation import (
     _set_conversation_id,
@@ -123,11 +124,13 @@ def propagate_context(function: Callable[..., T]) -> Callable[..., T]:
 
     @functools.wraps(function)
     def run(*args: Any, **kwargs: Any) -> T:
-        # The span the work was handed over in, which OpenTelemetry has carried to this thread.
+        # OpenTelemetry carries the span the work was handed over in to this thread, also when there was none.
+        # Without its instrumentation of threads, the span the function was wrapped in is the best there is.
         current = get_current()
+        is_carried = bool(current) or ThreadingInstrumentor().is_instrumented_by_opentelemetry
 
         def call() -> T:
-            token = attach(current) if current else None
+            token = attach(current) if is_carried else None
             try:
                 return function(*args, **kwargs)
             finally:

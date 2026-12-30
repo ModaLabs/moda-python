@@ -33,7 +33,7 @@ from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
-from traceloop.sdk.tracing.context_ids import add_context_ids
+from traceloop.sdk.tracing.context_ids import add_context_ids, settle
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
@@ -440,9 +440,18 @@ def get_default_span_processor(
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
+    def finish_editing(span: ReadableSpan) -> None:
+        if before_end:
+            before_end(span)
+        settle(span)
+
     native_duplicates = NativeDuplicates()
     processor.on_start = native_duplicates.watch(on_start)
-    processor.on_end = native_duplicates.skip(processor.on_end, before_end)
+    export = processor.on_end
+    processor.on_end = native_duplicates.skip(export, finish_editing)
+    # Spans that wait for a framework's span to end are finished, so these send them too.
+    processor.force_flush = native_duplicates.release_before(processor.force_flush, export)
+    processor.shutdown = native_duplicates.release_before(processor.shutdown, export)
     add_context_ids(processor)
     return processor
 

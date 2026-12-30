@@ -18,10 +18,12 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from opentelemetry import trace
-from opentelemetry.context import Context, attach, get_current
+from opentelemetry.context import Context, attach, detach, get_current, set_value
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.semconv_ai import SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
+from traceloop.sdk.decorators import agent as moda_agent
 from traceloop.sdk.tracing.context_ids import keep_own_ids
 from traceloop.sdk.tracing.langchain_context import restore_context_after_runs
 from traceloop.sdk.tracing.tracing import get_default_span_processor
@@ -102,6 +104,8 @@ def test_the_ids_are_those_at_the_start_of_the_call(exporter):
         ({"gen_ai.conversation.id": "remote"}, (None, None)),
         ({"gen_ai.conversation_id": "remote"}, (None, None)),
         ({"ai.telemetry.metadata.moda.conversation_id": "remote"}, (None, None)),
+        ({"openclaw.sessionId": "remote"}, (None, None)),
+        ({"openclaw.sessionKey": "remote"}, (None, None)),
         ({"gen_ai.conversation.id": "conv-alice"}, ("conv-alice", "alice")),
         # The OpenAI and Anthropic spans of the same context are in the conversation set in code too.
         ({"traceloop.association.properties.session_id": "session"}, ("conv-alice", "alice")),
@@ -111,6 +115,31 @@ def test_ids_on_the_span_win(exporter, own, expected):
     become("alice")
     record(attributes={**CHAT, **own})
     assert ids(exporter.get_finished_spans()[0]) == expected
+
+
+@pytest.mark.parametrize("key", ["moda.conversation_id", "gen_ai.conversation.id", "openclaw.sessionId"])
+def test_a_user_without_a_conversation_does_not_join_another_one(exporter, key):
+    moda.user_id = "alice"
+    record(attributes={**CHAT, key: "conv-bob"})
+    record()
+    assert [ids(s)[1] for s in exporter.get_finished_spans()] == [None, "alice"]
+
+
+def test_http_and_sql_spans_inside_an_agent_stay_out_of_the_conversation(exporter):
+    become("alice")
+
+    @moda_agent(name="support")
+    def agent() -> None:
+        record("POST", {"http.method": "POST"})
+        record("SELECT", {"db.system": "postgresql"})
+        record("model")
+
+    agent()
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert spans["POST"].attributes["gen_ai.agent.name"] == "support"
+    assert {name: ids(s) for name, s in spans.items()} == {
+        "POST": (None, None), "SELECT": (None, None), "model": ("conv-alice", "alice"),
+        "support.agent": ("conv-alice", "alice")}
 
 
 def test_ids_survive_the_limit_on_attributes(exporter):
@@ -167,6 +196,20 @@ def test_what_a_callback_redacts_is_redacted_for_another_backend_too(replaces):
     (our_span,), (their_span,) = ours.get_finished_spans(), theirs.get_finished_spans()
     assert (their_span.name, dict(their_span.attributes)) == ("redacted", expected)
     assert (our_span.name, ids(our_span)) == ("redacted", ("conv-alice", "alice"))
+
+
+def test_a_callback_sees_every_attribute_of_a_full_span():
+    def redact(span: Any) -> None:
+        if "customer.email" in span._attributes:
+            span._attributes["customer.email"] = "REDACTED"
+
+    tracer, ours, theirs = two_backends(before_end=redact, span_limits=SpanLimits(max_span_attributes=3))
+    become("alice")
+    tracer.start_span("call", attributes={"customer.email": "a@example.com", "a": 1, **CHAT}).end()
+    (our_span,), (their_span,) = ours.get_finished_spans(), theirs.get_finished_spans()
+    assert dict(their_span.attributes) == {"customer.email": "REDACTED", "a": 1, **CHAT}
+    assert (len(our_span.attributes), our_span.dropped_attributes, ids(our_span)) == (3, 2, ("conv-alice", "alice"))
+    assert "a@example.com" not in our_span.attributes.values()
 
 
 def test_the_limits_on_attributes_hold():
@@ -313,6 +356,16 @@ def test_propagate_context_keeps_the_span_the_work_was_submitted_in(exporter):
     call = exporter.get_finished_spans()[0]
     assert call.parent.span_id == request.get_span_context().span_id
     assert ids(call) == ("conv-alice", "alice")
+
+
+def test_propagate_context_does_not_bring_back_a_finished_span(exporter):
+    become("alice")
+    with trace.get_tracer("app").start_as_current_span("request"):
+        work = moda.propagate_context(record)
+    with ThreadPoolExecutor() as pool:
+        pool.submit(work).result()
+    call = exporter.get_finished_spans()[-1]
+    assert (call.parent, ids(call)) == (None, ("conv-alice", "alice"))
 
 
 def test_propagate_context_carries_experiment_decisions():
@@ -518,6 +571,40 @@ def test_other_requests_of_a_langchain_model_are_sent(exporter, returns, sent):
     assert {ids(s) for s in native} == {("conv-alice", "alice")}
     exported = {s.context.span_id for s in spans}
     assert all(s.parent.span_id in exported for s in spans if s.name == "POST")
+
+
+def test_a_response_that_a_failed_langchain_call_got_is_sent(exporter):
+    with pytest.raises(RuntimeError):
+        FakeModel(native=["msg_1"], fails=True).invoke("hi")
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"POST", "anthropic.messages.create", "FakeModel.chat"}
+    assert spans["POST"].parent.span_id == spans["anthropic.messages.create"].context.span_id
+
+
+@pytest.mark.parametrize("action", ["force_flush", "shutdown"])
+def test_a_flush_sends_the_native_spans_that_wait(action):
+    """The framework's span may never end. If it does, the tokens still count once."""
+    exporter = InMemorySpanExporter()
+    exporter.shutdown = lambda: None  # so that it can still be read
+    provider = TracerProvider()
+    provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=exporter))
+    usage = {"gen_ai.response.id": "msg_1", "gen_ai.usage.input_tokens": 11}
+    tracer = provider.get_tracer("com.anthropic.sdk.python")
+    with tracer.start_as_current_span("model", attributes=CHAT) as model:
+        token = attach(set_value(SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY, True))
+        with tracer.start_as_current_span("anthropic.messages.create", attributes=usage):
+            tracer.start_span("POST").end()
+            provider.force_flush()
+            assert exporter.get_finished_spans() == ()  # its parent may still turn out to be a duplicate
+        getattr(provider, action)()
+        assert [s.name for s in exporter.get_finished_spans()] == ["POST", "anthropic.messages.create"]
+        detach(token)
+        model.set_attributes({**usage, "gen_ai.completion.0.content": "answer"})
+    if action == "force_flush":
+        last = exporter.get_finished_spans()[-1]
+        assert dict(last.attributes) == {
+            **CHAT, "gen_ai.response.id": "msg_1", "gen_ai.completion.0.content": "answer"}
+        assert len(exporter.get_finished_spans()) == 3
 
 
 def test_a_native_span_outside_a_model_call_is_sent(exporter):

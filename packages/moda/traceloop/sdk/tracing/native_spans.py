@@ -8,13 +8,14 @@ processor skips it: the app may send that span to another backend.
 import copy
 import threading
 import weakref
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
 from opentelemetry.sdk.trace import ReadableSpan, Span
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_ID
 from opentelemetry.semconv_ai import SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY, SpanAttributes
-from opentelemetry.trace import SpanContext, get_current_span
+from opentelemetry.trace import SpanContext, StatusCode, get_current_span
 
 NATIVE_SCOPE = "com.anthropic.sdk.python"
 NATIVE_SPAN_NAME = "anthropic.messages.create"
@@ -29,22 +30,56 @@ OnEnd = Callable[[ReadableSpan], None]
 _Key = Tuple[int, int]
 
 
+_USAGE = ("gen_ai.usage.", "llm.usage.")
+
+
+class _Result(NamedTuple):
+    """What a model span says about its response."""
+
+    response_id: Any
+    has_usage: bool
+    failed: bool
+
+    @classmethod
+    def of(cls, span: ReadableSpan) -> "_Result":
+        attributes = span.attributes or {}
+        return cls(
+            attributes.get(GEN_AI_RESPONSE_ID),
+            any(key.startswith(_USAGE) for key in attributes),
+            span.status.status_code is StatusCode.ERROR,
+        )
+
+
 class _FrameworkCall:
     """A model span of a framework, and the native spans inside it. A custom model can send several requests in one
     call, and the framework records only what it returns. Which native span is that one is known when both have ended,
     so until then the native spans wait."""
 
     def __init__(self) -> None:
-        self.response_id: Any = None
-        self.native: Dict[_Key, Any] = {}  # the response ID of each native span, once it has ended
+        self.result: Optional[_Result] = None  # once it has ended
+        self.native: Dict[_Key, Optional[_Result]] = {}
         self.waiting: List[Tuple[ReadableSpan, "_Placement"]] = []
-        self.ended = False
+        self.released: Set[_Key] = set()  # sent before this was known
 
     def records(self, native: _Key) -> bool:
-        response_id = self.native.get(native)
-        if self.response_id and response_id:
-            return bool(self.response_id == response_id)
+        call, request = self.result, self.native.get(native)
+        if call is None:
+            return False
+        if request is None:
+            return len(self.native) == 1
+        if call.failed:  # it records the failure of a request, but not a response it got before it failed
+            return len(self.native) == 1 and not request.response_id
+        if request.has_usage and not call.has_usage:
+            return False
+        if call.response_id and request.response_id:
+            return bool(call.response_id == request.response_id)
         return len(self.native) == 1  # a streamed call has no response ID in LangChain
+
+    def is_duplicate(self, native: _Key) -> bool:
+        return native not in self.released and self.records(native)
+
+    def usage_is_sent(self) -> bool:
+        return any(self.records(key) and (sent := self.native[key]) and sent.has_usage for key in self.released)
 
 
 class _Placement(NamedTuple):
@@ -62,7 +97,7 @@ def _key(context: SpanContext) -> _Key:
 
 
 def _placed(span: ReadableSpan, placement: Optional[_Placement]) -> Optional[ReadableSpan]:
-    if placement is None or (placement.call and not placement.call.records(placement.native)):
+    if placement is None or (placement.call and not placement.call.is_duplicate(placement.native)):
         return span
     if placement.skipped:
         return None
@@ -70,6 +105,15 @@ def _placed(span: ReadableSpan, placement: Optional[_Placement]) -> Optional[Rea
     moved = copy.copy(span)
     moved._parent = placement.parent
     return moved
+
+
+def _without_usage(span: ReadableSpan) -> ReadableSpan:
+    copied = copy.copy(span)
+    attributes: Any = span._attributes or {}
+    kept = {key: value for key, value in attributes.items() if not key.startswith(_USAGE)}
+    copied._attributes = BoundedAttributes(attributes=kept, immutable=False)
+    copied._attributes.dropped = getattr(attributes, "dropped", 0)
+    return copied
 
 
 def _is_native_model_span(span: Span) -> bool:
@@ -151,7 +195,7 @@ class NativeDuplicates:
             placement = self._placements.get(key)
             call = placement.call if placement else None
             framework_call = self._framework_calls.get(key)
-            response_id = (span.attributes or {}).get(GEN_AI_RESPONSE_ID)
+            result = _Result.of(span) if placement or framework_call else None
             if call is None:
                 placed = _placed(span, placement)
                 if placed is None:
@@ -164,13 +208,14 @@ class NativeDuplicates:
             with self._lock:
                 if call and placement:
                     if placement.skipped:
-                        call.native[key] = response_id
-                    if not call.ended:
+                        call.native[key] = result
+                    if call.result is None:
                         call.waiting.append((span, placement))
                         ready = []
                 if framework_call:
-                    framework_call.response_id = response_id
-                    framework_call.ended = True
+                    framework_call.result = result
+                    if framework_call.usage_is_sent():
+                        ready = [(_without_usage(span), ready[0][1])] if ready else ready
                     ready = framework_call.waiting + ready
                     framework_call.waiting = []
             for each, its_placement in ready:
@@ -179,3 +224,21 @@ class NativeDuplicates:
                     on_end(exported)
 
         return skipping
+
+    def release_before(self, action: Callable[..., Any], on_end: OnEnd) -> Callable[..., Any]:
+        """Sends the spans that wait before `action`, a flush or a shutdown. If a framework's span turns out to record
+        one of them, it is sent without its token counts, so that they count once."""
+
+        def releasing(*args: Any, **kwargs: Any) -> Any:
+            spans = []
+            with self._lock:
+                for call in list(self._framework_calls.values()):
+                    call.released |= {placement.native for _, placement in call.waiting if placement.skipped}
+                    # A span inside a native one that still runs goes on waiting for it.
+                    spans += [span for span, placement in call.waiting if placement.native in call.released]
+                    call.waiting = [each for each in call.waiting if each[1].native not in call.released]
+            for span in spans:
+                on_end(span)
+            return action(*args, **kwargs)
+
+        return releasing
