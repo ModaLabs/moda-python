@@ -71,11 +71,6 @@ class NativeDuplicates:
         self._placements[_key(context)] = placement
         weakref.finalize(span, self._placements.pop, _key(context), None).atexit = False
 
-    def skips(self, context: SpanContext) -> bool:
-        """Whether Moda leaves the span with this context out of its export."""
-        placement = self._placements.get(_key(context))
-        return placement is not None and placement.skipped
-
     def watch(self, on_start: OnStart) -> OnStart:
         def watched(span: Span, parent_context: Optional[Context] = None) -> None:
             self._started.add(span)

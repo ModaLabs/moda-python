@@ -11,9 +11,8 @@ makes it, and a replay rebuilds that state as it was at any turn.
     moda.record_state_write(store="memories", op="upsert", key="m1", value={"text": "likes tea"}, user_id="u1")
     moda.flush()
 
-`record_state_write` returns at once and never raises. Inside a span that Moda
-exports, the write is a `moda.state_write` event on that span. Otherwise it is
-queued and a daemon thread sends it, in batches, to `/v1/state-writes`.
+`record_state_write` returns at once and never raises. A daemon thread sends the
+writes, in batches, to `/v1/state-writes`, apart from your traces.
 """
 
 from __future__ import annotations
@@ -61,13 +60,11 @@ from typing import (
 )
 
 from opentelemetry import trace
-from opentelemetry.sdk.trace import Event, ReadableSpan
-from opentelemetry.trace import Span
 
 from moda.experiments._rules import USER_AGENT, _suppress_instrumentation
 from traceloop.sdk import DEFAULT_ENDPOINT
 from traceloop.sdk.config import is_tracing_enabled
-from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_BYTES, Route, SpanStateEvents, authorization_of
+from traceloop.sdk.conversation import get_conversation_id, get_user_id
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -76,8 +73,6 @@ __all__ = [
     "DEFAULT_SECRET_KEYS",
     "MAX_STATE_WRITE_VALUE_BYTES",
     "STATE_WRITES_SCHEMA",
-    "STATE_WRITE_ATTRIBUTE",
-    "STATE_WRITE_EVENT",
     "StateWrite",
     "StateWriteError",
     "StateWriter",
@@ -93,8 +88,6 @@ __all__ = [
 logger = logging.getLogger("moda.state")
 
 STATE_WRITES_SCHEMA = "moda_state_writes.v1"
-STATE_WRITE_EVENT = "moda.state_write"
-STATE_WRITE_ATTRIBUTE = "moda.state_write.json"
 #: Largest `value`, `fields` and `before` of one write, together, as JSON.
 MAX_STATE_WRITE_VALUE_BYTES = 64 * 1024
 #: Credential-looking field names. ASCII case folding, as in the Node SDK.
@@ -106,6 +99,7 @@ DEFAULT_SECRET_KEYS: Pattern[str] = re.compile(
 
 _OPS = ("create", "update", "upsert", "delete")
 _MAX_DEPTH = 32
+_MAX_ID_LENGTH = 512
 _MAX_BATCH = 500
 _MAX_BODY_BYTES = 480 * 1024
 _MAX_QUEUED_WRITES = 5000
@@ -135,10 +129,13 @@ class StateWrite(TypedDict, total=False):
     fields: Mapping[str, Any]
     #: The row before an `update`, when known.
     before: Any
-    #: The end user the row belongs to. Leave it out for state all users share.
+    #: The end user the row belongs to. Defaults to the current span's user, then `moda.user_id`.
     user_id: Optional[str]
+    #: True for state that all users share: the write then takes no user from the span or from `moda.user_id`.
+    shared: Optional[bool]
+    #: Defaults to the current span's conversation, then `moda.conversation_id`.
     conversation_id: Optional[str]
-    #: The turn's trace, when its span is not the current one here. An OpenTelemetry integer ID works too.
+    #: The turn's trace. Defaults to the current one. An OpenTelemetry integer ID works too.
     trace_id: Union[str, int, None]
     #: When the write landed: a datetime, an ISO 8601 string, or a Unix time. Defaults to now.
     at: Union[datetime, str, float, None]
@@ -162,7 +159,6 @@ class StateWriterOptions(TypedDict, total=False):
     max_value_bytes: int
     max_batch: int
     flush_delay: float
-    span_events: Union[bool, Callable[[Span], bool], None]
     timeout: float
     on_error: Optional[Callable[[StateWriteError], None]]
 
@@ -297,6 +293,27 @@ def _iso_time(at: Any) -> str:
     raise StateWriteError("Moda state write has an invalid `at`; dropped")
 
 
+def _fill_ids(ids: Dict[str, Any], shared: bool) -> None:
+    """Give a write the trace, user and conversation it was made in, where it names none.
+
+    A write without a user is stored as state that all users share. So a user ID
+    that cannot be sent is kept here, and the write is refused and reported.
+    """
+    span = trace.get_current_span()
+    context = span.get_span_context()
+    if ids["traceId"] is None and context.is_valid:
+        ids["traceId"] = trace.format_trace_id(context.trace_id)
+    # The attributes of a span that has ended can still be read. A span that is not recorded has none.
+    attributes = getattr(span, "attributes", None) or {}
+    if not shared:
+        ids["userId"] = ids["userId"] or attributes.get("moda.user_id") or get_user_id()
+    if not ids["conversationId"]:
+        # Only a link, so a bad one is left out. Ingest counts as JavaScript does, in UTF-16 units.
+        found = attributes.get("moda.conversation_id") or get_conversation_id()
+        usable = isinstance(found, str) and len(found.encode("utf-16-le", "surrogatepass")) <= 2 * _MAX_ID_LENGTH
+        ids["conversationId"] = found if usable else None
+
+
 def _wire_write(write: Mapping[str, Any], drop_keys: Optional[Pattern[str]], max_value_bytes: int) -> Dict[str, Any]:
     """The write as it is sent, without its sequence. Raises on input that cannot be sent."""
     unknown = [str(name) for name in write if name not in _FIELDS]
@@ -319,6 +336,12 @@ def _wire_write(write: Mapping[str, Any], drop_keys: Optional[Pattern[str]], max
         "traceId": trace_id,
         "writeId": write.get("write_id"),
     }
+    shared = write.get("shared")
+    if shared is not None and not isinstance(shared, bool):
+        raise StateWriteError("Moda state write has a `shared` that is not True or False; dropped")
+    if shared and ids["userId"]:
+        raise StateWriteError("Moda state write is `shared` but names a user; dropped")
+    _fill_ids(ids, bool(shared))
     for name, given in ids.items():
         if given is not None and not isinstance(given, str):
             raise StateWriteError(f"Moda state write has a {name} that is not text; dropped")
@@ -359,13 +382,11 @@ _init_settings: Dict[str, Any] = {}
 def _use_init_settings(
     api_key: Optional[str], endpoint: Optional[str], enabled: bool, headers: Optional[Mapping[str, str]] = None
 ) -> None:
-    # Headers given to moda.init replace the key for traces, so they do here too.
-    _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled, authorization=authorization_of(headers))
-
-
-def _still_on(follows_init: bool) -> bool:
-    """Whether a writer may send. One with a key of its own does not follow moda.init's switches."""
-    return not follows_init or (bool(_init_settings.get("enabled", True)) and is_tracing_enabled())
+    # Headers given to moda.init replace the key for traces, so they do here too. Of names that differ in case,
+    # a request carries the last.
+    found = [value for name, value in (headers or {}).items() if name.lower() == "authorization"]
+    authorization = found[-1] if found else None
+    _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled, authorization=authorization)
 
 
 def _state_writes_url(endpoint: str) -> str:
@@ -404,81 +425,6 @@ def _opener() -> urllib.request.OpenerDirector:
     )
 
 
-# ------------------------------------------------------------------- span events
-
-
-_STORE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", re.ASCII)
-_WRITE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
-
-
-def _depth(value: Any) -> int:
-    children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
-    return max((1 + _depth(child) for child in children), default=0)
-
-
-def _would_be_stored(wire: Mapping[str, Any]) -> bool:
-    """Whether ingest is sure to accept the write. It says nothing about an event it refuses.
-
-    A doubtful write goes over HTTP instead, where ingest decides and the refusal is reported.
-    """
-    op = wire["op"]
-    if op == "update":
-        has_content = isinstance(wire.get("fields", wire.get("value")), dict)
-    else:
-        has_content = op == "delete" or "value" in wire
-    now = time.time()
-    content = _dumps([wire.get(name) for name in ("value", "fields", "before")])
-    # JavaScript writes 1.2e-06 as 0.0000012, up to 3 characters longer.
-    size = len(content.encode()) + 3 * content.count("e-0")
-    return (
-        has_content
-        and size <= MAX_STATE_WRITE_VALUE_BYTES
-        and isinstance(wire.get("fields", {}), dict)
-        and all(_depth(wire.get(name)) <= _MAX_DEPTH for name in ("value", "fields", "before"))
-        and _STORE.fullmatch(wire["store"]) is not None
-        and _WRITE_ID.fullmatch(wire["writeId"]) is not None
-        and wire["key"] != "*"
-        and all(len(wire.get(name, "")) <= 256 for name in ("key", "userId", "conversationId"))
-        and _iso_time(now - 729 * 86400) <= wire["at"] <= _iso_time(now + 86000)
-    )
-
-
-def _utf16_length(text: str) -> int:
-    return len(text.encode("utf-16-le", "surrogatepass")) // 2
-
-
-def _give_owner(wire: Dict[str, Any], span: Any) -> None:
-    """Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner.
-
-    Without one, a user's row would be stored as state that all users share.
-    """
-    attributes = getattr(span, "attributes", None) or {}
-    for name, attribute in (("userId", "moda.user_id"), ("conversationId", "moda.conversation_id")):
-        inherited = attributes.get(attribute)
-        # Ingest ignores a longer one on a span. It counts as JavaScript does, in UTF-16 units.
-        if not wire.get(name) and isinstance(inherited, str) and _utf16_length(inherited) <= 512 and inherited:
-            wire[name] = inherited
-
-
-def _has_room(span: Span, size: int) -> bool:
-    """Whether the span itself keeps one more event of this size, whole.
-
-    OpenTelemetry drops a span's oldest events past its limit and cuts long
-    attributes, without an error. Half the events are left for others, so later
-    ones do not push out a write. A span whose limits cannot be read has no room.
-    """
-    limits, events = getattr(span, "_limits", None), getattr(span, "events", None)
-    if limits is None or events is None or not span.get_span_context().trace_flags.sampled:
-        return False
-    max_events = 128 if limits.max_events is None else limits.max_events
-    if len(events) >= max_events // 2 or limits.max_event_attributes == 0:
-        return False
-    if limits.max_attribute_length is not None and size > limits.max_attribute_length:
-        return False
-    carried = sum(len(event.attributes.get(STATE_WRITE_ATTRIBUTE, "").encode()) for event in events if event.attributes)
-    return bool(carried + size <= MAX_SPAN_STATE_BYTES)
-
-
 # ------------------------------------------------------------------------ writer
 
 _writers: "weakref.WeakSet[StateWriter]" = weakref.WeakSet()
@@ -501,12 +447,6 @@ class StateWriter:
             At most 65536, the default. Larger writes are dropped.
         max_batch: Most writes in one request, up to 500.
         flush_delay: Seconds that writes gather before they are sent.
-        span_events: Which current spans carry writes as events. By default, those
-            that Moda's exporter sends with this writer's key and endpoint; only Moda
-            gets the event. False is none. True, or a function that returns true for
-            a span, also adds events to other spans, where every exporter of the span
-            gets them, and where later events can push them out of a span that
-            fills up. Writes that a span cannot carry go over HTTP.
         timeout: Seconds each request may take to connect, or to answer.
         on_error: Called with each `StateWriteError`, on the calling or the sending
             thread. By default the first of each kind is logged as a warning.
@@ -523,7 +463,6 @@ class StateWriter:
         max_value_bytes: int = MAX_STATE_WRITE_VALUE_BYTES,
         max_batch: int = 100,
         flush_delay: float = 0.05,
-        span_events: Union[bool, Callable[[Span], bool], None] = None,
         timeout: float = 10.0,
         on_error: Optional[Callable[[StateWriteError], None]] = None,
     ) -> None:
@@ -539,7 +478,6 @@ class StateWriter:
         )
         self._max_batch = int(_number(max_batch, 100, 1, _MAX_BATCH))
         self._flush_delay = _number(flush_delay, 0.05, 0, 3600)
-        self._span_events = span_events
         self._timeout = _number(timeout, 10.0, 0.001, 3600)
         self._sequence = 0
         self._reset()
@@ -571,7 +509,7 @@ class StateWriter:
             _writers.add(self)
 
     def _is_off(self) -> bool:
-        return not _still_on(self._follows_init)
+        return self._follows_init and not (_init_settings.get("enabled", True) and is_tracing_enabled())
 
     def _reset(self) -> None:
         # Reentrant, for a signal handler or a finalizer that reports a write on a thread already in here.
@@ -610,76 +548,14 @@ class StateWriter:
             if not isinstance(redacted, Mapping):
                 raise StateWriteError("Moda state write redact hook did not return a write; dropped")
             write = dict(redacted)
-        wire = _wire_write(write, self._drop_keys, self._max_value_bytes)
-
-        span = trace.get_current_span()
-        context = span.get_span_context()
-        current, named = trace.format_trace_id(context.trace_id), wire.get("traceId")
-        if context.is_valid and (named is None or named.lower() == current):
-            if named is None and span.is_recording() and self._add_event(span, wire):
-                return
-            if self._span_events is not False:
-                _give_owner(wire, span)
-            wire["traceId"] = current
-        self._enqueue(wire)
-
-    def _moda_events(self, span: Span) -> Optional[SpanStateEvents]:
-        """Where this span's events go to Moda alone, with this writer's key and endpoint. None if nowhere."""
-        processors = getattr(getattr(span, "_span_processor", None), "_span_processors", ())
-        for processor in processors:
-            events = getattr(processor, "_moda_state_events", None)
-            if isinstance(events, SpanStateEvents) and events.authorization == self._authorization:
-                try:
-                    if _state_writes_url(events.endpoint) == self._url:
-                        return events
-                except Exception:
-                    pass  # a gRPC endpoint, say
-        return None
-
-    def _add_event(self, span: Span, wire: Dict[str, Any]) -> bool:
-        choice = self._span_events
-        if callable(choice):
-            try:
-                choice = bool(choice(span))
-            except Exception as error:
-                self._report(error, "Moda state write span_events hook failed; sent over HTTP", 0)
-                choice = False
-        moda_events = None if choice is False else self._moda_events(span)
-        if moda_events is None and not choice:
-            return False
-        if _would_be_stored(wire):
-            with self._changed:
-                text = self._stamp(_dumps(wire))
-            if moda_events is not None:
-                route = Route(wire["writeId"], functools.partial(_still_on, self._follows_init), self._send_instead)
-                if moda_events.add(span, STATE_WRITE_EVENT, STATE_WRITE_ATTRIBUTE, text, route):  # type: ignore[arg-type]
-                    return True
-            elif _has_room(span, len(text.encode())):
-                span.add_event(STATE_WRITE_EVENT, {STATE_WRITE_ATTRIBUTE: text})
-                return True
-        return False
-
-    def _send_instead(self, event: Event, span: ReadableSpan) -> None:
-        """Queue for HTTP a write whose span is too large to carry it. Runs as the span is exported."""
-        try:
-            wire = json.loads(str((event.attributes or {})[STATE_WRITE_ATTRIBUTE]))
-            _give_owner(wire, span)
-            wire["traceId"] = trace.format_trace_id(span.get_span_context().trace_id)
-            self._enqueue(wire)
-        except Exception as error:
-            self._report(error, "Moda state write could not leave its span")
-
-    def _stamp(self, text: str) -> str:
-        """Add the write's place among this writer's writes: it orders those of one millisecond."""
-        stamped = f'{text[:-1]},"sequence":{self._sequence}}}'
-        self._sequence = (self._sequence + 1) % _MAX_SEQUENCE
-        return stamped
+        self._enqueue(_wire_write(write, self._drop_keys, self._max_value_bytes))
 
     def _enqueue(self, wire: Dict[str, Any]) -> None:
         text = _dumps(wire)
         with self._changed:
-            # Numbered and queued in one step, so the queue is in sequence order. One from a span has its number.
-            body = (text if "sequence" in wire else self._stamp(text)).encode()
+            # Numbered and queued in one step, so the queue is in sequence order. It orders writes of one millisecond.
+            body = f'{text[:-1]},"sequence":{self._sequence}}}'.encode()
+            self._sequence = (self._sequence + 1) % _MAX_SEQUENCE
             if len(_BODY_START) + len(body) + len(_BODY_END) > _MAX_BODY_BYTES:
                 raise StateWriteError(f"Moda state write is over the {_MAX_BODY_BYTES}-byte request limit; dropped")
             if len(self._queue) >= _MAX_QUEUED_WRITES or self._queued_bytes + len(body) > _MAX_QUEUED_BYTES:
@@ -714,9 +590,8 @@ class StateWriter:
     # ---------------------------------------------------------------- sending
 
     def flush(self, timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
-        """Wait until every write queued for HTTP so far has been sent, or dropped and reported.
+        """Wait until every write reported so far has been sent, or dropped and reported to `on_error`.
 
-        Writes on a span are not in this queue. `moda.flush` sends finished spans too.
         Never raises. False when `timeout` seconds pass first; sending goes on in the background.
         """
         deadline = None if timeout is None else time.monotonic() + _number(timeout, _FLUSH_TIMEOUT, 0, 86400)
@@ -738,7 +613,7 @@ class StateWriter:
         return self._finished >= target
 
     async def flush_async(self, timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
-        """`flush` for asyncio code: does not block the event loop. For spans too, `asyncio.to_thread(moda.flush)`."""
+        """`flush` for asyncio code: does not block the event loop."""
         return await asyncio.to_thread(self.flush, timeout)
 
     def _start_thread(self) -> bool:
@@ -838,8 +713,10 @@ class StateWriter:
             result = json.loads(answer)
             rejected = result.get("rejected") or []
             reasons = sorted({str(item.get("reason")) for item in rejected})
-            accepted, refused = result["accepted"], {item["index"] for item in rejected}
-            if type(accepted) is not int or accepted < 0 or not refused <= set(range(count)):
+            accepted, refused = result["accepted"], [item["index"] for item in rejected]
+            if any(type(number) is not int for number in (accepted, *refused)):
+                raise ValueError("not integers")
+            if accepted < 0 or len(set(refused)) < len(refused) or not set(refused) <= set(range(count)):
                 raise ValueError("not a count of these writes")
             missing = count - accepted - len(refused)
         except Exception as error:
@@ -890,9 +767,8 @@ def record_state_write(write: Optional[StateWrite] = None, /, **fields: Unpack[S
 
 
 def flush_state_writes(timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
-    """Wait until every writer has sent the writes it queued for HTTP.
+    """Wait until every writer has sent the writes reported so far. `moda.flush` does this and sends spans too.
 
-    Writes on a span are not in these queues. `moda.flush` does this and sends finished spans too.
     Never raises. False when `timeout` seconds pass first; sending goes on in the background.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -904,7 +780,7 @@ def flush_state_writes(timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
 async def flush_state_writes_async(timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
     """`flush_state_writes` for asyncio code: does not block the event loop.
 
-    To send finished spans, and the writes they carry, too, use `await asyncio.to_thread(moda.flush)`.
+    To send finished spans too, use `await asyncio.to_thread(moda.flush)`.
     """
     return await asyncio.to_thread(flush_state_writes, timeout)
 

@@ -34,7 +34,6 @@ from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
-from traceloop.sdk.tracing.state_events import SpanStateEvents
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
 from typing import Callable, Dict, List, Optional, Set, Union
@@ -430,30 +429,20 @@ def get_default_span_processor(
 
     spans_exporter = exporter or init_spans_exporter(endpoint, request_headers)
 
-    native_duplicates = NativeDuplicates()
-    # Where a custom exporter sends spans is unknown, so they carry no reported state writes (moda.state).
-    state_events = SpanStateEvents(endpoint, request_headers, native_duplicates) if exporter is None else None
-    if state_events:
-        setattr(spans_exporter, "export", state_events.split(spans_exporter.export))
-
     if disable_batch or is_notebook():
         processor = SimpleSpanProcessor(spans_exporter)
     else:
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
-    setattr(processor, "_moda_state_events", state_events)
     export = processor.on_end
 
     def on_end(span: ReadableSpan) -> None:
-        # First, so that before_end can filter the state writes too.
-        exported = state_events.attach(span) if state_events else span
         if before_end:
-            before_end(exported)
-            if state_events and exported is not span:
-                state_events.copy_back(exported, span)
-        export(exported)
+            before_end(span)
+        export(span)
 
+    native_duplicates = NativeDuplicates()
     processor.on_start = native_duplicates.watch(on_start)
     processor.on_end = native_duplicates.skip(on_end)
     return processor

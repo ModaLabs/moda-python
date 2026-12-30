@@ -265,51 +265,51 @@ moda.configure_state_writes(stores=["memories", "posts", "files", "config"])  # 
 moda.record_state_write(store="memories", op="upsert", key="m_1", value={"text": "Likes tea"}, user_id="u_42")
 moda.record_state_write(store="posts", op="update", key="p_7", fields={"status": "scheduled"}, user_id="u_42")
 moda.record_state_write(store="files", op="upsert", key="/USER.md", value="# Me", user_id="u_42")
-moda.record_state_write(store="config", op="update", key="tenant", fields={"plan": "pro"})  # state all users share
+moda.record_state_write(store="config", op="update", key="tenant", fields={"plan": "pro"}, shared=True)  # all users
 moda.record_state_write(store="memories", op="delete", key="m_1", user_id="u_42")
 
 moda.flush()  # before a script or a sandbox ends
 ```
 
 State writes are enabled per workspace. Ask Moda to turn them on. Until then,
-writes over HTTP are refused with a 404, which is logged, but writes on a span
-are ignored without a warning, even though the trace itself arrives.
+they are refused with a 404, which is logged.
 
 | Field | |
 |---|---|
 | `store`, `key` | The collection, and the row's ID in it, as text. Use the names your replay seed expects. |
 | `op` | `create` or `upsert` (the whole row in `value`), `update` (the changed `fields`), or `delete`. |
 | `before` | Optional, on an `update`: the row before it, so a replay can fill in fields the update did not touch. |
-| `user_id` | The end user the row belongs to, the same ID as on your traces. Pass it for every row that has an owner: it is not taken from `moda.user_id`. |
-| `conversation_id`, `trace_id` | Optional links to the turn. |
+| `user_id` | The end user the row belongs to, the same ID as on your traces. If you leave it out, see "Whose state it is" below. |
+| `shared` | `True` for state that all your users share. |
+| `conversation_id`, `trace_id` | Links to the turn. They default to the current ones. |
 | `at` | When the write landed: a `datetime`, ISO 8601 text or a Unix time. Defaults to now. |
 | `write_id` | Identifies the write; generated. To report a write again, use the same `write_id` and `at`, and it is stored once. |
 
 - **It returns at once and never raises**, from any thread or asyncio task. A
   background thread sends writes in batches and tries each batch three times.
   Failures are logged by the `moda.state` logger, or go to `on_error`.
-- **Before a process ends, end your spans and call `moda.flush()`.** It sends
-  finished spans, with the writes they carry, and waits up to 30 seconds for the
-  writes queued for HTTP. In asyncio code, use `await
+- **Whose state it is.** A write belongs to its `user_id`. Without one, it gets
+  the user of the current span, then `moda.user_id`. If none of them is set, all
+  your users share the row. For state that they do share, pass `shared=True`,
+  which ignores the span and `moda.user_id`. A write with both `shared=True` and
+  a `user_id` is dropped and reported, and so is one whose user ID is not text.
+  - Set the user before you report the write. One that you add to the span
+    afterwards does not count.
+  - `moda.user_id` does not reach threads that you start yourself, and a span
+    that is not sampled has no user. Pass `user_id` there.
+- **The conversation** is found the same way: `conversation_id`, the current
+  span's, then `moda.conversation_id`. It records where a write came from. It
+  does not limit who sees the row, so a shared write keeps it too.
+- **Writes are sent apart from your traces**, over HTTP, with the ID of the
+  current trace. They are not on your spans, so your other exporters do not get
+  them, and sampling does not drop them.
+- **Before a process ends, call `moda.flush()`.** It sends finished spans and
+  waits up to 30 seconds for state writes. In asyncio code, use `await
   asyncio.to_thread(moda.flush)`, which does not block the event loop.
-  `moda.state.flush_state_writes_async()` waits only for the HTTP queue, not for
+  `moda.state.flush_state_writes_async()` waits only for state writes, not for
   spans. A normal interpreter exit flushes too, waiting about 10 seconds at most
-  for queued writes, or longer if the server answers very slowly. `os._exit`, a
+  for state writes, or longer if the server answers very slowly. `os._exit`, a
   `multiprocessing` worker that ends and a killed sandbox do not flush.
-- **Inside a span that Moda exports**, the write is sent with that span, when
-  it ends, as a `moda.state_write` event. Only Moda gets the event: it is not on
-  the span that your other exporters see. Under any other span, with a custom
-  `exporter`, or when the span is too large to carry it, the write goes over HTTP
-  with the span's trace ID. If OpenTelemetry drops a span because its export queue
-  is full, the span's writes are lost without a report. With `span_events=False`,
-  every write goes over HTTP, where a loss is reported.
-  `span_events=True` also puts writes on such spans: only use it if they reach
-  Moda. Every exporter of the span then gets them, and a span that fills up with
-  later events can lose them.
-- **A write that names no user or conversation gets those of the current span**,
-  if it has them, unless you pass the `trace_id` of another trace. To report
-  shared state from a span that has a user, use a writer with
-  `span_events=False`.
 - **Fields named like credentials are never sent.** A field is removed, at any
   depth, if its name contains `token`, `secret`, `password`, `passwd`, `api_key`,
   `authorization`, `cookie`, `refresh`, `access_key`, `private_key`,
@@ -317,7 +317,8 @@ are ignored without a warning, even though the trace itself arrives.
   or nothing between the words. Other names, such as `pin` or `jwt`, and text
   that holds a secret are sent. Set your own pattern with `drop_keys`.
 - **`redact` has the last look.** It gets a copy of each write and returns it,
-  changed or not, or `None` to drop it. If it raises, the write is not sent:
+  changed or not, or `None` to drop it. If it raises, the write is not sent. IDs
+  that Moda fills in are added after it:
 
   ```python
   def redact(write):
@@ -330,10 +331,9 @@ are ignored without a warning, even though the trace itself arrives.
 - **Turning content tracing off does not stop state writes.** With
   `TRACELOOP_TRACE_CONTENT=false`, Moda leaves prompts and output out of your
   traces, but each write you report is still sent with its content, because your
-  code reports it explicitly. `moda.init(enabled=False)`
-  and `TRACELOOP_TRACING_ENABLED=false` do stop them, unless you pass `api_key`
-  to the writer. A write on a span that has already ended still goes with that
-  span, and so does one that `span_events=True` put on another exporter's span.
+  code reports it explicitly. `moda.init(enabled=False)` and
+  `TRACELOOP_TRACING_ENABLED=false` do stop them, unless you pass `api_key` to
+  the writer.
 - **Limits:** 64 KiB for `value`, `fields` and `before` together, and 32 levels
   of nesting. At most 5,000 writes or 64 MiB wait to be sent. What does not fit
   is dropped and reported.

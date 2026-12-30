@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
@@ -19,10 +20,16 @@ from typing import NamedTuple
 
 import pydantic.v1
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from pydantic import BaseModel
 
 import moda
 from moda import state
+from traceloop.sdk.decorators import workflow
 
 ROW = {"store": "memories", "op": "upsert", "key": "m1"}
 
@@ -133,6 +140,9 @@ def test_unreachable(make_writer, errors):
         '{"accepted": "1"}',
         '{"accepted": -1}',
         '{"accepted": 0, "rejected": [{"index": 4, "reason": "r"}]}',
+        '{"accepted": 0, "rejected": [{"index": 0.0, "reason": "r"}]}',
+        '{"accepted": 0, "rejected": [{"index": false, "reason": "r"}]}',
+        '{"accepted": 0, "rejected": [{"index": 0, "reason": "r"}, {"index": 0, "reason": "r"}]}',
     ],
 )
 def test_an_answer_that_is_not_modas(ingest, make_writer, errors, answer):
@@ -551,13 +561,148 @@ def test_the_process_writer_and_moda_flush(ingest):
     assert len(ingest.writes) == 3
 
 
-def test_ids_are_not_taken_from_the_context(ingest, make_writer):
-    # As in Node. A write without a user is state all users share, so guessing one would change its owner.
-    moda.user_id, moda.conversation_id = "u1", "c1"
+SPAN = {"moda.user_id": "span user", "moda.conversation_id": "span conversation"}
+
+
+@pytest.fixture
+def in_span():
+    """Runs code in a span, whose exporter keeps it in memory."""
+
+    @contextlib.contextmanager
+    def start(attributes=None, sampler=None):
+        provider = TracerProvider(sampler=sampler)
+        provider.add_span_processor(SimpleSpanProcessor(start.exporter))
+        with provider.get_tracer("app").start_as_current_span("turn", attributes=attributes) as span:
+            yield span
+
+    start.exporter = InMemorySpanExporter()
+    return start
+
+
+@pytest.mark.parametrize(
+    "write_ids", [{}, {"user_id": None, "conversation_id": None}, {"user_id": ""}, {"shared": False}]
+)
+@pytest.mark.parametrize(
+    "attributes,ambient,user,conversation",
+    [
+        (SPAN, ("ambient user", "ambient conversation"), "span user", "span conversation"),
+        ({"moda.user_id": "span user"}, ("ambient user", "ambient conversation"), "span user", "ambient conversation"),
+        ({}, ("ambient user", "ambient conversation"), "ambient user", "ambient conversation"),
+        (None, ("ambient user", "ambient conversation"), "ambient user", "ambient conversation"),
+        (SPAN, (None, None), "span user", "span conversation"),
+        ({}, (None, None), None, None),
+    ],
+)
+def test_a_write_takes_the_ids_of_its_span_then_modas(
+    ingest, make_writer, in_span, write_ids, attributes, ambient, user, conversation
+):
+    moda.user_id, moda.conversation_id = ambient
+    writer = make_writer()
+    with in_span(attributes) if attributes is not None else contextlib.nullcontext():
+        writer.record_state_write(**ROW, value=1, **write_ids)
+    assert writer.flush(10)
+    (write,) = ingest.writes
+    # Ingest takes an empty ID for none.
+    assert (write.get("userId") or None, write.get("conversationId")) == (user, conversation)
+    assert "shared" not in write
+
+
+def test_ids_on_the_write_come_first(ingest, make_writer, in_span):
+    moda.user_id, moda.conversation_id = "ambient user", "ambient conversation"
+    writer = make_writer()
+    with in_span(SPAN):
+        writer.record_state_write(**ROW, value=1, user_id="own", conversation_id="own", trace_id="own")
+    assert writer.flush(10)
+    assert [ingest.writes[0][name] for name in ("userId", "conversationId", "traceId")] == ["own"] * 3
+
+
+def test_a_shared_write_takes_no_user_and_keeps_the_rest(ingest, make_writer, in_span):
+    moda.user_id = "ambient user"
+    writer = make_writer()
+    with in_span(SPAN) as span:
+        writer.record_state_write(**ROW, value=1, shared=True)
+        writer.record_state_write(**ROW, value=1, shared=True, user_id=None)
+    assert writer.flush(10)
+    trace_id = trace.format_trace_id(span.get_span_context().trace_id)
+    for write in ingest.writes:
+        assert "userId" not in write and "shared" not in write
+        assert (write["conversationId"], write["traceId"]) == ("span conversation", trace_id)
+    assert len(ingest.writes) == 2
+
+
+@pytest.mark.parametrize(
+    "ids,error",
+    [
+        ({"shared": True, "user_id": "u1"}, "Moda state write is `shared` but names a user; dropped"),
+        ({"shared": "no"}, "Moda state write has a `shared` that is not True or False; dropped"),
+        ({"user_id": 42}, "Moda state write has a userId that is not text; dropped"),
+    ],
+)
+def test_a_write_with_an_unclear_owner_is_dropped(ingest, make_writer, errors, ids, error):
+    writer = make_writer()
+    writer.record_state_write(**ROW, value=1, **ids)
+    assert writer.flush(10)
+    assert errors == [error] and not ingest.requests
+
+
+@pytest.mark.parametrize("on_span", [True, False])
+def test_a_user_that_cannot_be_sent_never_makes_a_write_shared(ingest, make_writer, errors, in_span, on_span):
+    writer = make_writer()
+    moda.user_id = None if on_span else 42
+    with in_span({"moda.user_id": 42} if on_span else {}):
+        writer.record_state_write(**ROW, value=1)
+        writer.record_state_write(**ROW, value=1, shared=True)
+    assert writer.flush(10)
+    assert errors == ["Moda state write has a userId that is not text; dropped"]
+    assert len(ingest.writes) == 1
+
+
+@pytest.mark.parametrize("conversation,kept", [(42, False), ("😀" * 256, True), ("😀" * 257, False)])
+def test_a_conversation_that_cannot_be_sent_does_not_cost_the_write(ingest, make_writer, conversation, kept):
+    moda.conversation_id = conversation
     writer = make_writer()
     writer.record_state_write(**ROW, value=1)
-    writer.flush()
-    assert not {"userId", "conversationId"} & set(ingest.writes[0])
+    assert writer.flush(10)
+    assert ingest.writes[0].get("conversationId") == (conversation if kept else None)
+
+
+def test_a_write_has_the_trace_of_its_span_and_leaves_the_span_alone(ingest, make_writer, in_span):
+    writer = make_writer()
+    with in_span(SPAN) as span:
+        writer.record_state_write(**{**ROW, "key": "recorded"}, value="PRIVATE")
+        writer.record_state_write(**{**ROW, "key": "integer"}, value=1, trace_id=span.get_span_context().trace_id)
+        span.end()
+        writer.record_state_write(**{**ROW, "key": "ended"}, value=1)
+    with in_span(SPAN, sampler=ALWAYS_OFF) as unsampled:
+        writer.record_state_write(**{**ROW, "key": "unsampled"}, value=1)
+    writer.record_state_write(**{**ROW, "key": "outside"}, value=1)
+    assert writer.flush(10)
+    first, second = (trace.format_trace_id(s.get_span_context().trace_id) for s in (span, unsampled))
+    assert [(w["key"], w.get("traceId"), w.get("userId")) for w in ingest.writes] == [
+        ("recorded", first, "span user"),
+        ("integer", first, "span user"),
+        ("ended", first, "span user"),
+        ("unsampled", second, None),
+        ("outside", None, None),
+    ]
+    (exported,) = in_span.exporter.get_finished_spans()
+    assert not exported.events and dict(exported.attributes) == SPAN
+
+
+def test_a_user_set_inside_a_workflow_owns_its_writes(ingest, make_writer):
+    """The span of the workflow began before the user was set, so it does not have it."""
+    writer = make_writer()
+
+    @workflow(name="turn")
+    def turn():
+        moda.user_id = "u1"
+        writer.record_state_write(**ROW, value=1)
+        with TracerProvider().get_tracer("app").start_as_current_span("a step of the app"):
+            writer.record_state_write(**ROW, value=1)
+
+    turn()
+    assert writer.flush(10)
+    assert [write["userId"] for write in ingest.writes] == ["u1", "u1"]
 
 
 def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
