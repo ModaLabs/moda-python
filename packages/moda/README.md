@@ -113,31 +113,46 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
 A request can arrive with a `traceparent` header that marks it as not sampled (it ends in `-00`).
 A web library that reads the header, as FastAPI does from 0.142.0, puts everything in the request
 in that trace. The mark is about the traces of the service that sent it, so Moda records the
-model calls of the request all the same. Other exporters still skip them, and your app passes
-the mark on as it came.
+model calls of the request all the same. Your own exporters do not get them, and your app
+passes the mark on as it came.
 
 **If your app sets up its own tracer provider**, that provider's sampler decides, and by default
-it leaves these requests out. Moda then logs one warning. To send their model calls to Moda,
-let the sampler record them without sampling them:
+it leaves these requests out. Moda then logs one warning. To send every model call to Moda and
+keep your own traces as they are, wrap your sampler:
 
 ```python
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.sampling import ALWAYS_ON, Decision, ParentBased, StaticSampler
+from opentelemetry.sdk.trace.sampling import DEFAULT_ON, Decision, Sampler, SamplingResult
 
-record = StaticSampler(Decision.RECORD_ONLY)
-trace.set_tracer_provider(TracerProvider(
-    # Your own sampler can take the place of ALWAYS_ON.
-    sampler=ParentBased(ALWAYS_ON, remote_parent_not_sampled=record, local_parent_not_sampled=record)
-))
+
+class RecordForModa(Sampler):
+    """Samples what your sampler samples, and records the rest for Moda."""
+
+    def __init__(self, sampler):
+        self.sampler = sampler
+
+    def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
+        result = self.sampler.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
+        if result.decision is Decision.DROP:
+            return SamplingResult(Decision.RECORD_ONLY, attributes, result.trace_state)
+        return result
+
+    def get_description(self):
+        return f"RecordForModa({self.sampler.get_description()})"
+
+
+# DEFAULT_ON is what TracerProvider uses without a sampler. Put your own there if you have one.
+trace.set_tracer_provider(TracerProvider(sampler=RecordForModa(DEFAULT_ON)))
 moda.init("YOUR_MODA_API_KEY")
 ```
 
-OpenTelemetry's batch and simple processors skip such spans, so your own backend gets what it got
-before. A span processor you wrote yourself receives them too: check `span.context.trace_flags.sampled`.
+Moda then also gets the other spans of requests you don't sample. OpenTelemetry's batch and simple
+processors skip those, so your own backend gets what it got before. Another span processor may not:
+Sentry's `SentrySpanProcessor` does not check `span.context.trace_flags.sampled`, for example.
 
-A `sampler` or `processor` that you pass to `moda.init` is used as it is, and a rate in
-`OTEL_TRACES_SAMPLER` still counts.
+What you pass to `moda.init` is used as it is: a `sampler` decides alone, and a `processor` of your
+own gets sampled spans only. A rate in `OTEL_TRACES_SAMPLER` still counts.
 
 ## Experiments
 

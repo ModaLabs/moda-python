@@ -11,18 +11,21 @@ import sys
 import threading
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from opentelemetry.instrumentation.anthropic.recorded_call import recorded_call
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, DEFAULT_ON, Decision, ParentBased, TraceIdRatioBased
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
 
 from traceloop.sdk.tracing.native_spans import NATIVE_SCOPE, NATIVE_SPAN_NAME
-from traceloop.sdk.tracing.sampling import RecordUnsampled
+from traceloop.sdk.tracing import sampling
+from traceloop.sdk.tracing.sampling import ModaTracerProvider, RecordUnsampled, reporting_left_out_calls
 from traceloop.sdk.tracing.tracing import get_default_span_processor
 
 CHUNKS = [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}, "finish_reason": None},
@@ -40,7 +43,6 @@ from opentelemetry import propagate, trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import ALWAYS_ON, Decision, ParentBased, StaticSampler
 BASE, FRAMEWORK, OWNER, KINDS = sys.argv[1], sys.argv[2], sys.argv[3], ("sync", "async", "stream")
 if FRAMEWORK == "fastapi":
     try: found = tuple(map(int, version("fastapi").split(".")[:2]))
@@ -50,9 +52,7 @@ own = InMemorySpanExporter()
 if OWNER == "app":
     trace.set_tracer_provider(TracerProvider())
 if OWNER == "readme":
-    record = StaticSampler(Decision.RECORD_ONLY)
-    trace.set_tracer_provider(TracerProvider(
-        sampler=ParentBased(ALWAYS_ON, remote_parent_not_sampled=record, local_parent_not_sampled=record)))
+    exec(open(sys.argv[4]).read())
 moda.init("test-key", endpoint=BASE + "/v1/traces")
 trace.get_tracer_provider().add_span_processor(SimpleSpanProcessor(own))
 sync, client = openai.OpenAI(api_key="x", base_url=BASE), openai.AsyncOpenAI(api_key="x", base_url=BASE)
@@ -92,7 +92,7 @@ print("OWN", json.dumps({"sent on": sent_on, "traces": traces}))
 
 
 @pytest.fixture
-def run_app():
+def run_app(tmp_path):
     exports = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -124,13 +124,18 @@ def run_app():
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def run(framework, owner, **env):
+        # The example of the README, up to its call of `moda.init`.
+        readme = (Path(__file__).parents[1] / "README.md").read_text()
+        example = next(block for block in readme.split("```python\n") if "class RecordForModa" in block)
+        (tmp_path / "example.py").write_text(example.split("moda.init(")[0])
         ours = ("MODA_", "TRACELOOP_", "OTEL_")
         clean = {key: value for key, value in os.environ.items() if not key.startswith(ours)}
         other = os.getenv("MODA_TEST_PYTHON")
         # Without `-I`, `-c` imports Moda from the working directory, and not the wheel installed there.
         python = [other, "-I"] if other else [sys.executable]
         result = subprocess.run(
-            [*python, "-c", APP, f"http://127.0.0.1:{server.server_port}", framework, owner],
+            [*python, "-c", APP, f"http://127.0.0.1:{server.server_port}", framework, owner,
+             str(tmp_path / "example.py")],
             env={**clean, "TRACELOOP_METRICS_ENABLED": "false", **env}, capture_output=True, text=True, timeout=60)
         if result.returncode == 77:
             pytest.skip("this FastAPI makes no spans")
@@ -213,3 +218,49 @@ def test_a_call_that_is_not_sampled_is_sent_once_and_its_span_is_not_changed():
     assert [span.name for span in moda.get_finished_spans()] == ["anthropic.chat"]
     assert moda.get_finished_spans()[0].context.trace_flags.sampled
     assert [span.context.trace_flags for span in seen] == [0] and call.get_span_context().trace_flags == 0
+
+
+def test_a_processor_of_the_app_gets_only_what_is_sampled():
+    class Naive(SpanProcessor):
+        """Does not look at the sampled flag, like Sentry's."""
+
+        def __init__(self):
+            self.started, self.ended = [], []
+
+        def on_start(self, span, parent_context=None):
+            self.started.append(span.name)
+
+        def on_end(self, span):
+            self.ended.append(span.name)
+
+    provider, naive, moda = ModaTracerProvider(Resource({})), Naive(), InMemorySpanExporter()
+    provider.add_span_processor(naive)
+    provider.add_span_processor(get_default_span_processor(True, exporter=moda))
+    for flags in (0, 1):
+        provider.get_tracer("app").start_span(f"span {flags}", context=parent(flags)).end()
+    assert naive.started == naive.ended == ["span 1"]
+    assert [span.name for span in moda.get_finished_spans()] == ["span 0", "span 1"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_the_app_gets_its_sampler_back(monkeypatch, caplog, wrapped):
+    monkeypatch.setattr(sampling, "_warned", False)
+    provider = TracerProvider(sampler=DEFAULT_ON)
+    with reporting_left_out_calls(SimpleNamespace(provider=provider) if wrapped else provider):
+        tracer = provider.get_tracer("instrumentation")
+    assert provider.sampler is DEFAULT_ON
+    for flags in (1, 0, 0):
+        assert tracer.start_span("call", context=parent(flags)).is_recording() == bool(flags)
+    assert [record.message[:len(WARNING)] for record in caplog.records] == [WARNING]
+
+
+def test_a_provider_that_keeps_its_sampler_does_not_stop_moda():
+    class Fixed(TracerProvider):
+        sampler = property(lambda self: DEFAULT_ON, lambda self, value: self.refuse(value))
+
+        def refuse(self, value):
+            if isinstance(value, sampling._Reporting):
+                raise AttributeError("sampler")
+
+    with reporting_left_out_calls(Fixed()) as entered:
+        assert entered is None

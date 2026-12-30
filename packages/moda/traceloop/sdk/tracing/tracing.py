@@ -41,7 +41,7 @@ from traceloop.sdk.tracing.capture import (
 )
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
-from traceloop.sdk.tracing.sampling import RecordUnsampled, as_sampled, reporting_left_out_calls
+from traceloop.sdk.tracing.sampling import ModaTracerProvider, as_sampled, reporting_left_out_calls
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
 from typing import AbstractSet, Callable, Dict, List, Optional, Set, Union
@@ -471,8 +471,7 @@ def init_tracer_provider(
         if sampler is not None:
             provider = TracerProvider(resource=resource, sampler=sampler)
         else:
-            provider = TracerProvider(resource=resource)
-            provider.sampler = RecordUnsampled(provider.sampler)
+            provider = ModaTracerProvider(resource)
         trace.set_tracer_provider(provider)
     elif not hasattr(default_provider, "add_span_processor"):
         logging.error(

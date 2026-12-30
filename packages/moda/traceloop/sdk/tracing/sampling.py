@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Optional, Sequence
 
 from opentelemetry.context import Context
-from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.trace import (
     INVALID_SPAN,
@@ -63,6 +64,44 @@ class RecordUnsampled(Sampler):
         return f"RecordUnsampled{{{self._sampler.get_description()}}}"
 
 
+class _SampledOnly(SpanProcessor):
+    """Keeps spans without the sampled flag from a processor of the app, which may not look at the flag."""
+
+    def __init__(self, processor: SpanProcessor) -> None:
+        self._processor = processor
+
+    def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
+        if span.get_span_context().trace_flags.sampled:
+            self._processor.on_start(span, parent_context)
+
+    def _on_ending(self, span: Span) -> None:  # private in OpenTelemetry, which calls it on every processor
+        on_ending = getattr(self._processor, "_on_ending", None)
+        if on_ending and span.get_span_context().trace_flags.sampled:
+            on_ending(span)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        if span.context and span.context.trace_flags.sampled:
+            self._processor.on_end(span)
+
+    def shutdown(self) -> None:
+        self._processor.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._processor.force_flush(timeout_millis)
+
+
+class ModaTracerProvider(TracerProvider):
+    """The provider that Moda makes when the app has none. Only Moda's own processors get what is not sampled."""
+
+    def __init__(self, resource: Resource) -> None:
+        super().__init__(resource=resource)
+        self.sampler = RecordUnsampled(self.sampler)
+
+    def add_span_processor(self, span_processor: SpanProcessor) -> None:
+        is_moda = getattr(span_processor, "_traceloop_processor", False)
+        super().add_span_processor(span_processor if is_moda else _SampledOnly(span_processor))
+
+
 def as_sampled(span: ReadableSpan) -> ReadableSpan:
     """`span`, or a sampled copy: OpenTelemetry's processors skip a span that is recorded but not sampled."""
     context = span.context
@@ -113,11 +152,17 @@ def reporting_left_out_calls(provider: Any) -> Iterator[None]:
     A span that is left out reaches no processor, so only its tracer can tell. A tracer keeps the sampler that the
     provider has when it is made, and the provider gets its own back right after.
     """
+    if not hasattr(provider, "sampler"):
+        provider = getattr(provider, "provider", None)  # Logfire puts its own in front of OpenTelemetry's
     sampler = getattr(provider, "sampler", None)
     if not isinstance(sampler, Sampler) or isinstance(sampler, RecordUnsampled):
         yield
         return
-    provider.sampler = _Reporting(sampler)
+    try:
+        provider.sampler = _Reporting(sampler)
+    except Exception:  # without a warning, everything else still works
+        yield
+        return
     try:
         yield
     finally:
