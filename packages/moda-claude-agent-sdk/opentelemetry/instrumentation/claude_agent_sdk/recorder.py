@@ -563,11 +563,11 @@ class Recorder:
             reply.blocks.append({"type": "text", "text": reply.text})
         self._write(reply, failure or (reply.error and (str(reply.error), "")), extra or {}, last)
 
-    def _write(self, reply: _Reply, failure, extra: dict, last: bool, with_usage: bool = True) -> None:
+    def _write(self, reply: _Reply, failure, extra: dict, last: bool) -> None:
         # Counted now, in the order of the replies, even if the span has to wait.
         usage = {}
         # Moda would show a span without any message as a tool call.
-        if reply.place.lane is None and with_usage and (reply.blocks or reply.prompts or failure):
+        if reply.place.lane is None and (reply.blocks or reply.prompts or failure):
             usage = self._take_usage(last or reply.usage_is_final)
 
         def write():
