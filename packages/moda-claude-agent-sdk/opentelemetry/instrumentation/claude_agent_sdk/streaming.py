@@ -2,6 +2,7 @@
 
 import logging
 
+from opentelemetry.instrumentation.claude_agent_sdk.utils import should_send_content
 from opentelemetry.trace import Span
 from opentelemetry.trace.status import Status, StatusCode
 
@@ -243,7 +244,9 @@ class WrappedAgentStream:
             # Final defensive flush when streams end without an explicit message_stop.
             self._flush_stream_text_buffer()
             if error:
-                self._span.set_status(Status(StatusCode.ERROR, str(error)))
+                # The message of an exception can repeat the prompt or the CLI's output.
+                description = str(error) if should_send_content() else None
+                self._span.set_status(Status(StatusCode.ERROR, description))
                 _set_span_attribute(self._span, "error.type", type(error).__name__)
             else:
                 self._span.set_status(Status(StatusCode.OK))
@@ -258,7 +261,7 @@ class WrappedAgentStream:
             _set_span_attribute(
                 self._span, "llm.usage.total_tokens", self._input_tokens + self._output_tokens
             )
-            if self._completion_entries:
+            if self._completion_entries and should_send_content():
                 # Emit indexed OpenLLMetry-style completions for multi-turn agent runs.
                 for index, (_, _, completion_text) in enumerate(self._completion_entries):
                     _set_span_attribute(self._span, f"llm.completions.{index}.role", "assistant")

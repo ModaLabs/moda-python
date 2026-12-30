@@ -13,6 +13,7 @@ from opentelemetry.instrumentation.claude_agent_sdk.streaming import (
     WrappedAgentStream,
     _set_span_attribute,
 )
+from opentelemetry.instrumentation.claude_agent_sdk.utils import should_send_content
 from opentelemetry.instrumentation.claude_agent_sdk.version import __version__
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.instrumentation.utils import unwrap
@@ -147,7 +148,7 @@ def _wrap_receive_response(tracer):
 
         # Capture the prompt if stored by query() wrapper
         prompt = getattr(instance, "_moda_last_prompt", None)
-        if prompt:
+        if prompt and should_send_content():
             prompt_text = str(prompt)
             _set_span_attribute(span, "gen_ai.prompt", prompt_text[:1000])
             # Emit OpenLLMetry-style prompt fields so Moda ingest parser can extract conversation rows.

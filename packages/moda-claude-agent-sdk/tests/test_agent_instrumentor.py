@@ -330,6 +330,27 @@ async def test_prompt_captured_from_query(instrumentor, span_exporter):
     assert span.attributes.get("llm.prompts.0.content") == "Explain quantum computing"
 
 
+async def test_no_text_is_sent_when_content_is_off(instrumentor, span_exporter, monkeypatch):
+    """TRACELOOP_TRACE_CONTENT=false holds back the prompt, the reply and the error message."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    client = _make_client([
+        StreamEvent("message_start", input_tokens=10),
+        AssistantMessage(text_blocks=1),
+        ErrorSentinel(ConnectionError("failed on SECRET")),
+    ])
+    client._messages[1].content[0].text = "SECRET reply"
+
+    await client.query("SECRET prompt")
+    with pytest.raises(ConnectionError):
+        async for _ in client.receive_response():
+            pass
+
+    span = span_exporter.get_finished_spans()[0]
+    assert "SECRET" not in span.to_json()
+    assert span.attributes.get("error.type") == "ConnectionError"
+    assert span.attributes.get("gen_ai.usage.input_tokens") == 10
+
+
 async def test_dict_style_stream_events(instrumentor, span_exporter):
     """Events can be dicts (not objects) depending on SDK version. Tokens must still be captured."""
 
