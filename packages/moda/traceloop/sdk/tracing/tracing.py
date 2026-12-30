@@ -440,18 +440,17 @@ def get_default_span_processor(
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
-    def finish_editing(span: ReadableSpan) -> None:
+    export = processor.on_end
+
+    def on_end(span: ReadableSpan) -> None:
         if before_end:
             before_end(span)
         settle(span)
+        export(span)
 
     native_duplicates = NativeDuplicates()
     processor.on_start = native_duplicates.watch(on_start)
-    export = processor.on_end
-    processor.on_end = native_duplicates.skip(export, finish_editing)
-    # Spans that wait for a framework's span to end are finished, so these send them too.
-    processor.force_flush = native_duplicates.release_before(processor.force_flush, export)
-    processor.shutdown = native_duplicates.release_before(processor.shutdown, export, is_last=True)
+    processor.on_end = native_duplicates.skip(on_end)
     add_context_ids(processor, settles=True)
     return processor
 

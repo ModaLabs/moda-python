@@ -27,11 +27,10 @@ from opentelemetry.context import Context, attach, detach, get_current, get_valu
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.semconv_ai import SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
 from traceloop.sdk.decorators import agent as moda_agent
 from traceloop.sdk.tracing.context_ids import add_context_ids
 from traceloop.sdk.tracing.langchain_context import restore_context_after_runs
-from traceloop.sdk.tracing.native_spans import RECORDED_CALL_KEY
+from traceloop.sdk.tracing.native_spans import RECORDED_CALL_KEY, SENDS_ONE_REQUEST
 from traceloop.sdk.tracing.tracing import get_default_span_processor
 
 USERS = ("alice", "bob", "carol")
@@ -440,8 +439,7 @@ class FakeModel(BaseChatModel):
     """Calls the weather tool once if it has tools. Can trace its request as Anthropic's SDK does."""
 
     tools: List[Any] = []
-    native: List[str] = []  # the response ID of each request it sends
-    returns: Optional[str] = None  # the response ID it reports
+    native: int = 0  # how many requests it sends
     fails: bool = False
 
     @property
@@ -452,9 +450,10 @@ class FakeModel(BaseChatModel):
         return self.model_copy(update={"tools": list(tools)})
 
     def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        for response_id in self.native:
+        for _ in range(self.native):
             with trace.get_tracer("com.anthropic.sdk.python").start_as_current_span("anthropic.messages.create") as s:
-                s.set_attributes({"gen_ai.response.id": response_id, "gen_ai.usage.input_tokens": 11})
+                s.set_attributes({"gen_ai.usage.input_tokens": 11, "gen_ai.usage.reasoning.output_tokens": 3,
+                                  "gen_ai.usage.cache_write.input_tokens": 5})
                 record("POST", {"http.method": "POST"})
         if self.fails:
             raise RuntimeError("busy")
@@ -463,8 +462,7 @@ class FakeModel(BaseChatModel):
         if self.tools and messages[-1].type != "tool":
             calls = [{"name": "weather", "args": {"city": "Oslo"}, "id": "call_1"}]
         message = AIMessage(content="answer", tool_calls=calls, usage_metadata=usage)
-        output = {"id": self.returns} if self.returns else None
-        return ChatResult(generations=[ChatGeneration(message=message)], llm_output=output)
+        return ChatResult(generations=[ChatGeneration(message=message)])
 
     def _combine_llm_outputs(self, llm_outputs: Any) -> Any:
         return {}
@@ -610,123 +608,62 @@ def test_langchain_batch_keeps_the_ids(exporter):
     assert [ids(s) for s in model_spans(exporter)] == [("conv-alice", "alice")] * 4
 
 
-@pytest.mark.parametrize("returns", [None, "msg_1"])
-def test_a_native_span_inside_a_langchain_call_is_not_sent(exporter, returns):
-    FakeModel(native=["msg_1"], returns=returns).invoke("hi")
+class ChatAnthropic(FakeModel):
+    """LangChain's own class for Anthropic, which sends one request per call."""
+
+
+NATIVE = "anthropic.messages.create"
+
+
+def usage(span: Any) -> Dict[str, int]:
+    return {k[len("gen_ai.usage."):]: v for k, v in span.attributes.items() if k.startswith("gen_ai.usage.")}
+
+
+@pytest.mark.parametrize("name", [None, "support bot"])
+def test_anthropics_span_inside_langchains_own_model_is_not_sent(exporter, name):
+    ChatAnthropic(native=1, name=name).invoke("hi")
     post, call = exporter.get_finished_spans()
-    assert (post.name, call.name) == ("POST", "FakeModel.chat")
+    assert (post.name, call.name) == ("POST", f"{name or 'ChatAnthropic'}.chat")
     assert post.parent.span_id == call.context.span_id
+    # LangChain records the first three. The others only Anthropic's span has.
+    assert usage(call) == {"input_tokens": 11, "output_tokens": 7, "cache_read_input_tokens": 0,
+                           "reasoning.output_tokens": 3, "cache_creation.input_tokens": 5}
 
 
-@pytest.mark.parametrize("returns, sent", [("msg_2", ["msg_1"]), (None, ["msg_1", "msg_2"])])
-def test_other_requests_of_a_langchain_model_are_sent(exporter, returns, sent):
-    """A custom model can draft with one request and answer with another. LangChain records only what it returns."""
-    become("alice")
-    FakeModel(native=["msg_1", "msg_2"], returns=returns).invoke("hi")
-    spans = exporter.get_finished_spans()
-    native = [s for s in spans if s.name == "anthropic.messages.create"]
-    assert [s.attributes["gen_ai.response.id"] for s in native] == sent
-    assert {ids(s) for s in native} == {("conv-alice", "alice")}
-    exported = {s.context.span_id for s in spans}
-    assert all(s.parent.span_id in exported for s in spans if s.name == "POST")
-
-
-def test_a_response_that_a_failed_langchain_call_got_is_sent(exporter):
+def test_a_response_that_a_failed_langchain_call_got_is_counted(exporter):
     with pytest.raises(RuntimeError):
-        FakeModel(native=["msg_1"], fails=True).invoke("hi")
-    spans = {s.name: s for s in exporter.get_finished_spans()}
-    assert set(spans) == {"POST", "anthropic.messages.create", "FakeModel.chat"}
-    assert spans["POST"].parent.span_id == spans["anthropic.messages.create"].context.span_id
+        ChatAnthropic(native=1, fails=True).invoke("hi")
+    call = exporter.get_finished_spans()[-1]
+    assert (call.name, call.status.status_code.name) == ("ChatAnthropic.chat", "ERROR")
+    assert usage(call)["input_tokens"] == 11
 
 
-@pytest.mark.parametrize("action", ["force_flush", "shutdown"])
-def test_a_flush_sends_the_native_spans_that_wait(action):
-    """The framework's span may never end. If it does, the tokens still count once."""
+@pytest.mark.parametrize("native, fails", [(2, False), (1, False), (1, True)])
+def test_requests_of_a_custom_model_are_all_sent(exporter, native, fails):
+    """It can draft with one request and answer with another, or answer from a cache when a request fails."""
+    become("alice")
+    try:
+        FakeModel(native=native, fails=fails).invoke("hi")
+    except RuntimeError:
+        pass
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["POST", NATIVE] * native + ["FakeModel.chat"]
+    assert {ids(s) for s in spans if s.name == NATIVE} == {("conv-alice", "alice")}
+
+
+@pytest.mark.parametrize("counted, sent", [(True, ["model"]), (False, ["model", NATIVE])])
+def test_a_request_that_ends_after_langchains_span_is_sent_unless_it_is_counted(counted, sent):
+    """A stream the app stopped reading."""
     exporter = InMemorySpanExporter()
-    exporter.shutdown = lambda: None  # so that it can still be read
-    provider = TracerProvider()
-    provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=exporter))
-    usage = {"gen_ai.response.id": "msg_1", "gen_ai.usage.input_tokens": 11}
-    tracer = provider.get_tracer("com.anthropic.sdk.python")
-    with tracer.start_as_current_span("model", attributes=CHAT) as model:
-        token = attach(set_value(SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY, True))
-        with tracer.start_as_current_span("anthropic.messages.create", attributes=usage):
-            tracer.start_span("POST").end()
-            provider.force_flush()
-            assert exporter.get_finished_spans() == ()  # its parent may still turn out to be a duplicate
-        getattr(provider, action)()
-        assert [s.name for s in exporter.get_finished_spans()] == ["POST", "anthropic.messages.create"]
-        detach(token)
-        model.set_attributes({**usage, "gen_ai.completion.0.content": "answer"})
-    if action == "force_flush":
-        last = exporter.get_finished_spans()[-1]
-        assert dict(last.attributes) == {
-            **CHAT, "gen_ai.response.id": "msg_1", "gen_ai.completion.0.content": "answer"}
-        assert len(exporter.get_finished_spans()) == 3
-
-
-@pytest.fixture
-def anthropic_in_a_framework():
-    """Starts a framework's model span and the native span inside it."""
-    exporter = InMemorySpanExporter()
-    exporter.shutdown = lambda: None  # so that it can still be read
     provider = TracerProvider()
     provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=exporter))
     tracer = provider.get_tracer("com.anthropic.sdk.python")
-    with tracer.start_as_current_span("model", attributes=CHAT, end_on_exit=False) as model:
-        token = attach(set_value(SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY, True))
-        native = tracer.start_span("anthropic.messages.create")
-        detach(token)
-    return provider, exporter, model, native
-
-
-def counts(exporter: Any) -> Dict[str, Dict[str, int]]:
-    return {s.name: {k: v for k, v in s.attributes.items() if "usage" in k} for s in exporter.get_finished_spans()}
-
-
-NATIVE_USAGE = {"gen_ai.usage.input_tokens": 11, "gen_ai.usage.reasoning.output_tokens": 3}
-
-
-@pytest.mark.parametrize("order, expected", [
-    ("native first", {"model": {
-        "llm.usage.prompt_tokens": 11, "gen_ai.usage.output_tokens": 7, "llm.usage.total_tokens": 18,
-        "gen_ai.usage.reasoning.output_tokens": 3}}),
-    ("flushed", {"anthropic.messages.create": NATIVE_USAGE, "model": {"gen_ai.usage.output_tokens": 7}}),
-    ("native last", {
-        "model": {"llm.usage.prompt_tokens": 11, "gen_ai.usage.output_tokens": 7, "llm.usage.total_tokens": 18},
-        "anthropic.messages.create": {"gen_ai.usage.reasoning.output_tokens": 3}}),
-])
-def test_every_token_count_is_sent_once(anthropic_in_a_framework, order, expected):
-    provider, exporter, model, native = anthropic_in_a_framework
-    native.set_attributes({"gen_ai.response.id": "msg_1", **NATIVE_USAGE})
-    model.set_attributes({"gen_ai.response.id": "msg_1", "llm.usage.prompt_tokens": 11,
-                          "gen_ai.usage.output_tokens": 7, "llm.usage.total_tokens": 18})
-    if order == "native last":
-        model.end()
-        native.end()
-    else:
-        native.end()
-        if order == "flushed":
-            provider.force_flush()
-        model.end()
-    assert counts(exporter) == expected
-
-
-def test_a_native_span_that_ends_last_and_adds_nothing_is_not_sent(anthropic_in_a_framework):
-    _, exporter, model, native = anthropic_in_a_framework
-    for span in (model, native):
-        span.set_attributes({"gen_ai.response.id": "msg_1", "gen_ai.usage.input_tokens": 11})
-        span.end()
-    assert list(counts(exporter)) == ["model"]
-
-
-def test_a_shutdown_sends_what_ended_inside_a_request_that_still_runs(anthropic_in_a_framework):
-    provider, exporter, _, native = anthropic_in_a_framework
-    with trace.use_span(native):
-        provider.get_tracer("http").start_span("POST").end()
-    provider.shutdown()
-    (post,) = exporter.get_finished_spans()
-    assert (post.name, post.parent.span_id) == ("POST", native.get_span_context().span_id)
+    tokens = {"gen_ai.usage.input_tokens": 11}
+    with tracer.start_as_current_span("model", attributes={**CHAT, **(tokens if counted else {})}) as model:
+        SENDS_ONE_REQUEST.add(model)
+        native = tracer.start_span(NATIVE, attributes=tokens)
+    native.end()
+    assert [s.name for s in exporter.get_finished_spans()] == sent
 
 
 def test_what_a_callback_redacts_inside_a_native_span_stays_redacted():

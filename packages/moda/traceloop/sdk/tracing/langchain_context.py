@@ -13,7 +13,10 @@ from opentelemetry.context import _RUNTIME_CONTEXT, Context, attach, get_current
 from opentelemetry.trace import Span, get_current_span
 from wrapt import wrap_function_wrapper
 
+from traceloop.sdk.tracing.native_spans import SENDS_ONE_REQUEST
+
 _PATCHED = "_moda_restores_context"
+_ANTHROPIC_MODELS = ("ChatAnthropic", "AnthropicLLM")
 _ASYNC_ENDS = [
     ("langchain_core.language_models.chat_models", "BaseChatModel.agenerate"),
     ("langchain_core.language_models.llms", "BaseLLM.agenerate"),
@@ -69,6 +72,13 @@ def restore_context_after_runs() -> None:
         # Runs that started together end in the same order, so the one this started in can be over too.
         leave_finished_runs()
 
+    def creating_model_span(create: Callable[..., Span], _: Any, args: Any, kwargs: Any) -> Span:
+        span = create(*args, **kwargs)
+        # The class, because the span has the name the app gave the model. A subclass can do anything.
+        if ((kwargs.get("serialized") or {}).get("id") or [""])[-1] in _ANTHROPIC_MODELS:
+            SENDS_ONE_REQUEST.add(span)
+        return span
+
     async def finishing(method: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
         try:
             return await method(*args, **kwargs)
@@ -81,6 +91,8 @@ def restore_context_after_runs() -> None:
 
     Handler._create_span = creating
     Handler._end_span = ending
+    if hasattr(Handler, "_create_llm_span"):
+        wrap_function_wrapper(Handler, "_create_llm_span", creating_model_span)
     # What the task that started an async run awaits last. Models end their runs in tasks that `agenerate` gathers.
     for module, method in _ASYNC_ENDS:
         try:

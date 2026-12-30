@@ -141,7 +141,7 @@ def _apply_edits(span: ReadableSpan, stamp: _Stamp) -> None:
 def _limit(span: ReadableSpan, stamp: _Stamp) -> None:
     attributes: Any = span._attributes or {}
     limit = getattr(stamp.original._attributes, "maxlen", None)
-    if limit is None or len(attributes) <= limit:
+    if limit is None:
         return
     bounded = BoundedAttributes(maxlen=limit, immutable=False)
     bounded.dropped = getattr(attributes, "dropped", 0)
