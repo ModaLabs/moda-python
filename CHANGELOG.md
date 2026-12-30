@@ -8,6 +8,8 @@
 - A provider's library without its optional instrumentation package is no longer
   logged as an error, as SageMaker was in every app with `boto3`. It is a debug
   message of the `traceloop.sdk.tracing.tracing` logger.
+- **A sync OpenAI or Anthropic client called in an `async` function keeps the user and conversation you set.**
+  The call was recorded without the user, and with a conversation ID computed from its messages.
 - Haystack, Weaviate, Aleph Alpha and watsonx are turned on when an instrumentation
   package that supports your version of the library is installed. Moda looked for
   these libraries under the wrong package names, so it never turned them on.
