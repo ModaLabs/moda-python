@@ -76,7 +76,7 @@ def restore_context_after_runs() -> None:
         span = create(*args, **kwargs)
         # The class, because the span has the name the app gave the model. A subclass can do anything.
         if ((kwargs.get("serialized") or {}).get("id") or [""])[-1] in _ANTHROPIC_MODELS:
-            SENDS_ONE_REQUEST.add(span)
+            SENDS_ONE_REQUEST[span] = None  # not sent yet
         return span
 
     async def finishing(method: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:

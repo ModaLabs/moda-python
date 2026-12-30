@@ -22,7 +22,8 @@ NATIVE_SPAN_NAME = "anthropic.messages.create"
 RECORDED_CALL_KEY = "moda_recorded_model_call"
 # LangChain's spans of the models that send exactly one request per call (langchain_context.py). A custom model can
 # send several, or answer from somewhere else, so its requests are not duplicates of its span.
-SENDS_ONE_REQUEST: "weakref.WeakSet[Any]" = weakref.WeakSet()
+# With the native span of that request: a later one is of another call, made while the app reads a stream.
+SENDS_ONE_REQUEST: "weakref.WeakKeyDictionary[Any, Optional[SpanContext]]" = weakref.WeakKeyDictionary()
 _USAGE = "gen_ai.usage."
 # Anthropic's name for a counter that everybody else, ingest included, calls the other one.
 _CACHE_WRITE = (_USAGE + "cache_write.input_tokens", _USAGE + "cache_creation.input_tokens")
@@ -75,6 +76,14 @@ class NativeDuplicates:
         self._started: "weakref.WeakSet[Span]" = weakref.WeakSet()
         self._placements: Dict[Tuple[int, int], _Placement] = {}
 
+    def _recorded_by_langchain(self, span: Span, parent_context: Optional[Context]) -> Optional[Span]:
+        model = get_current_span(parent_context)
+        if not _is_native_model_span(span) or model not in SENDS_ONE_REQUEST:
+            return None
+        first = SENDS_ONE_REQUEST[model] = SENDS_ONE_REQUEST[model] or span.get_span_context()
+        is_duplicate = first == span.get_span_context() and isinstance(model, Span) and model in self._started
+        return model if is_duplicate else None
+
     def _place(self, span: Span, parent_context: Optional[Context]) -> None:
         context = span.get_span_context()
         call: Any = get_value(RECORDED_CALL_KEY)
@@ -86,9 +95,7 @@ class NativeDuplicates:
             is_duplicate = call.native_span == context and call.span in self._started
         if is_duplicate:
             placement = _Placement(call.span.get_span_context(), True)
-        elif _is_native_model_span(span) and (model := get_current_span(parent_context)) in SENDS_ONE_REQUEST and (
-            isinstance(model, Span) and model in self._started
-        ):
+        elif model := self._recorded_by_langchain(span, parent_context):
             placement = _Placement(model.get_span_context(), True, model)
         elif span.parent is not None and (inside := self._placements.get(_key(span.parent))) and inside.skipped:
             placement = _Placement(inside.parent, False)

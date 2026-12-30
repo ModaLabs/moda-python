@@ -639,6 +639,15 @@ def test_anthropics_span_inside_langchains_own_model_is_not_sent(exporter, name)
                            "reasoning.output_tokens": 3, "cache_creation.input_tokens": 5}
 
 
+def test_another_anthropic_call_made_during_langchains_is_sent(exporter):
+    """Such as one the app makes while it reads a stream. LangChain's span is still current then."""
+    become("alice")
+    ChatAnthropic(native=2).invoke("hi")
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["POST", "POST", NATIVE, "ChatAnthropic.chat"]
+    assert ids(spans[2]) == ("conv-alice", "alice")
+
+
 def test_a_response_that_a_failed_langchain_call_got_is_counted(exporter):
     with pytest.raises(RuntimeError):
         ChatAnthropic(native=1, fails=True).invoke("hi")
@@ -669,7 +678,7 @@ def test_a_request_that_ends_after_langchains_span_is_sent_unless_it_is_counted(
     tracer = provider.get_tracer("com.anthropic.sdk.python")
     tokens = {"gen_ai.usage.input_tokens": 11}
     with tracer.start_as_current_span("model", attributes={**CHAT, **(tokens if counted else {})}) as model:
-        SENDS_ONE_REQUEST.add(model)
+        SENDS_ONE_REQUEST[model] = None
         native = tracer.start_span(NATIVE, attributes=tokens)
     native.end()
     assert [s.name for s in exporter.get_finished_spans()] == sent
