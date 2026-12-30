@@ -28,10 +28,11 @@
 
 ### Changed
 
-- **The Claude Agent SDK instrumentation sends a span for each model message and for each
-  message of tool results**, instead of one `claude_agent.chat` span for each
+- **The Claude Agent SDK instrumentation sends a span for each prompt, each model message and
+  each message of tool results**, instead of one `claude_agent.chat` span for each
   `receive_response()`. The tokens of a turn's spans add up to its `ResultMessage`, and
-  cached tokens are also sent separately. The
+  cached tokens are also sent separately. Each message has an ID of its own, so that Moda
+  can tell repeated ones apart. The
   [package README](packages/moda-claude-agent-sdk/README.md) describes the spans.
 - These spans have the standard `llm.request.type` attribute in place of
   `llm.request_type`, and no longer repeat the prompt in `gen_ai.prompt`.

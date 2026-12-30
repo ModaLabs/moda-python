@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import random
 import weakref
 
 import claude_agent_sdk
@@ -78,7 +79,11 @@ async def first_messages(stream, count):
 
 
 def attributes(exporter, name=None):
-    spans = [span for span in exporter.get_finished_spans() if name is None or span.name == name]
+    spans = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.name.startswith("claude_agent.") and name in (None, span.name)
+    ]
     return [dict(span.attributes) for span in sorted(spans, key=lambda span: span.attributes["moda.message_order"])]
 
 
@@ -162,7 +167,7 @@ async def test_span_attributes(instrumentor, span_exporter, cli):
     async with ClaudeSDKClient(OPTIONS) as client:
         await ask(client, "find a tent")
 
-    first, tool, last = attributes(span_exporter)
+    prompt, first, tool, last = attributes(span_exporter)
     assert [span.name for span in span_exporter.get_finished_spans()].count("claude_agent.chat") == 2
     for span in (first, last):
         assert span["gen_ai.system"] == "Anthropic"
@@ -172,8 +177,9 @@ async def test_span_attributes(instrumentor, span_exporter, cli):
     assert last["claude_agent.num_turns"] == 2
     assert last["claude_agent.tool_call_count"] == 1
     # Not a model call, so nothing that would make Moda count it as one.
-    assert not [name for name in tool if name.startswith(("gen_ai.", "llm.request", "llm.usage"))]
-    assert {span["claude_agent.session_id"] for span in (first, tool, last)} == {SESSION}
+    for span in (prompt, tool):
+        assert not [name for name in span if name.startswith(("gen_ai.", "llm.request", "llm.usage"))]
+    assert {span["claude_agent.session_id"] for span in (prompt, first, tool, last)} == {SESSION}
     if "message_id" in FIELDS:
         assert (first["gen_ai.response.id"], last["gen_ai.response.id"]) == ("msg_1a", "msg_1b")
         assert last["gen_ai.response.finish_reasons"] == ("end_turn",)
@@ -191,18 +197,114 @@ async def test_messages_have_their_own_second_and_times_that_follow_each_other(i
         await ask(client, "go")
 
     spans = sorted(span_exporter.get_finished_spans(), key=lambda span: span.attributes["moda.message_order"])
-    assert len(spans) == 9
-    assert len({span.attributes["moda.message_order"] for span in spans}) == 9
+    assert len(spans) == 10
+    assert len({span.attributes["moda.message_order"] for span in spans}) == 10
     ends = [span.end_time // 1_000_000 for span in spans]
     assert ends == sorted(set(ends))
     assert all(span.start_time <= span.end_time for span in spans)
+
+
+def tool_turn(n, answer="done"):
+    """Two calls without text, with the same output."""
+    calls = [
+        line
+        for i in range(2)
+        for line in (
+            assistant(f"msg_{n}{i}", tool_use(f"toolu_{n}{i}", command="ls")),
+            tool_result(f"toolu_{n}{i}", "same"),
+        )
+    ]
+    return [init(), *calls, assistant(f"msg_{n}", text(answer)), result(usage(1, 2, 3, 4))]
+
+
+FAILED = [init(), result(is_error=True, subtype="error_during_execution", errors=["bad"])]
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [tool_turn(1), tool_turn(2)],
+        [
+            [
+                init(),
+                assistant("msg_1", tool_use("a"), tool_use("b")),
+                tool_result("a", ""),
+                tool_result("b", ""),
+                result(),
+            ]
+        ],
+        [[init(), assistant("msg_1", text("yes")), result()], [init(), assistant("msg_2", text("yes")), result()]],
+        [FAILED, FAILED],
+        [tool_turn(1)[:3], tool_turn(2)],
+    ],
+    ids=["tools", "parallel tools", "the same answer", "errors", "unread"],
+)
+async def test_each_message_has_an_id_of_its_own(instrumentor, span_exporter, tracer_provider, cli, turns):
+    """Without one, Moda tells the messages of a trace apart by their text, and refuses to
+    process a request in which two are the same."""
+    cli.turns = turns
+    with tracer_provider.get_tracer("app").start_as_current_span("request"):
+        async with ClaudeSDKClient(OPTIONS) as client:
+            for lines in turns:
+                await client.query("the same question")
+                await first_messages(client.receive_messages(), len(lines))
+
+    spans = [dict(span.attributes) for span in span_exporter.get_finished_spans() if span.name != "request"]
+    ids = [span["moda.external_message_id"] for span in spans]
+    assert len(set(ids)) == len(ids) >= 2
+    # The ID is for everything on the span.
+    assert [sum(name.endswith(".role") for name in span) for span in spans] == [1] * len(spans)
+    assert messages(span_exporter).count(("user", "the same question")) == len(turns)
+
+
+async def test_ids_are_new_in_every_run_of_an_app_that_seeds_random(instrumentor, span_exporter, cli):
+    """OpenTelemetry's own IDs repeat then, and Moda would take one message for the other."""
+    cli.turns = [answer(1)]
+    state = random.getstate()
+    try:
+        for _ in range(2):
+            random.seed(42)
+            async with ClaudeSDKClient(OPTIONS) as client:
+                await ask(client, "x")
+    finally:
+        random.setstate(state)
+    spans = span_exporter.get_finished_spans()
+    assert len({span.context.span_id for span in spans}) == 2
+    assert len({span.attributes["moda.external_message_id"] for span in spans}) == 4
+
+
+async def test_an_id_that_the_app_has_set_is_kept(instrumentor, span_exporter, tracer_provider, cli):
+    class Named(SpanProcessor):
+        def on_start(self, span, parent_context=None):
+            span.set_attribute("moda.external_message_id", f"own-{span.name}")
+
+    tracer_provider.add_span_processor(Named())
+    cli.turns = [answer(1)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await ask(client, "x")
+    ids = [span["moda.external_message_id"] for span in attributes(span_exporter)]
+    assert ids == ["own-claude_agent.prompt", "own-claude_agent.chat"]
+
+
+@pytest.mark.parametrize("blocks", [[], [text("done")]], ids=["no reply", "a reply"])
+async def test_an_error_and_its_tokens_are_on_one_span_with_a_message(instrumentor, span_exporter, cli, blocks):
+    reply = [assistant("msg_1", *blocks)] if blocks else []
+    cli.turns = [[], [init(), *reply, result(usage(1, 2, 3, 4), is_error=True, subtype="error_max_turns")]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await client.query("one")
+        await ask(client, "two")
+    *before, last = attributes(span_exporter)
+    assert [span["llm.prompts.0.content"] for span in before] == (["one", "two"] if blocks else ["one"])
+    assert (last["error.type"], last["gen_ai.usage.output_tokens"]) == ("error_max_turns", 4)
+    assert last.get("llm.prompts.0.content") == (None if blocks else "two")
+    assert totals(span_exporter) == (6, 2, 3, 4)
 
 
 async def test_no_parent_span_is_added_and_the_apps_own_is_kept(instrumentor, span_exporter, tracer_provider, cli):
     cli.turns = [turn(1), turn(2)]
     async with ClaudeSDKClient(OPTIONS) as client:
         await ask(client, "one")
-        assert [span.parent for span in span_exporter.get_finished_spans()] == [None] * 3
+        assert [span.parent for span in span_exporter.get_finished_spans()] == [None] * 4
         span_exporter.clear()
         with tracer_provider.get_tracer("app").start_as_current_span("request") as request:
             await ask(client, "two")
@@ -243,8 +345,8 @@ async def test_early_break_keeps_what_was_seen(instrumentor, span_exporter, cli)
         await first_messages(client.receive_response(), 4)
     assert messages(span_exporter) == conversation()[:2]
     assert totals(span_exporter) == (2012, 1800, 200, 1)
-    assert len(span_exporter.get_finished_spans()) == 1
-    assert span_exporter.get_finished_spans()[0].status.status_code == StatusCode.OK
+    _, reply = span_exporter.get_finished_spans()
+    assert reply.status.status_code == StatusCode.OK
 
 
 async def test_an_early_break_is_recorded_without_a_disconnect(instrumentor, span_exporter, cli):
@@ -428,7 +530,7 @@ async def test_api_error(instrumentor, span_exporter, cli):
     cli.turns = [failing_turns()["api error"]]
     async with ClaudeSDKClient(OPTIONS) as client:
         await ask(client, "x")
-    (span,) = span_exporter.get_finished_spans()
+    *_, span = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.status.description == "SECRET api error"
     # The CLI's "<synthetic>" is not a model.
@@ -454,7 +556,7 @@ async def test_exception_reaches_the_app_and_the_span(instrumentor, span_exporte
     with pytest.raises(Exception, match="CLI died") as raised:
         async for _ in imported_before_moda_started(prompt="find a tent", options=OPTIONS):
             pass
-    (span,) = span_exporter.get_finished_spans()
+    *_, span = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert "CLI died" in span.status.description
     assert span.attributes["error.type"] == type(raised.value).__name__
@@ -466,7 +568,7 @@ async def test_cancelling_is_not_an_error(instrumentor, span_exporter, cli):
     async with ClaudeSDKClient(OPTIONS) as client:
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(ask(client, "x"), 0.05)
-    (span,) = span_exporter.get_finished_spans()
+    *_, span = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.OK
     assert [role for role, _ in messages(span_exporter)] == ["user", "assistant"]
 
@@ -614,7 +716,7 @@ async def test_an_error_before_any_reply_is_recorded(instrumentor, span_exporter
     async with ClaudeSDKClient(OPTIONS) as client:
         await ask(client, "one")
         await read(client)
-    [_, failed] = span_exporter.get_finished_spans()
+    *_, failed = span_exporter.get_finished_spans()
     assert failed.status.status_code is StatusCode.ERROR
     assert failed.status.description == "no luck"
     assert failed.attributes["error.type"] == "error_during_execution"
@@ -651,7 +753,7 @@ async def test_half_a_surrogate_pair_does_not_stop_the_export(instrumentor, span
     async with ClaudeSDKClient(OPTIONS) as client:
         await in_request(moda, ask(client, half), half, half)
     spans = span_exporter.get_finished_spans()
-    assert len(spans) == 3
+    assert len(spans) == 4
     assert spans[-1].status.description.startswith("x")
     for span in spans:
         for value in (span.status.description or "", *span.attributes.values()):
@@ -694,7 +796,7 @@ async def test_large_content_is_cut_and_stays_valid(instrumentor, span_exporter,
     sizes = [len(value.encode()) for span in spans for value in span.values() if isinstance(value, str)]
     assert 100_000 < max(sizes) < 501_000
     assert sum(sizes) < 4_000_000
-    [call] = json.loads(spans[0]["llm.completions.0.content"])
+    [call] = json.loads(spans[1]["llm.completions.0.content"])
     assert (call["type"], call["id"]) == ("tool_use", "toolu_1")
     assert "left out" in call["input"]["command"]
     stored = json.loads(attributes(span_exporter, "claude_agent.tool_result")[0]["llm.prompts.0.content"])
@@ -702,29 +804,8 @@ async def test_large_content_is_cut_and_stays_valid(instrumentor, span_exporter,
     assert spans[-1]["llm.completions.0.content"] == "ANSWER"
 
 
-async def test_queued_prompts_have_one_limit_together(instrumentor, span_exporter, cli):
-    prompts = ["short", *("x" * 900_000 for _ in range(6)), [text("y" * 900_000), text("z")]]
-
-    async def stream():
-        for prompt in prompts:
-            yield user(prompt)
-
-    cli.turns = [[], [], [], [], [], [], [], answer(1)]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await ask(client, stream())
-    [span] = attributes(span_exporter)
-    sent = [span[f"llm.prompts.{i}.content"] for i in range(len(prompts))]
-    assert 350_000 < sum(len(prompt.encode()) for prompt in sent) < 501_000
-    assert sent[0] == "short"
-    assert "left out" in sent[1]
-    assert json.loads(sent[-1])[1] == text("z")
-
-
 @pytest.mark.parametrize("answered", [True, False])
-async def test_many_queued_prompts_leave_room_for_the_other_attributes(
-    instrumentor, span_exporter, cli, moda, answered
-):
-    """OpenTelemetry keeps 128 attributes of a span, and drops the first ones."""
+async def test_queued_prompts_keep_their_order(instrumentor, span_exporter, cli, moda, answered):
     prompts = [f"prompt {n}" for n in range(70)]
 
     async def queue(client):
@@ -736,12 +817,9 @@ async def test_many_queued_prompts_leave_room_for_the_other_attributes(
     cli.turns = [*[[]] * 69, answer(1)]
     async with ClaudeSDKClient(OPTIONS) as client:
         await in_request(moda, queue(client), "conv", "ada")
-    spans = attributes(span_exporter)
     assert ids(span_exporter) == {("conv", "ada")}
-    assert max(map(len, spans)) < 100
-    sent = [span[f"llm.prompts.{n}.content"] for span in spans for n in range(70) if f"llm.prompts.{n}.role" in span]
-    assert sent == prompts
-    assert ("ANSWER_1" in str(spans[-1])) == answered
+    expected = [("user", prompt) for prompt in prompts]
+    assert messages(span_exporter) == [*expected, *([("assistant", "ANSWER_1")] if answered else [])]
 
 
 async def test_text_the_cli_repeats_or_adds_is_not_a_prompt(instrumentor, span_exporter, cli):
@@ -826,13 +904,15 @@ async def test_subagent(instrumentor, span_exporter, cli):
         await ask(client, "x")
 
     spans = attributes(span_exporter)
+    prompt, *spans = spans
+    assert prompt["llm.prompts.0.content"] == "x"
     assert [(s.get("gen_ai.agent.name"), s.get("claude_agent.parent_tool_use_id")) for s in spans] == [
         (None, None),
         *[("reviewer", "toolu_agent")] * 3,
         (None, None),
         (None, None),
     ]
-    assert len({span["moda.conversation_id"] for span in spans}) == 1
+    assert len({span["moda.conversation_id"] for span in [prompt, *spans]}) == 1
     # Its prompt is in the call that started it.
     assert [role for role, _ in messages(span_exporter)].count("user") == 1
     assert [span.get("gen_ai.request.model") for span in spans[1:4]] == ["haiku", None, "haiku"]
@@ -891,14 +971,14 @@ async def test_concurrent_sessions_are_kept_apart(instrumentor, span_exporter, c
     assert ids(span_exporter) == set(names)
     for name in names:
         own = [span for span in attributes(span_exporter) if span["moda.conversation_id"] == name[0]]
-        assert len(own) == 6
+        assert len(own) == 8
         assert {span["moda.user_id"] for span in own} == {name[1]}
 
 
 async def test_concurrent_sessions_in_one_conversation_have_their_own_seconds(instrumentor, span_exporter, cli, moda):
     cli.turns = [turn()]
     await in_request(moda, asyncio.gather(*(with_query_function("x") for _ in range(4))), "conv", "ada")
-    assert len({span["moda.message_order"] for span in attributes(span_exporter)}) == 12
+    assert len({span["moda.message_order"] for span in attributes(span_exporter)}) == 16
 
 
 def by_sender(exporter):
@@ -1169,7 +1249,7 @@ async def test_a_subagent_belongs_to_the_turn_that_started_it(instrumentor, span
         await send(moda, client, BOB, "bob")
         await read(client)
     assert ids(span_exporter) == {BOB}
-    assert len(attributes(span_exporter)) == 5
+    assert len(attributes(span_exporter)) == 6
 
 
 @pytest.mark.parametrize("uuids", [False, pytest.param(True, marks=needs_uuids)], ids=["", "with a uuid"])
@@ -1368,8 +1448,8 @@ async def test_experiment_decisions_and_prompt_version(instrumentor, span_export
         first = attributes(span_exporter)
         span_exporter.clear()
         await in_request(moda, ask(client, "two"), "other", "ada")
-    assert [json.loads(span["moda.exposures"]) for span in first] == [[exposure]] * 3
-    assert [span.get("moda.prompt_version_id") for span in first] == ["pv_1", None, "pv_1"]
+    assert [json.loads(span["moda.exposures"]) for span in first] == [[exposure]] * 4
+    assert [span.get("moda.prompt_version_id") for span in first] == [None, "pv_1", None, "pv_1"]
     # Decisions made for one conversation say nothing about another.
     assert not {"moda.exposures", "moda.prompt_key"} & {name for span in attributes(span_exporter) for name in span}
 

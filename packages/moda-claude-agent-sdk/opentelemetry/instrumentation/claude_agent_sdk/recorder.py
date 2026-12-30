@@ -4,9 +4,13 @@ The SDK runs Claude Code as a subprocess, so nothing but its messages shows what
 the model did. A `Recorder` is given every prompt the app sends and every message
 the app reads, and writes:
 
-- `claude_agent.chat`, one per model message: the prompts it answers, its text,
-  thinking and tool calls, its model and its tokens;
+- `claude_agent.prompt`, one per prompt;
+- `claude_agent.chat`, one per model message: its text, thinking and tool calls, its
+  model and its tokens;
 - `claude_agent.tool_result`, one per message of tool results.
+
+No span has more than one message, because `moda.external_message_id` is for everything
+on a span.
 
 The package README describes the attributes and the reasons for this shape.
 """
@@ -19,8 +23,8 @@ import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from itertools import groupby, islice
 from typing import Any, Callable, Optional
+from uuid import uuid4
 
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.claude_agent_sdk.utils import content_is_on, should_send_content
@@ -28,8 +32,11 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 
 logger = logging.getLogger(__name__)
 
+PROMPT_SPAN = "claude_agent.prompt"
 CHAT_SPAN = "claude_agent.chat"
 TOOL_RESULT_SPAN = "claude_agent.tool_result"
+
+_EXTERNAL_ID = "moda.external_message_id"
 
 _MS = 1_000_000
 
@@ -37,8 +44,6 @@ _MS = 1_000_000
 _MAX_CONTENT = 500_000
 _MAX_ERROR = 10_000
 _MAX_AGENTS = 1000
-# OpenTelemetry keeps 128 attributes of a span, and drops the first ones.
-_MAX_PROMPTS = 32
 # A result lists at most 64 prompts, so a full list can be incomplete.
 _MAX_LISTED = 64
 
@@ -125,7 +130,9 @@ class _Prompt:
     owner: _Owner
     # The conversation and user to continue with once it is sent.
     current: tuple[Optional[str], Optional[str]]
+    time: int
     sent: bool = False
+    place: Optional["_Place"] = None
 
 
 @dataclass(eq=False)
@@ -222,8 +229,8 @@ class Recorder:
                 if previous_user in (None, user):
                     conversation = previous
             owner = _Owner(contextvars.copy_context(), conversation, user, self._may_send())
-            prompt = _Prompt(_copy(content), uuid if isinstance(uuid, str) and uuid else None, owner, current)
-            self._last_event[None] = self._tick()
+            now = self._last_event[None] = self._tick()
+            prompt = _Prompt(_copy(content), uuid if isinstance(uuid, str) and uuid else None, owner, current, now)
             self._pending.append(prompt)
             self._unsent.append(prompt)
             if prompt.uuid:
@@ -276,7 +283,8 @@ class Recorder:
             self._decide()
             had_reply = self._finish(failure)
             pending, self._pending = [prompt for prompt in self._pending if prompt.sent], []
-            self._record_prompts(pending, None if had_reply else failure, with_usage=True)
+            if pending:
+                self._write(self._unanswered(pending), None if had_reply else failure, {}, last=True)
         except Exception as e:
             logger.debug(f"Failed to record the end of a session: {e}")
 
@@ -352,18 +360,7 @@ class Recorder:
         for result in results:
             self._calls.pop(result["tool_use_id"], None)
 
-        def write():
-            if not place.owner.may_send:
-                return
-            span = self._tracer.start_span(TOOL_RESULT_SPAN, start_time=now, attributes=place.attributes)
-            _stamp_decisions(span)
-            if lane is not None:
-                _set(span, "gen_ai.agent.name", self._agent_name(lane))
-            _set(span, "llm.prompts.0.role", "tool")
-            _set(span, "llm.prompts.0.content", _content(results))
-            span.end(end_time=now)
-
-        self._run(place, write)
+        self._write_text(TOOL_RESULT_SPAN, place, "tool", results, now)
 
     def _on_stream_event(self, message: Any) -> None:
         """Partial messages, which the app gets with `include_partial_messages=True`."""
@@ -475,9 +472,9 @@ class Recorder:
             return place
         prompts, self._pending = self._pending, []
         if everyone and everyone.mixed:
-            self._record_prompts(prompts)
+            self._write_prompts(prompts)
         else:
-            reply.prompts = self._fit(prompts)
+            reply.prompts = self._place_prompts(prompts)
         self._settle(place, everyone or self._reader())
         return place
 
@@ -520,8 +517,8 @@ class Recorder:
                 self._pending.append(prompt)  # a later result can list it
             else:
                 others.append(prompt)
-        self._record_prompts(others)
-        self._first_undecided.prompts = self._fit(answered)
+        self._write_prompts(others)
+        self._first_undecided.prompts = self._place_prompts(answered)
 
         self._first_undecided = None
         self._undecided = False
@@ -531,20 +528,21 @@ class Recorder:
         for write in waiting:
             write()
 
-    def _fit(self, prompts: list[_Prompt]) -> list[_Prompt]:
-        """Those that fit on the span of their reply. The ones before get their own."""
-        rest = max(len(prompts) - _MAX_PROMPTS, 0)
-        self._record_prompts(prompts[:rest])
-        return prompts[rest:]
+    def _place_prompts(self, prompts: list[_Prompt]) -> list[_Prompt]:
+        """Before what comes next, and in the conversation of who sent each."""
+        for prompt in prompts:
+            prompt.place = _Place(None)
+            self._settle(prompt.place, prompt.owner)
+        return prompts
 
-    def _record_prompts(self, prompts: list[_Prompt], failure=None, with_usage: bool = False) -> None:
-        """Prompts that are on no reply, each owner's on a span of their own."""
-        for _, group in groupby(prompts, key=lambda prompt: prompt.owner.key):
-            while own := list(islice(group, _MAX_PROMPTS)):
-                reply = _Reply(prompts=own, end=self._tick(), place=_Place(None))
-                reply.start = reply.end - _MS
-                self._settle(reply.place, own[-1].owner)
-                self._write(reply, failure, {}, last=True, with_usage=with_usage)
+    def _write_prompts(self, prompts: list[_Prompt]) -> None:
+        for prompt in self._place_prompts(prompts):
+            self._write_text(PROMPT_SPAN, prompt.place, "user", prompt.content, prompt.time)
+
+    def _unanswered(self, prompts: list[_Prompt]) -> _Reply:
+        """A reply that did not come."""
+        *_, last = self._place_prompts(prompts)
+        return _Reply(place=last.place, prompts=prompts, start=last.time, end=self._tick())
 
     def _finish(self, failure: Optional[tuple[str, str]] = None, extra: Optional[dict] = None) -> bool:
         """End every open reply, the main one last. Says whether there was a main one."""
@@ -576,6 +574,11 @@ class Recorder:
             place = reply.place
             if not (reply.blocks or reply.prompts or failure):
                 return
+            # A reply without content has the last prompt, so that its error and its tokens
+            # are on a span with a message.
+            alone, kept = (reply.prompts, []) if reply.blocks else (reply.prompts[:-1], reply.prompts[-1:])
+            for prompt in alone:
+                self._write_text(PROMPT_SPAN, prompt.place, "user", prompt.content, prompt.time)
             send_content = place.owner.may_send
             attributes = {
                 "gen_ai.system": "Anthropic",
@@ -604,13 +607,10 @@ class Recorder:
                 _write_usage(span, usage)
                 for name, value in extra.items():
                     _set(span, name, value)
-                prompts = [prompt.content for prompt in reply.prompts if prompt.owner.may_send]
-                for i, content in enumerate(_contents(prompts)):
-                    _set(span, f"llm.prompts.{i}.role", "user")
-                    _set(span, f"llm.prompts.{i}.content", content)
-                if send_content and reply.blocks:
-                    _set(span, "llm.completions.0.role", "assistant")
-                    _set(span, "llm.completions.0.content", _content(reply.blocks))
+                if kept and kept[0].owner.may_send:
+                    _set_message(span, "llm.prompts.0", "user", kept[0].content)
+                elif reply.blocks and send_content:
+                    _set_message(span, "llm.completions.0", "assistant", reply.blocks)
                 if failure:
                     # An error message can repeat the prompt or the CLI's output.
                     span.set_status(
@@ -623,6 +623,21 @@ class Recorder:
                 span.end(end_time=max(reply.end, reply.start))
 
         self._run(reply.place, write)
+
+    def _write_text(self, name: str, place: _Place, role: str, content: Any, now: int) -> None:
+        """A message that the model did not write."""
+
+        def write():
+            if not place.owner.may_send:
+                return
+            span = self._tracer.start_span(name, start_time=now, attributes=place.attributes)
+            _stamp_decisions(span)
+            if place.lane is not None:
+                _set(span, "gen_ai.agent.name", self._agent_name(place.lane))
+            _set_message(span, "llm.prompts.0", role, content)
+            span.end(end_time=now)
+
+        self._run(place, write)
 
     # Tokens
 
@@ -799,20 +814,6 @@ def _copy(content: Any) -> Any:
         return content
 
 
-def _contents(contents: list) -> list[str]:
-    """Several on one span, which together have the limit of one."""
-    encoded = [_content(content) for content in contents]
-    left = _MAX_CONTENT
-    # The shortest first: what they leave of their share is for the longer ones.
-    order = sorted(range(len(encoded)), key=lambda i: _size(encoded[i]))
-    for n, i in enumerate(order):
-        share = left // (len(order) - n)
-        if _size(encoded[i]) > share:
-            encoded[i] = _content(contents[i], share)
-        left = max(left - _size(encoded[i]), 0)
-    return encoded
-
-
 def _content(content: Any, limit: int = _MAX_CONTENT) -> str:
     """Plain text as it is, anything else as a JSON list of blocks."""
     if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
@@ -873,6 +874,19 @@ def _clean(value: Any) -> Any:
 def _set(span, name: str, value: Any) -> None:
     if value is not None and value != "":
         span.set_attribute(name, _clean(value))
+
+
+def _set_message(span, name: str, role: str, content: Any) -> None:
+    """The one message of this span, with an ID of its own unless the app has given it one.
+
+    Without an ID, Moda tells the messages of a trace apart by their text. Two tool calls
+    have none, and Moda refuses to process a request with both. The ID is on the span, so it is
+    the same when an export is sent again. The span's own IDs repeat in an app that seeds `random`.
+    """
+    _set(span, f"{name}.role", role)
+    _set(span, f"{name}.content", _content(content))
+    if _EXTERNAL_ID not in (getattr(span, "attributes", None) or {}):
+        span.set_attribute(_EXTERNAL_ID, str(uuid4()))
 
 
 def _stamp_decisions(span, prompt_version: bool = False) -> None:
