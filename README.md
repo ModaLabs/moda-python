@@ -277,6 +277,10 @@ through `with_raw_response`, Moda records the prompt and the conversation ID, bu
 them alone. To record both, use `messages.create()` or `messages.stream()`.
 `with_raw_response` without `stream=True` records both too.
 
+The exception is a `with_streaming_response` call without `stream=True` whose body
+is already in memory when the call returns, for example from a custom HTTP
+transport that buffers it. Moda then records its output and tokens.
+
 ## Environment Variables
 
 | Variable | Description |

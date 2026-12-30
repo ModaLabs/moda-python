@@ -29,7 +29,9 @@ and `moda-anthropic` 0.1.4, Anthropic calls are still sent twice.
   `with_streaming_response` calls before the app did. It now leaves the response
   to the app. To record output and tokens, use `messages.create()` or
   `messages.stream()`. `with_raw_response` without `stream=True` still records
-  both.
+  both. So does a non-streamed `with_streaming_response` call whose body is
+  already in memory when the call returns, as with an HTTP transport that
+  buffers it.
 
 ## v0.51.0 (2026-01-20)
 
