@@ -1,4 +1,4 @@
-## moda-ai 0.1.8
+## Unreleased
 
 - Apply overlapping rules answers atomically to their held entry and preserve polling and retry waits.
 
