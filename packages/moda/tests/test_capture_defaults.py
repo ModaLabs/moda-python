@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode, set_span_in_context
@@ -366,8 +366,8 @@ def pipeline(record_embeddings=False, limits=None):
 def test_embedding_calls_by_instrumentation(scope, name, attributes, embedding):
     for record_embeddings in (False, True):
         provider, moda, own = pipeline(record_embeddings)
-        span = provider.get_tracer("opentelemetry.instrumentation." + scope).start_span(name)
-        span.set_attributes(attributes)
+        span = provider.get_tracer("opentelemetry.instrumentation." + scope).start_span(
+            name, attributes=attributes)
         span.end()
         assert len(moda.get_finished_spans()) == (0 if embedding and not record_embeddings else 1)
         assert len(own.get_finished_spans()) == 1
@@ -476,14 +476,57 @@ def test_long_values_are_cleaned_in_linear_time():
     assert moda.get_finished_spans()[0].attributes["http.response.header.x"][0] == header
 
 
-@pytest.mark.parametrize("limit", range(8, 40, 4))
-def test_errors_are_cleaned_when_the_url_is_cut_short(limit):
-    provider, moda, _ = pipeline(limits=SpanLimits(max_span_attribute_length=limit))
-    url = "http://host/down?token=S3CRET a S3CRET"
-    span = provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={"http.url": url})
+@pytest.mark.parametrize("url", ["https://user:S3CRET@host/path", "https://host/path?token=S3CRET a S3CRET"])
+def test_values_that_can_be_cut_short_are_left_out(url):
+    for limit in range(1, 200):
+        provider, moda, _ = pipeline(limits=SpanLimits(max_attribute_length=limit))
+        span = provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={
+            "http.url": url, "http.response.header.x": (f"see {url}",), "http.request.method": "GET"})
+        span.set_status(StatusCode.ERROR, f"Failed: {url}")
+        span.add_event("exception", {
+            "exception.message": f"Failed: {url}", "exception.stacktrace": f"ValueError: Failed: {url}"})
+        span.end()
+        sent = moda.get_finished_spans()[0]
+        event = sent.events[0].attributes
+        whole = {
+            "http.url": sent.attributes.get("http.url") == "https://host/path",
+            "message": event.get("exception.message") == "Failed: https://host/path",
+            "stack": event.get("exception.stacktrace") == "ValueError: Failed: https://host/path"}
+        assert whole == {"http.url": limit > len(url), "message": limit > len(url) + 8, "stack": limit > len(url) + 20}
+        assert sent.status.description == ("Failed: https://host/path" if limit > len(url) else None)
+        left_out = "http.url" not in sent.attributes and not event and "http.response.header.x" not in sent.attributes
+        assert left_out == (limit <= len(url))
+        assert "http.request.method" in sent.attributes
+
+
+def test_a_url_that_cannot_be_parsed_is_left_out():
+    provider, moda, _ = pipeline()
+    url = "http://user:S3CRET@[host/x"
+    span = provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={
+        "http.url": url, "http.response.header.location": (url,)})
     span.set_status(StatusCode.ERROR, f"Failed: {url}")
     span.end()
-    assert moda.get_finished_spans()[0].status.description == "Failed: http://host/down"
+    sent = moda.get_finished_spans()[0]
+    assert (dict(sent.attributes), sent.status.description) == ({}, None)
+
+
+def test_a_processor_sees_a_start_for_each_end():
+    seen = []
+
+    class Tracker(SpanProcessor):
+        def on_start(self, span, parent_context=None):
+            seen.append(("start", span.name))
+
+        def on_end(self, span):
+            seen.append(("end", span.name))
+
+    provider, tracker = TracerProvider(), Tracker()
+    limit_capture(tracker, record_embeddings=False)
+    provider.add_span_processor(tracker)
+    embeddings = provider.get_tracer("opentelemetry.instrumentation.cohere")
+    with embeddings.start_as_current_span("cohere.embed", attributes={"llm.request.type": "embedding"}):
+        provider.get_tracer("app").start_span("http").end()
+    assert seen == [("start", "http"), ("end", "http")]
 
 
 def test_dropped_counts_are_kept():

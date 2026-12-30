@@ -12,6 +12,7 @@ import re
 import weakref
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, attach, detach, set_value
@@ -47,7 +48,7 @@ def _in_scope(span: ReadableSpan, *scopes: str) -> bool:
 
 
 def _is_embedding_call(span: ReadableSpan) -> bool:
-    """Whether one of our model instruments recorded this span for an embedding call. An app's own span is kept."""
+    """Whether one of our model instruments starts this span for an embedding call. An app's own span is kept."""
     attributes = span.attributes or {}
     if _in_scope(span, *_EMBEDDING_SCOPES):
         return (
@@ -172,17 +173,28 @@ def _without_source_lines(traceback: str) -> str:
     return "\n".join(kept)
 
 
+def _is_whole(value: Any, attributes: Any) -> bool:
+    """Whether no value, or item of a list, can have been cut by OpenTelemetry's length limit. Half a URL can end
+    inside its credentials or its query, so what is left cannot be cleaned."""
+    limit = getattr(attributes, "max_value_len", None)
+    values = value if isinstance(value, (list, tuple)) else [value]
+    return limit is None or all(len(item) < limit for item in values if isinstance(item, str))
+
+
+def _is_url(value: Any) -> bool:
+    try:
+        return all(urlsplit(url) is not None for url in (value if isinstance(value, (list, tuple)) else [value]))
+    except ValueError:  # such as an open bracket in the host
+        return False
+
+
 def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
     """A copy of an HTTP client span without query strings, fragments and `user:pass@`, also in its error."""
     recorded = span.attributes or {}
     # A URL can contain spaces, so its query is also looked for as a whole in the texts.
     urls = [str(recorded[key]) for key in _URL_ATTRIBUTES if key in recorded]
     queries = [match.group() for url in urls if (match := re.search(r"[?#].+", url, re.DOTALL))]
-    query_in_text = re.compile(r"[?#]\S*")
-    limit = getattr(span._attributes, "max_value_len", None)
-    if limit is not None and any(len(url) >= limit for url in urls):
-        # OpenTelemetry has cut the URL short, so where its query ends in a text is unknown.
-        queries, query_in_text = [], re.compile(r"[?#].*", re.DOTALL)
+    urls_are_clear = _is_whole(urls, span._attributes) and _is_url(urls)
 
     def clean(value: Any) -> Any:
         """Cleans a text that can contain URLs."""
@@ -190,7 +202,7 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
             return value
         for query in queries:
             value = value.replace(query, "")
-        return query_in_text.sub("", _TEXT_CREDENTIALS.sub("//", value))
+        return re.sub(r"[?#]\S*", "", _TEXT_CREDENTIALS.sub("//", value))
 
     def clean_attribute(key: str, value: Any) -> Any:
         if isinstance(value, (list, tuple)):
@@ -206,8 +218,17 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
                 return _URL_CREDENTIALS.sub(r"\1//", value)
         return clean(value)
 
+    def can_be_sent(key: str, value: Any) -> bool:
+        if key not in _URL_ATTRIBUTES and ".header." not in key and key != "user_agent.original":
+            return key != "url.query"
+        is_url = key in _URL_ATTRIBUTES or _URL_HEADER.search(key)
+        return _is_whole(value, span._attributes) and (not is_url or _is_url(value))
+
     def clean_event(event: Event) -> Event:
-        attributes = dict(event.attributes or {})
+        attributes = {
+            key: value for key, value in (event.attributes or {}).items()
+            if key not in ("exception.message", "exception.stacktrace")
+            or (urls_are_clear and _is_whole(value, event.attributes))}
         if "exception.stacktrace" in attributes:
             attributes["exception.stacktrace"] = _without_source_lines(str(attributes["exception.stacktrace"]))
         cleaned = BoundedAttributes(attributes={key: clean(value) for key, value in attributes.items()})
@@ -216,11 +237,12 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
 
     cleaned = copy.copy(span)
     cleaned._attributes = BoundedAttributes(
-        attributes={key: clean_attribute(key, value) for key, value in recorded.items() if key != "url.query"})
+        attributes={key: clean_attribute(key, value) for key, value in recorded.items() if can_be_sent(key, value)})
     cleaned._attributes.dropped = span.dropped_attributes
     cleaned._events = BoundedList.from_seq(None, [clean_event(event) for event in span.events])
     cleaned._events.dropped = span.dropped_events
-    cleaned._status = Status(span.status.status_code, clean(span.status.description))
+    cleaned._status = Status(
+        span.status.status_code, clean(span.status.description) if urls_are_clear else None)
     return cleaned
 
 
@@ -239,16 +261,18 @@ def limit_capture(processor: SpanProcessor, record_embeddings: bool) -> None:
     def limited_on_start(span: Span, parent_context: Optional[Context] = None) -> None:
         if not record_embeddings:
             parent = left_out.get(_key(span.parent), span.parent) if span.parent else None
-            entries = left_out if _is_embedding_call(span) else moved if parent != span.parent else None
-            if entries is not None:
-                key = _key(span.get_span_context())
+            is_embedding = _is_embedding_call(span)
+            if is_embedding or parent != span.parent:
+                entries, key = left_out if is_embedding else moved, _key(span.get_span_context())
                 entries[key] = parent
                 weakref.finalize(span, entries.pop, key, None).atexit = False
+            if is_embedding:
+                return  # `processor` sees neither its start nor its end
         on_start(span, parent_context)
 
     def limited_on_end(span: ReadableSpan) -> None:
         key = _key(span.get_span_context())
-        if key in left_out or (not record_embeddings and _is_embedding_call(span)):
+        if key in left_out:
             return
         if _in_scope(span, *_HTTP_SCOPES):
             span = _without_url_secrets(span)
