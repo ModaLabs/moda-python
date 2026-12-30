@@ -113,8 +113,10 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
 A request can arrive with a `traceparent` header that marks it as not sampled (it ends in `-00`).
 A web library that reads the header, as FastAPI does from 0.142.0, puts everything in the request
 in that trace. The mark is about the traces of the service that sent it, so Moda records the
-model calls of the request all the same. Your own exporters do not get them, and your app
-passes the mark on as it came.
+model calls of the request all the same. OpenTelemetry's batch and simple processors skip them,
+so your own exporters do not get them, and your app passes the mark on as it came. A span
+processor you wrote does get them, so that it can add or redact data in what Moda receives. If
+it exports spans, let it skip those without `span.context.trace_flags.sampled`.
 
 **If your app sets up its own tracer provider**, that provider's sampler decides, and by default
 it leaves these requests out. Moda then logs one warning. To send every model call to Moda and
@@ -123,7 +125,7 @@ keep your own traces as they are, wrap your sampler:
 ```python
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.sampling import DEFAULT_ON, Decision, Sampler, SamplingResult
+from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 
 
 class RecordForModa(Sampler):
@@ -142,17 +144,18 @@ class RecordForModa(Sampler):
         return f"RecordForModa({self.sampler.get_description()})"
 
 
-# DEFAULT_ON is what TracerProvider uses without a sampler. Put your own there if you have one.
-trace.set_tracer_provider(TracerProvider(sampler=RecordForModa(DEFAULT_ON)))
+provider = TracerProvider()  # with your own sampler, if you have one
+provider.sampler = RecordForModa(provider.sampler)
+trace.set_tracer_provider(provider)
 moda.init("YOUR_MODA_API_KEY")
 ```
 
-Moda then also gets the other spans of requests you don't sample. OpenTelemetry's batch and simple
-processors skip those, so your own backend gets what it got before. Another span processor may not:
-Sentry's `SentrySpanProcessor` does not check `span.context.trace_flags.sampled`, for example.
+Moda then also gets the other spans of requests you don't sample. Do not use this with Sentry's
+`SentrySpanProcessor`: it exports without checking the mark, so Sentry would get them too.
 
-What you pass to `moda.init` is used as it is: a `sampler` decides alone, and a `processor` of your
-own gets sampled spans only. A rate in `OTEL_TRACES_SAMPLER` still counts.
+What you pass to `moda.init` is used as it is. A `sampler` decides alone. A `processor` that skips
+unsampled spans, as OpenTelemetry's own do, does not export these requests; the one from
+`moda.Moda.get_default_span_processor()` does. A rate in `OTEL_TRACES_SAMPLER` still counts.
 
 ## Experiments
 

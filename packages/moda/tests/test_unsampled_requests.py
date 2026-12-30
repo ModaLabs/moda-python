@@ -220,26 +220,46 @@ def test_a_call_that_is_not_sampled_is_sent_once_and_its_span_is_not_changed():
     assert [span.context.trace_flags for span in seen] == [0] and call.get_span_context().trace_flags == 0
 
 
-def test_a_processor_of_the_app_gets_only_what_is_sampled():
-    class Naive(SpanProcessor):
-        """Does not look at the sampled flag, like Sentry's."""
+class Redacting(SpanProcessor):
+    """Changes what is exported. It takes OpenTelemetry's arguments by name."""
 
-        def __init__(self):
-            self.started, self.ended = [], []
+    def on_start(self, span, **kwargs):
+        span.set_attribute("tenant", "acme")
 
-        def on_start(self, span, parent_context=None):
-            self.started.append(span.name)
+    def on_end(self, span):
+        span._attributes = {**span.attributes, "answer": "[redacted]"}
 
-        def on_end(self, span):
-            self.ended.append(span.name)
 
-    provider, naive, moda = ModaTracerProvider(Resource({})), Naive(), InMemorySpanExporter()
-    provider.add_span_processor(naive)
-    provider.add_span_processor(get_default_span_processor(True, exporter=moda))
+class Unaware(SpanProcessor):
+    """Exports without checking the sampled flag, as Sentry's does."""
+
+    def __init__(self):
+        self.seen = []
+
+    def on_start(self, span, *, parent_context):
+        self.seen.append("start " + span.name)
+
+    def on_end(self, span):
+        self.seen.append("end " + span.name)
+
+
+Unaware.__module__ = "sentry_sdk.integrations.opentelemetry.span_processor"
+
+
+def test_processors_of_the_app_on_the_provider_that_moda_makes():
+    provider, sentry, redacting, moda = ModaTracerProvider(Resource({})), Unaware(), Redacting(), InMemorySpanExporter()
+    for processor in (sentry, redacting, get_default_span_processor(True, exporter=moda)):
+        provider.add_span_processor(processor)
     for flags in (0, 1):
-        provider.get_tracer("app").start_span(f"span {flags}", context=parent(flags)).end()
-    assert naive.started == naive.ended == ["span 1"]
-    assert [span.name for span in moda.get_finished_spans()] == ["span 0", "span 1"]
+        span = provider.get_tracer("app").start_span(f"span {flags}", context=parent(flags))
+        span.set_attribute("answer", "ok")
+        span.end()
+    # What Moda sends is redacted either way, and Sentry gets what it got before.
+    assert [(span.name, dict(span.attributes)) for span in moda.get_finished_spans()] == [
+        (name, {"tenant": "acme", "answer": "[redacted]"}) for name in ("span 0", "span 1")]
+    assert sentry.seen == ["start span 1", "end span 1"]
+    # Libraries look for their own processor in this list.
+    assert redacting in provider._active_span_processor._span_processors
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

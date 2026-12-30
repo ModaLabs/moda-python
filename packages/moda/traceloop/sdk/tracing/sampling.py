@@ -65,14 +65,14 @@ class RecordUnsampled(Sampler):
 
 
 class _SampledOnly(SpanProcessor):
-    """Keeps spans without the sampled flag from a processor of the app, which may not look at the flag."""
+    """Keeps spans without the sampled flag from a processor that sends them all the same."""
 
     def __init__(self, processor: SpanProcessor) -> None:
         self._processor = processor
 
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
         if span.get_span_context().trace_flags.sampled:
-            self._processor.on_start(span, parent_context)
+            self._processor.on_start(span, parent_context=parent_context)
 
     def _on_ending(self, span: Span) -> None:  # private in OpenTelemetry, which calls it on every processor
         on_ending = getattr(self._processor, "_on_ending", None)
@@ -91,15 +91,19 @@ class _SampledOnly(SpanProcessor):
 
 
 class ModaTracerProvider(TracerProvider):
-    """The provider that Moda makes when the app has none. Only Moda's own processors get what is not sampled."""
+    """The provider that Moda makes when the app has none.
+
+    As always in OpenTelemetry, its processors also get what is recorded but not sampled, and those that export skip it.
+    One that adds or redacts data has to see it, because Moda sends it. Sentry's exports without looking at the flag.
+    """
 
     def __init__(self, resource: Resource) -> None:
         super().__init__(resource=resource)
         self.sampler = RecordUnsampled(self.sampler)
 
     def add_span_processor(self, span_processor: SpanProcessor) -> None:
-        is_moda = getattr(span_processor, "_traceloop_processor", False)
-        super().add_span_processor(span_processor if is_moda else _SampledOnly(span_processor))
+        is_sentry = type(span_processor).__module__.startswith("sentry_sdk.")
+        super().add_span_processor(_SampledOnly(span_processor) if is_sentry else span_processor)
 
 
 def as_sampled(span: ReadableSpan) -> ReadableSpan:
