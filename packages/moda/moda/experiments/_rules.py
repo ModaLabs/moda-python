@@ -14,16 +14,21 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import http.client
 import json
 import logging
 import os
 import random
+import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
-from typing import Any, Dict, Mapping, Optional, Union
+from concurrent.futures import Future
+from contextvars import copy_context
+from typing import Any, Callable, Dict, Mapping, Optional, Union
 
 from moda.experiments._contract import SCHEMA_VERSION
 
@@ -50,6 +55,8 @@ MAX_MAX_AGE = 3600.0
 #: ask again no sooner than this.
 SLOW_RETRY = 300.0
 DEFAULT_TIMEOUT = 5.0
+#: Wall-clock limit for one rules GET, including connect, headers, and body.
+RULES_REQUEST_DEADLINE = 5.0
 #: A rules document is kilobytes. Anything this large is not one.
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 #: After repeated failures, never wait longer than this between attempts.
@@ -157,11 +164,13 @@ class RulesClient:
         self._max_age: Optional[float] = None
         self._retry_after: Optional[float] = None
         self._status: Optional[int] = None
+        self._retry_deadline = 0.0
         self._headers = {str(name): str(value) for name, value in (headers or {}).items()}
         self._interval = float(refresh_interval) if refresh_interval else 0.0
         self._timeout = float(timeout)
         self._loaded = Loaded(initial, None)
         self._lock = threading.Lock()
+        self._request_lock = threading.Lock()
         self._stop = threading.Event()
         self._attempted = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -189,7 +198,8 @@ class RulesClient:
 
     def set_document(self, document: Optional[Dict[str, Any]]) -> None:
         """Replace the document by hand. The next good download replaces it again."""
-        self._loaded = Loaded(document, None)
+        with self._lock:
+            self._loaded = Loaded(document, None)
 
     # --------------------------------------------------------------- lifecycle
 
@@ -204,10 +214,11 @@ class RulesClient:
 
     def stop(self) -> None:
         """Stop refreshing. The document stays readable."""
-        self._closed = True
-        self._wanted = False
-        self._stop.set()
-        self._attempted.set()
+        with self._lock:
+            self._closed = True
+            self._wanted = False
+            self._stop.set()
+            self._attempted.set()
 
     def wait(self, timeout: Optional[float]) -> bool:
         """Block until the first download attempt has finished, or `timeout` seconds.
@@ -238,10 +249,14 @@ class RulesClient:
         return self._loaded.document is not None
 
     def refresh(self) -> bool:
-        """Download once, now, on the calling thread. Returns whether it worked."""
+        """Wait for a fresh rules download and return whether it worked.
+
+        May wait up to five seconds for the request lock, then up to five seconds for a fresh download.
+        During backoff, keep the current rules and return False without sending a request.
+        """
         if self.url is None:
             return False
-        return self._fetch()
+        return self._fetch(lock_timeout=RULES_REQUEST_DEADLINE) is True
 
     # ---------------------------------------------------------------- internals
 
@@ -264,16 +279,18 @@ class RulesClient:
             with _suppress_instrumentation():
                 while not stop.is_set():
                     ok = self._fetch()
-                    self._attempted.set()
-                    if ok and self._interval <= 0:
-                        return  # fetch once: a script or a serverless function
-                    if stop.wait(self._delay(ok)):
+                    if stop.is_set() or (ok and self._interval <= 0):
                         return
+                    with self._request_lock:
+                        if stop.is_set():
+                            return
+                        delay = self._delay(skipped=ok is None)
+                    stop.wait(delay)
         except BaseException:
             # A daemon thread caught by interpreter shutdown. Say nothing.
             return
 
-    def _delay(self, ok: bool) -> float:
+    def _delay(self, *, skipped: bool = False) -> float:
         """Seconds until the next request (the wire contract's rule 5).
 
         After a good answer: its `max-age`, or the configured interval when it
@@ -281,8 +298,15 @@ class RulesClient:
         with each failure in a row up to five minutes, at least `Retry-After`
         when the answer carried one, and at least five minutes after a 401 or
         a 404. Never earlier; up to a tenth later, so a fleet started together
-        does not ask together.
+        does not ask together. A skipped poll waits only for the deadline.
         """
+        with self._lock:
+            remaining = self._retry_deadline - time.monotonic()
+            if skipped:
+                return max(0.0, remaining)
+            return max(self._backoff(self._failures == 0) * random.uniform(1.0, 1.1), remaining)
+
+    def _backoff(self, ok: bool) -> float:
         interval = self._max_age if self._max_age is not None else (self._interval or DEFAULT_REFRESH_INTERVAL)
         if not ok:
             ceiling = max(interval, MAX_BACKOFF)
@@ -291,74 +315,90 @@ class RulesClient:
                 interval = max(interval, self._retry_after)
             if self._status in (401, 404):
                 interval = max(interval, SLOW_RETRY)
-        return interval * random.uniform(1.0, 1.1)
+        return interval
 
-    def _fetch(self) -> bool:
-        """One request. True when the rules are now known to be current."""
-        loaded = self._loaded
-        self._retry_after = self._status = None
+    def _fetch(self, *, lock_timeout: float = -1) -> Optional[bool]:
+        if not self._request_lock.acquire(timeout=lock_timeout):
+            return False
+        try:
+            with self._lock:
+                if self._closed or time.monotonic() < self._retry_deadline:
+                    return None
+            ok, message = self._download()
+            self._attempted.set()
+        finally:
+            self._request_lock.release()
+        if message is not None:
+            logger.log(*message)
+        return ok
+
+    def _download(self) -> tuple[bool, Optional[tuple[int, str]]]:
+        status = None
+        retry_after = None
         try:
             headers = dict(self._headers)
             headers.setdefault("Accept", "application/json")
             # Python's own "Python-urllib/3.x" is refused by Cloudflare, in front
             # of Moda's ingest, before the request reaches the rules endpoint.
             headers.setdefault("User-Agent", USER_AGENT)
-            if loaded.etag:
-                headers["If-None-Match"] = loaded.etag
             request = urllib.request.Request(self.url or "", headers=headers, method="GET")
-            try:
-                with _opener().open(request, timeout=self._timeout) as response:
-                    status = response.status
-                    etag = response.headers.get("ETag")
-                    max_age = _max_age(response.headers.get("Cache-Control"))
-                    body = response.read(MAX_DOCUMENT_BYTES + 1)
-            except urllib.error.HTTPError as error:
-                if error.code == 304:
-                    self._max_age = _max_age(error.headers.get("Cache-Control")) if error.headers else None
-                    return self._succeeded()
-                self._status = error.code
-                self._retry_after = _seconds(error.headers.get("Retry-After")) if error.headers else None
-                raise
-            if status == 304:
-                self._max_age = max_age
-                return self._succeeded()
-            if status != 200:
-                raise ValueError(f"status {status}")
-            if len(body) > MAX_DOCUMENT_BYTES:
-                raise ValueError("the response is too large to be a rules document")
-            document = json.loads(body)
-            if not usable_document(document):
-                raise ValueError(f"the response is not a schemaVersion {SCHEMA_VERSION} rules document")
-            # A good answer always replaces what is held, whatever its version:
-            # the server decides what is current. Skip the swap only if somebody
-            # set the document by hand while this request ran.
-            if self._loaded is loaded:
+
+            def prepare() -> Loaded:
+                with self._lock:
+                    loaded = self._loaded
+                    if loaded.etag:
+                        request.add_header("If-None-Match", loaded.etag)
+                    return loaded
+
+            loaded, status, etag, max_age, retry_after, body = _read_response(request, self._timeout, prepare)
+            document = None
+            if status != 304:
+                if status != 200:
+                    raise ValueError(f"status {status}")
+                if len(body) > MAX_DOCUMENT_BYTES:
+                    raise ValueError("the response is too large to be a rules document")
+                document = json.loads(body)
+                if not usable_document(document):
+                    raise ValueError(f"the response is not a schemaVersion {SCHEMA_VERSION} rules document")
+            recovered = self._accept(loaded, max_age, document, etag)
+            message = (logging.INFO, "Moda experiments: rules download recovered") if recovered else None
+            return True, message
+        except Exception as error:
+            arrived = time.monotonic()
+            with self._lock:
+                self._failures += 1
+                self._status, self._retry_after = status, retry_after
+                self._retry_deadline = max(self._retry_deadline, arrived + self._backoff(False))
+                if self._closed:
+                    return False, None
+                kept = (
+                    "keeping the last good rules" if self._loaded.document is not None else "using the defaults in code"
+                )
+                level = logging.DEBUG if self._warned else logging.WARNING
+                self._warned = True
+            return False, (level, f"Moda experiments: could not download rules ({_describe(error)}); {kept}")
+
+    def _accept(
+        self, loaded: Loaded, max_age: Optional[float],
+        document: Optional[Dict[str, Any]] = None, etag: Optional[str] = None,
+    ) -> bool:
+        # An answer belongs to one installed entry, never a version or tag.
+        with self._lock:
+            if self._loaded is not loaded:
+                return False
+            if document is not None:
                 self._loaded = Loaded(document, etag)
             self._max_age = max_age
-            return self._succeeded()
-        except Exception as error:
-            self._failures += 1
-            if self._stop.is_set():
-                return False
-            kept = "keeping the last good rules" if loaded.document is not None else "using the defaults in code"
-            if not self._warned:
-                self._warned = True
-                logger.warning("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
-            else:
-                logger.debug("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
-            return False
-
-    def _succeeded(self) -> bool:
-        if self._warned:
-            logger.info("Moda experiments: rules download recovered")
-        self._failures = 0
-        self._warned = False
-        return True
+            recovered = self._warned
+            self._failures = 0
+            self._warned = False
+            return recovered
 
     def _after_fork_in_child(self) -> None:
         # Threads do not survive a fork, and a lock may have been held by one.
         # The document does survive. The thread restarts on the next read.
         self._lock = threading.Lock()
+        self._request_lock = threading.Lock()
         self._stop = threading.Event()
         attempted = threading.Event()
         if self._loaded.document is not None or self.url is None or self._closed:
@@ -376,15 +416,108 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_shared_opener: Optional[urllib.request.OpenerDirector] = None
+class _DownloadSocket:
+    """Shut down the active socket even if urllib is blocked reading it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._socket: Optional[socket.socket] = None
+        self._closed = False
+
+    def connect(self, address: tuple[str, int], timeout: float, source_address: Any) -> socket.socket:
+        # urllib calls this in the download thread. DNS can finish after the
+        # deadline, but the closed guard prevents any subsequent connection.
+        error: OSError = OSError("no addresses for the rules endpoint")
+        for family, kind, protocol, _, target in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, protocol)
+            try:
+                with self._lock:
+                    if self._closed:
+                        raise TimeoutError("rules request deadline exceeded")
+                    if self._socket is not None:
+                        self._socket.close()
+                    # TLS may take ownership of the original socket descriptor.
+                    self._socket = sock.dup()
+                sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(target)
+                with self._lock:
+                    if self._closed:
+                        raise TimeoutError("rules request deadline exceeded")
+                return sock
+            except OSError as exc:
+                sock.close()
+                error = exc
+        raise error
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._socket is not None:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                finally:
+                    self._socket.close()
+                    self._socket = None
 
 
-def _opener() -> urllib.request.OpenerDirector:
-    # Built on first use. Proxy settings from the environment are honoured.
-    global _shared_opener
-    if _shared_opener is None:
-        _shared_opener = urllib.request.build_opener(_NoRedirects())
-    return _shared_opener
+def _opener(transport: _DownloadSocket) -> urllib.request.OpenerDirector:
+    # Preserve urllib's HTTP proxy and TLS behavior, and forbid redirects.
+    def connection(kind: type[http.client.HTTPConnection], host: str, **kwargs: Any) -> http.client.HTTPConnection:
+        conn = kind(host, **kwargs)
+        setattr(conn, "_create_connection", transport.connect)
+        return conn
+
+    class HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, request: urllib.request.Request) -> Any:
+            return self.do_open(lambda host, **kw: connection(http.client.HTTPConnection, host, **kw), request)
+
+    class HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, request: urllib.request.Request) -> Any:
+            return self.do_open(
+                lambda host, **kw: connection(http.client.HTTPSConnection, host, **kw),
+                request,
+            )
+
+    return urllib.request.build_opener(_NoRedirects(), HTTPHandler(), HTTPSHandler())
+
+
+def _read_response(
+    request: urllib.request.Request, timeout: float, prepare: Callable[[], Loaded],
+) -> tuple[Loaded, int, Optional[str], Optional[float], Optional[float], bytes]:
+    transport = _DownloadSocket()
+    result: Future[tuple[Loaded, int, Optional[str], Optional[float], Optional[float], bytes]] = Future()
+
+    def read() -> None:
+        try:
+            opener = _opener(transport)
+            loaded = prepare()
+            try:
+                with opener.open(request, timeout=timeout) as response:
+                    status = response.status
+                    headers = response.headers or {}
+                    body = response.read(MAX_DOCUMENT_BYTES + 1) if status == 200 else b""
+            except urllib.error.HTTPError as error:
+                with error:
+                    status, headers, body = error.code, error.headers or {}, b""
+            result.set_result((
+                loaded, status, headers.get("ETag"), _max_age(headers.get("Cache-Control")),
+                _seconds(headers.get("Retry-After")), body,
+            ))
+        except BaseException as error:
+            result.set_exception(error)
+
+    try:
+        threading.Thread(target=copy_context().run, args=(read,), name="moda-rules-download", daemon=True).start()
+        try:
+            return result.result(timeout=RULES_REQUEST_DEADLINE)
+        except TimeoutError as error:
+            raise TimeoutError("rules request deadline exceeded") from error
+    finally:
+        transport.close()
 
 
 def _describe(error: BaseException) -> str:

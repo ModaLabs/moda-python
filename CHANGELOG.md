@@ -2,6 +2,7 @@
 
 ### Fixed
 
+- Serialize rules downloads with a total deadline and apply answers atomically to their held entry.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.
