@@ -69,8 +69,11 @@ class TracerWrapper(object):
     endpoint: str = None
     headers: Dict[str, str] = {}
     #: The endpoint and headers the span exporter was created with. Unlike the two
-    #: above, a later init does not change them, because the exporter is kept.
+    #: above, a later init does not change them, because the exporter is kept. The
+    #: endpoint is "" for a custom exporter or processor: where it sends is unknown.
     exports_to: Optional[Tuple[str, Dict[str, str]]] = None
+    #: Whether the latest init had enabled=False. `__disabled` stays set after a later init.
+    turned_off: bool = False
     __tracer_provider: TracerProvider = None
     __image_uploader: ImageUploader = None
     __disabled: bool = False
@@ -93,11 +96,6 @@ class TracerWrapper(object):
             if not TracerWrapper.endpoint:
                 return obj
 
-            own_exporter = exporter is None and processor is None
-            TracerWrapper.exports_to = (
-                TracerWrapper.endpoint,
-                dict(TracerWrapper.headers or (otlp_env_headers() if own_exporter else {})),
-            )
             obj.__image_uploader = image_uploader
             obj.__resource = Resource.create(TracerWrapper.resource_attributes)
             obj.__tracer_provider = init_tracer_provider(

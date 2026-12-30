@@ -270,7 +270,8 @@ def init(ingest, exporter, monkeypatch):
     from traceloop.sdk.tracing.tracing import TracerWrapper
 
     def configure(headers, endpoint=None):
-        monkeypatch.setattr(TracerWrapper, "exports_to", (endpoint or f"{ingest.url}/v1/traces", headers))
+        endpoint = f"{ingest.url}/v1/traces" if endpoint is None else endpoint
+        monkeypatch.setattr(TracerWrapper, "exports_to", (endpoint, headers))
 
     return configure
 
@@ -300,11 +301,7 @@ def test_an_explicit_key_wins_over_the_headers_of_the_traces(make, ingest, error
 def test_another_endpoint_does_not_get_the_credentials_of_the_traces(
     make, ingest, errors, init, monkeypatch, moved_by
 ):
-    class Client:
-        api_key = "secret-key"
-
     init({"Authorization": "Bearer secret-header"}, "https://elsewhere.invalid/v1/traces")
-    monkeypatch.setattr("moda.turn_snapshot._snapshots._client", Client)
     monkeypatch.setenv("MODA_API_KEY", "secret-key")
     if moved_by == "environment":  # after moda.init, so the traces still go to the first one
         monkeypatch.setenv("MODA_BASE_URL", ingest.url)
@@ -313,6 +310,19 @@ def test_another_endpoint_does_not_get_the_credentials_of_the_traces(
     assert snapshots.flush() and ingest.requests == []
     assert len(errors) == 1 and "their own api_key" in errors[0] and "secret" not in errors[0]
     make().capture("t", conversation_id="c")
+    assert snapshots.flush() and len(errors) == 1 and len(ingest.snapshots) == 1
+
+
+@pytest.mark.parametrize("given", [{}, {"api_key": "test-key"}, {"endpoint": "ingest"}])
+def test_a_custom_trace_exporter_needs_an_explicit_key_and_endpoint(make, ingest, errors, init, monkeypatch, given):
+    monkeypatch.setenv("MODA_API_KEY", "secret-key")
+    init({}, "")
+    options = {"api_key": None, "endpoint": None, **given}
+    snapshots = make(**{**options, "endpoint": options["endpoint"] and ingest.url})
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and ingest.requests == []
+    assert len(errors) == 1 and "api_key and endpoint" in errors[0] and "secret" not in errors[0]
+    make(api_key="test-key", endpoint=ingest.url).capture("t", conversation_id="c")
     assert snapshots.flush() and len(errors) == 1 and len(ingest.snapshots) == 1
 
 
@@ -486,23 +496,82 @@ SPAN_AND_SNAPSHOT = """
 """
 
 
-def test_a_second_init_moves_neither_traces_nor_snapshots(ingest):
+CUSTOM = """
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        custom = OTLPSpanExporter(endpoint="{first}/v1/traces", headers={{"Authorization": "Bearer custom-key"}})
+"""
+TRACES_AND_SNAPSHOTS = ["/v1/traces", "/v1/turn-snapshots"]
+
+
+@pytest.mark.parametrize(
+    "inits, first_gets, second_gets",
+    [
+        pytest.param(
+            """
+        moda.init("first-key", endpoint="{first}")
+        moda.init("second-key", endpoint="{second}")
+        """,
+            dict.fromkeys(TRACES_AND_SNAPSHOTS, "Bearer first-key"),
+            {},
+            id="second-init",
+        ),
+        # Where a custom exporter sends is unknown, so a snapshot needs its own key and endpoint.
+        pytest.param(
+            CUSTOM
+            + """
+        moda.init("first-key", endpoint="{second}", exporter=custom)
+        moda.init("second-key", endpoint="{second}")
+        """,
+            {"/v1/traces": "Bearer custom-key"},
+            {},
+            id="custom-exporter",
+        ),
+        pytest.param(
+            CUSTOM
+            + """
+        moda.init("first-key", endpoint="{second}", processor=SimpleSpanProcessor(custom))
+        moda.init("second-key", endpoint="{second}")
+        """,
+            {"/v1/traces": "Bearer custom-key"},
+            {},
+            id="custom-processor",
+        ),
+        pytest.param(
+            """
+        moda.init("first-key", endpoint="{first}", enabled=False)
+        moda.init("second-key", endpoint="{second}")
+        """,
+            {},
+            dict.fromkeys(TRACES_AND_SNAPSHOTS, "Bearer second-key"),
+            id="disabled-then-enabled",
+        ),
+        pytest.param(
+            """
+        moda.init("first-key", endpoint="{first}")
+        moda.init("second-key", endpoint="{second}", enabled=False)
+        """,
+            {"/v1/traces": "Bearer first-key"},  # the tracer cannot be stopped, but a snapshot can
+            {},
+            id="enabled-then-disabled",
+        ),
+        pytest.param('moda.init("first-key", endpoint="{first}", enabled=False)', {}, {}, id="disabled"),
+    ],
+)
+def test_where_traces_and_snapshots_go(ingest, inits, first_gets, second_gets):
     second = type(ingest)()
     try:
+        code = "import moda\n" + textwrap.dedent(inits.format(first=ingest.url, second=second.url))
         result = run(
             ingest,
-            f"""
-        import moda
-        moda.init("first-key", endpoint="{ingest.url}")
-        moda.init("second-key", endpoint="{second.url}")
-        {SPAN_AND_SNAPSHOT}""",
+            code + textwrap.dedent(SPAN_AND_SNAPSHOT),
             MODA_API_KEY="",
             MODA_BASE_URL="",
             TRACELOOP_METRICS_ENABLED="false",
+            OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer another-backend",
         )
         assert result.returncode == 0, result.stderr
-        assert credentials(ingest) == dict.fromkeys(["/v1/traces", "/v1/turn-snapshots"], "Bearer first-key")
-        assert second.requests == []
+        assert (credentials(ingest), credentials(second)) == (first_gets, second_gets)
     finally:
         second.close()
 
@@ -520,7 +589,7 @@ def test_snapshots_use_the_opentelemetry_headers_the_traces_use(ingest, variable
         **{variable: "authorization=Bearer test-key"},
     )
     assert result.returncode == 0, result.stderr
-    assert credentials(ingest) == dict.fromkeys(["/v1/traces", "/v1/turn-snapshots"], "Bearer test-key")
+    assert credentials(ingest) == dict.fromkeys(TRACES_AND_SNAPSHOTS, "Bearer test-key")
     assert len(ingest.snapshots) == 1
 
 

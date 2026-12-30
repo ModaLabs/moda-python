@@ -37,6 +37,7 @@ from traceloop.sdk.config import (
 from traceloop.sdk.fetcher import Fetcher
 from traceloop.sdk.tracing.tracing import (
     TracerWrapper,
+    otlp_env_headers,
     set_association_properties,
     set_external_prompt_tracing_context,
 )
@@ -150,6 +151,7 @@ class Moda:
         Returns:
             Client instance if using Moda cloud, None otherwise.
         """
+        TracerWrapper.turned_off = not enabled
         if not enabled:
             TracerWrapper.set_disabled(True)
             print(
@@ -228,6 +230,9 @@ class Moda:
         TracerWrapper.set_static_params(
             resource_attributes, enable_content_tracing, api_endpoint, headers
         )
+        if not hasattr(TracerWrapper, "instance"):  # else the exporter exists, and stays
+            custom = exporter or processor
+            TracerWrapper.exports_to = ("", {}) if custom else (api_endpoint, dict(headers or otlp_env_headers()))
         Moda.__tracer_wrapper = TracerWrapper(
             disable_batch=disable_batch,
             processor=processor,

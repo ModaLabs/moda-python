@@ -362,8 +362,13 @@ with track_llm_call(vendor="my-provider", type="chat") as span:
 `TurnSnapshots` also takes `timeout` in seconds, `tool_source`, a function that
 names where an offered tool comes from, and `api_key` and `endpoint`. Those two
 default to what the traces use: the `headers` given to the first `moda.init` or
-`MODA_HEADERS`, else the API key, else `OTEL_EXPORTER_OTLP_HEADERS`. An `endpoint` other than the one the traces go
-to needs its own `api_key`.
+`MODA_HEADERS`, else the API key, else `OTEL_EXPORTER_OTLP_HEADERS`. A second
+`moda.init` moves neither traces nor snapshots. An `endpoint` other than the one
+the traces go to needs its own `api_key`.
+
+With a custom `exporter` or `processor` in `moda.init`, Moda cannot tell where the
+traces go. Pass both `api_key` and `endpoint` then. Until you do, no snapshot is
+sent and `on_error` says so.
 
 ## OpenClaw Integration
 

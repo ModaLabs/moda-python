@@ -138,8 +138,8 @@ class TurnSnapshots:
         Args:
             harness: The agent's name, recorded on every snapshot.
             commit: The agent's own version, normally its deployed git commit. At most 64 characters.
-            api_key: Defaults to what the traces are sent with: the headers or key given to the
-                first `moda.init`, then MODA_API_KEY. Required for an endpoint other than the traces' one.
+            api_key: Defaults to the headers or key of the first `moda.init`, as the traces do, and before
+                it runs to MODA_API_KEY. Required for another endpoint, or with a custom exporter.
             endpoint: Any http(s) value `moda.init` takes. Defaults to the one it uses. As there,
                 MODA_BASE_URL wins.
             state_artifact_keys: `state` keys always sent as a separate file, whatever their size.
@@ -358,6 +358,11 @@ class TurnSnapshots:
         try:
             traces_to, trace_headers = _trace_exporter()
             from_environment = os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL")
+            if traces_to == "" and not (self._api_key and (from_environment or self._endpoint)):
+                raise ValueError(
+                    "Moda turn snapshots need their own api_key and endpoint: "
+                    "moda.init got a custom exporter or processor, so where the traces go is unknown"
+                )
             base = _upload.ingest_base(from_environment or self._endpoint or traces_to or _default_endpoint())
             if not self._api_key:
                 # Another key may belong to another tenant, so use what the traces are sent with, and
@@ -368,13 +373,9 @@ class TurnSnapshots:
                     )
                 if trace_headers and (traces_to or from_environment or not self._endpoint):
                     return _upload.ingest_for(base, _checked(trace_headers))
-            api_key = (
-                self._api_key
-                or getattr(_client(), "api_key", None)
-                or os.getenv("MODA_API_KEY")
-                or os.getenv("TRACELOOP_API_KEY")
-                or ""
-            ).strip()
+            # After moda.init, a key set in the environment since then is not the one the traces use.
+            from_env = "" if traces_to else os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY") or ""
+            api_key = (self._api_key or from_env).strip()
             if not api_key:
                 raise ValueError("Moda turn snapshots need an API key: pass api_key, or set MODA_API_KEY")
             if not api_key.isascii() or not api_key.isprintable():
@@ -615,17 +616,8 @@ def _inspect(value: Any) -> Tuple[int, bool]:
     return deepest, exact
 
 
-def _client() -> Any:
-    from traceloop.sdk import Moda
-
-    try:
-        return Moda.get()
-    except Exception:
-        return None  # moda.init has not run, or has no key
-
-
 def _trace_exporter() -> Tuple[Optional[str], Mapping[str, str]]:
-    """Where the traces go and the headers they are sent with, or will be once `moda.init` runs."""
+    """Where the traces go ("" if unknown) and the headers they are sent with, or will be once `moda.init` runs."""
     from traceloop.sdk.tracing.tracing import TracerWrapper
 
     if TracerWrapper.exports_to is not None:
@@ -662,8 +654,8 @@ def _default_endpoint() -> str:
 
 
 def _disabled() -> bool:
-    """Whether tracing is turned off, by `moda.init(enabled=False)` or TRACELOOP_TRACING_ENABLED."""
+    """Whether tracing is turned off, by the latest `moda.init(enabled=False)` or TRACELOOP_TRACING_ENABLED."""
     from traceloop.sdk.config import is_tracing_enabled
     from traceloop.sdk.tracing.tracing import TracerWrapper
 
-    return bool(getattr(TracerWrapper, "_TracerWrapper__disabled", False)) or not is_tracing_enabled()
+    return TracerWrapper.turned_off or not is_tracing_enabled()
