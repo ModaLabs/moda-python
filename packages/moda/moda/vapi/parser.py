@@ -246,7 +246,7 @@ class _Latencies:
     `turnLatency`. Without it they are the older shape, one for each assistant turn.
 
     What the assistant says after a tool result can have an entry too. Nothing
-    the caller said led to it, so its endpointing is 0 or not measured.
+    the caller said led to it, so Vapi lists its endpointing as `unmeasured`.
     """
 
     def __init__(self, artifact: Any) -> None:
@@ -264,9 +264,7 @@ class _Latencies:
         """Whether the entry at this position is for a reply to a tool result."""
         if reply_index >= len(self._entries):
             return False
-        entry = self._entries[reply_index]
-        # An entry without the field says nothing: GPT-Live measures only the turn.
-        return as_number(entry.get("endpointingLatency")) == 0 or "endpointing" in as_list(entry.get("unmeasured"))
+        return "endpointing" in as_list(self._entries[reply_index].get("unmeasured"))
 
     def find(self, turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
         if turn_index in self._by_turn:

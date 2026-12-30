@@ -71,7 +71,7 @@ def test_older_latencies_belong_to_turns_and_documented_ones_to_replies():
 @pytest.mark.parametrize(
     "marks",
     [
-        {"endpointingLatency": 0},
+        {"endpointingLatency": 0, "unmeasured": ["endpointing"]},
         {"unmeasured": ["endpointing"]},
         {"endpointingLatency": 3, "unmeasured": ["endpointing"]},
     ],
@@ -97,8 +97,10 @@ def test_a_reply_to_a_tool_result_can_have_a_latency_of_its_own(marks):
 
     assert timings(first, after_tool, last) == [None, first, after_tool, last]
     assert timings(first, last) == [None, first, None, last]
-    for unmarked in ({"turnLatency": 30}, {"turnLatency": 30, "endpointingLatency": False}):
-        assert timings(first, unmarked) == [None, first, None, unmarked]
+    # A 0 that is not listed is a real 0. GPT-Live measures only the turn.
+    for endpointing in ({"endpointingLatency": 0}, {"endpointingLatency": False}, {}):
+        of_caller = {"turnLatency": 30, **endpointing}
+        assert timings(first, of_caller) == [None, first, None, of_caller]
 
 
 @pytest.mark.parametrize("cost", [2**63, -(2**63) - 1])
