@@ -63,6 +63,11 @@ def _get_openai_sentinel_types() -> tuple:
     return tuple(sentinel_types)
 
 
+# Tool calls and results that the app sends back in `input` are not recorded. Moda
+# cannot tell repeated tool messages apart yet, so a conversation with them would
+# lose its processed view. Empty this once repeated messages get their own IDs.
+UNRECORDED_INPUT_TYPES = ("function_call", "function_call_output")
+
 # Tuple of OpenAI sentinel types for isinstance() checks (empty if none available)
 _OPENAI_SENTINEL_TYPES: tuple = _get_openai_sentinel_types()
 
@@ -516,6 +521,8 @@ def set_data_attributes(traced_response: TracedData, span: Span):
         else:
             for block in traced_response.input or []:
                 block_dict = model_as_dict(block)
+                if block_dict.get("type") in UNRECORDED_INPUT_TYPES:
+                    continue
                 if block_dict.get("type", "message") == "message":
                     content = block_dict.get("content")
                     if is_validator_iterator(content):

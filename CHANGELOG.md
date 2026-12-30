@@ -15,8 +15,9 @@
   `retrieve()`, `cancel()` or a stream, with its prompt, output and tokens. Polling,
   and reading a finished response again, record nothing more. Neither does
   retrieving a response that another process created.
-- **Function calls and their results in the input are recorded,** and pair up: a
-  function call is now recorded with its `call_id` instead of the ID of its item.
+- A function call in a response is recorded with its `call_id`, which its result
+  refers to, instead of the ID of its item. Function calls and results in the
+  input are still not recorded.
 - **Finished responses are no longer kept in memory.** At most 1,000 background
   responses are kept while they are pending. Past that, the oldest is recorded
   with what is known so far.

@@ -583,11 +583,31 @@ async def test_previous_response_id_chain(api, span_exporter):
     assert (await api.create(second, input=[result], previous_response_id=first.id)).id == "resp_2"
 
     call, answer = (s.attributes for s in span_exporter.get_finished_spans())
-    assert call["gen_ai.completion.0.tool_calls.0.id"] == answer["gen_ai.prompt.0.tool_call_id"] == "call_1"
+    assert call["gen_ai.completion.0.tool_calls.0.id"] == "call_1"
+    assert not [name for name in answer if name.startswith("gen_ai.prompt.")]
     assert answer["gen_ai.completion.0.content"] == "It is 18C"
 
 
-async def test_tool_calls_and_results_in_the_input(api, only_span):
+async def test_tool_calls_and_results_in_the_input_are_left_out(api, only_span):
+    items = [
+        {"role": "user", "content": "Weather?"},
+        FUNCTION_CALL,
+        {"type": "function_call_output", "call_id": "call_1", "output": "18C"},
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+    await api.create(reply("completed", output=[FUNCTION_CALL]), input=items, tools=TOOLS)
+
+    attributes = only_span().attributes
+    prompts = {name: value for name, value in attributes.items() if name.startswith("gen_ai.prompt.")}
+    assert prompts == {
+        "gen_ai.prompt.0.role": "user", "gen_ai.prompt.0.content": "Weather?",
+        "gen_ai.prompt.1.role": "user", "gen_ai.prompt.1.content": "And tomorrow?",
+    }
+    assert attributes["gen_ai.completion.0.tool_calls.0.id"] == "call_1"
+
+
+async def test_tool_calls_and_results_in_the_input_once_they_are_recorded(api, only_span, monkeypatch):
+    monkeypatch.setattr(responses_wrappers, "UNRECORDED_INPUT_TYPES", ())
     image = {"type": "input_image", "image_url": "https://example.com/a.png"}
     file = {"type": "input_file", "file_url": "https://example.com/a.pdf"}
     items = [
