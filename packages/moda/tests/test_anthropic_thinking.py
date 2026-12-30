@@ -35,6 +35,11 @@ def sent_thinking(text):
     return {"type": "thinking", "thinking": text}
 
 
+def sent_tool(index, number, city):
+    values = {"id": f"toolu_{number}", "name": "get_weather", "arguments": json.dumps({"city": city})}
+    return {f"tool_calls.{index}.{name}": value for name, value in values.items()}
+
+
 HIDDEN = {"type": "redacted_thinking", "data": REDACTED}
 # What the API replies, by the model asked for, and the content that Moda is sent.
 WITH_THINKING = {
@@ -59,6 +64,14 @@ WITHOUT_THINKING = {
     "no thinking, tool": ([text("Looking."), tool_use(1, "Paris")], {
         "content": "Looking.", "tool_calls.0.id": "toolu_1", "tool_calls.0.name": "get_weather",
         "tool_calls.0.arguments": '{"city": "Paris"}'}),
+    "no thinking, tools": ([text("Looking."), tool_use(1, "Paris"), tool_use(2, "Rome")], {
+        "content": "Looking.", **sent_tool(0, 1, "Paris"), **sent_tool(1, 2, "Rome")}),
+    "no thinking, tools only": ([tool_use(1, "Paris"), tool_use(2, "Rome"), tool_use(3, "Oslo")], {
+        **sent_tool(0, 1, "Paris"), **sent_tool(1, 2, "Rome"), **sent_tool(2, 3, "Oslo")}),
+    "no thinking, text in parts": ([text("It "), text("is "), text("4.")], {"content": "It is 4."}),
+    "no thinking, text around tools": (
+        [text("One. "), tool_use(1, "Paris"), text("Two."), tool_use(2, "Rome")],
+        {"content": "One. Two.", **sent_tool(0, 1, "Paris"), **sent_tool(1, 2, "Rome")}),
 }
 REPLIES = {name: reply for name, (reply, _) in {**WITH_THINKING, **WITHOUT_THINKING}.items()}
 
@@ -198,7 +211,7 @@ def test_thinking_is_part_of_the_one_reply(exporter, call, model):
 
 
 @pytest.mark.parametrize("model", WITHOUT_THINKING)
-def test_a_reply_without_thinking_is_sent_as_before(exporter, call, model):
+def test_a_reply_without_thinking(exporter, call, model):
     call(model)
     (span,) = exporter.get_finished_spans()
     expected = {"role": "assistant", "finish_reason": message(model)["stop_reason"], **WITHOUT_THINKING[model][1]}
@@ -246,6 +259,37 @@ def test_a_stream_the_app_stops_reading(exporter, options, last, expected):
     (span,) = exporter.get_finished_spans()
     assert json.loads(completion(span)["0.content"]) == expected
     assert completion(span)["0.role"] == "assistant"
+
+
+def test_a_stream_the_app_stops_reading_in_its_second_tool_call(exporter, options):
+    tools = 0
+    request = {"model": "no thinking, tools", "max_tokens": 5000, "messages": [QUESTION]}
+    with new_client(options).messages.create(**request, stream=True) as events:
+        for event in events:
+            tools += event.type == "content_block_start" and event.content_block.type == "tool_use"
+            if tools == 2 and event.type == "content_block_delta":
+                break
+    (span,) = exporter.get_finished_spans()
+    expected = {"role": "assistant", "content": "Looking.", **sent_tool(0, 1, "Paris"), **sent_tool(1, 2, "Rome")}
+    expected["tool_calls.1.arguments"] = '{"c'
+    assert completion(span) == {f"0.{name}": value for name, value in expected.items()}
+
+
+def test_a_streamed_tool_call_without_arguments_has_none_of_another(exporter, options, monkeypatch):
+    monkeypatch.setitem(REPLIES, "no arguments", [tool_use(1, "Paris"), {**tool_use(2, ""), "input": {}}])
+    real_events = events
+
+    def without_input(model):  # the API sends no JSON for an empty input
+        return (e for e in real_events(model) if e.get("delta", {}).get("partial_json") != "{}")
+
+    monkeypatch.setitem(globals(), "events", without_input)
+    list(new_client(options).messages.create(
+        model="no arguments", max_tokens=5000, messages=[QUESTION], stream=True))
+    (span,) = exporter.get_finished_spans()
+    reply = completion(span)
+    assert reply["0.tool_calls.0.arguments"] == '{"city": "Paris"}'
+    assert reply["0.tool_calls.1.id"] == "toolu_2"
+    assert "0.tool_calls.1.arguments" not in reply
 
 
 @pytest.mark.parametrize("limit, is_json", [(10, False), (60, False), (150, False), (400, True), (900, True)])

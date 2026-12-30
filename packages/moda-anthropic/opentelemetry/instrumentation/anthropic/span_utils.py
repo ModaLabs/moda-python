@@ -459,26 +459,30 @@ def set_streaming_response_attributes(span, complete_response_events):
         _set_reply_with_thinking(span, prefix, [_streamed_block(event) for event in complete_response_events])
         return
 
+    text = ""
+    tool_call_index = 0
     for event in complete_response_events:
         set_span_attribute(span, f"{prefix}.finish_reason", event.get("finish_reason"))
         set_span_attribute(span, f"{prefix}.role", "assistant")
         if event.get("type") == "tool_use":
             set_span_attribute(
                 span,
-                f"{prefix}.tool_calls.0.id",
+                f"{prefix}.tool_calls.{tool_call_index}.id",
                 event.get("id"),
             )
             set_span_attribute(
                 span,
-                f"{prefix}.tool_calls.0.name",
+                f"{prefix}.tool_calls.{tool_call_index}.name",
                 event.get("name"),
             )
             tool_arguments = event.get("input")
             if tool_arguments is not None:
                 set_span_attribute(
                     span,
-                    f"{prefix}.tool_calls.0.arguments",
+                    f"{prefix}.tool_calls.{tool_call_index}.arguments",
                     tool_arguments,
                 )
-        else:
-            set_span_attribute(span, f"{prefix}.content", event.get("text"))
+            tool_call_index += 1
+        elif event.get("text"):
+            text += event.get("text")
+            set_span_attribute(span, f"{prefix}.content", text)
