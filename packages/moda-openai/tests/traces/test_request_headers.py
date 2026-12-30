@@ -68,6 +68,7 @@ def host():
 async def test_no_header_or_login_is_recorded(instrument_legacy, span_exporter, reader, host, name, how, is_async):
     if name == "embeddings" and how == "streamed":
         pytest.skip("embeddings do not stream")
+    reader.get_metrics_data()  # Drop what earlier tests left.
     client = (AsyncOpenAI if is_async else OpenAI)(
         api_key=SECRET,
         base_url=f"http://user:{SECRET}@{host}/v1?key={SECRET}",
