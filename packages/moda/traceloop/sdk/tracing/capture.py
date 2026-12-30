@@ -17,7 +17,7 @@ from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, attach, detach, set_value
 from opentelemetry.sdk.trace import Event, ReadableSpan, Span, SpanProcessor
 from opentelemetry.sdk.util import BoundedList
-from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME, GEN_AI_REQUEST_MODEL
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME
 from opentelemetry.semconv_ai import (
     SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY,
     LLMRequestTypeValues,
@@ -30,7 +30,7 @@ _SCOPES = "opentelemetry.instrumentation."
 _HTTP_SCOPES = (_SCOPES + "requests", _SCOPES + "urllib3")
 _EMBEDDING_SCOPES = tuple(_SCOPES + name for name in ("openai", "cohere", "mistralai", "ollama"))
 _URL_ATTRIBUTES = ("http.url", "http.target", "url.full", "url.path")
-_URL_CREDENTIALS = re.compile(r"^([a-z][a-z0-9+.-]*:)?//[^/?#]*@", re.IGNORECASE)
+_URL_CREDENTIALS = re.compile(r"^([\s<\"']*(?:[a-z][a-z0-9+.-]*:)?)//[^/?#]*@", re.IGNORECASE)
 # In a text, `//` starts a URL after a colon, a quote, a space or `<`. Elsewhere it is part of a path.
 _TEXT_CREDENTIALS = re.compile(r"(?:^|(?<=[\s<\"':]))//[^/?#\s]*@")
 _URL_HEADER = re.compile(r"\.header\.(location|content[-_]location|referer)$")
@@ -54,9 +54,6 @@ def _is_embedding_call(span: ReadableSpan) -> bool:
             attributes.get(SpanAttributes.LLM_REQUEST_TYPE) == LLMRequestTypeValues.EMBEDDING.value
             or attributes.get(GEN_AI_OPERATION_NAME) == "embeddings"
         )
-    # These two do not mark them. A Bedrock span is only here if the app turned its instrumentation on before `init`.
-    if _in_scope(span, _SCOPES + "bedrock"):
-        return bool(_BEDROCK_EMBEDDING_MODEL.search(str(attributes.get(GEN_AI_REQUEST_MODEL, ""))))
     # See mark_llama_index_embeddings. The name is the one before llama-index-core 0.10.20.
     return _in_scope(span, _SCOPES + "llamaindex") and (
         _starting_embedding.get() or span.name == "get_query_embedding.task")
@@ -181,6 +178,11 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
     # A URL can contain spaces, so its query is also looked for as a whole in the texts.
     urls = [str(recorded[key]) for key in _URL_ATTRIBUTES if key in recorded]
     queries = [match.group() for url in urls if (match := re.search(r"[?#].+", url, re.DOTALL))]
+    query_in_text = re.compile(r"[?#]\S*")
+    limit = getattr(span._attributes, "max_value_len", None)
+    if limit is not None and any(len(url) >= limit for url in urls):
+        # OpenTelemetry has cut the URL short, so where its query ends in a text is unknown.
+        queries, query_in_text = [], re.compile(r"[?#].*", re.DOTALL)
 
     def clean(value: Any) -> Any:
         """Cleans a text that can contain URLs."""
@@ -188,7 +190,7 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
             return value
         for query in queries:
             value = value.replace(query, "")
-        return re.sub(r"[?#]\S*", "", _TEXT_CREDENTIALS.sub("//", value))
+        return query_in_text.sub("", _TEXT_CREDENTIALS.sub("//", value))
 
     def clean_attribute(key: str, value: Any) -> Any:
         if isinstance(value, (list, tuple)):
@@ -201,7 +203,7 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
             if key in ("http.target", "url.path"):  # `//team@x/` is a path here
                 return value
             if key in _URL_ATTRIBUTES or _URL_HEADER.search(key):
-                return _URL_CREDENTIALS.sub(lambda match: f"{match.group(1) or ''}//", value)
+                return _URL_CREDENTIALS.sub(r"\1//", value)
         return clean(value)
 
     def clean_event(event: Event) -> Event:

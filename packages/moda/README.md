@@ -95,6 +95,8 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
   unless you use OpenTelemetry's own instrumentation. Chat calls of the OpenAI SDK
   carry the header either way.
 - **`EMBEDDINGS` also covers metrics.** Without it, embedding calls send neither spans nor metrics.
+  If your app turned Bedrock's instrumentation on before `moda.init`, its embedding calls
+  are still sent. Let Moda turn it on to leave them out.
 - **Spans your app creates itself**, or through OpenTelemetry instrumentation it turns on,
   are still sent to Moda when both use the same tracer provider. They are sent as recorded:
   those of `httpx` or `aiohttp`, for example, can contain whole URLs.

@@ -20,7 +20,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import set_span_in_context
+from opentelemetry.trace import StatusCode, set_span_in_context
 
 from traceloop.sdk.instruments import DEFAULT_INSTRUMENTS, Instruments
 from traceloop.sdk.tracing.capture import _without_source_lines, limit_capture
@@ -358,9 +358,6 @@ def pipeline(record_embeddings=False, limits=None):
     ("openai.v1", "openai.embeddings", {"llm.request.type": "embedding"}, True),
     ("cohere", "cohere.embed", {"llm.request.type": "embedding"}, True),
     ("mistralai", "embeddings", {"gen_ai.operation.name": "embeddings"}, True),
-    ("bedrock", "bedrock.completion", {"gen_ai.request.model": "titan-embed-text-v2:0"}, True),
-    ("bedrock", "chat", {"gen_ai.request.model": "nova-2-multimodal-embeddings-v1:0"}, True),
-    ("bedrock", "chat", {"gen_ai.request.model": "acme-embedded-assistant"}, False),
     ("llamaindex", "get_query_embedding.task", {}, True),
     ("llamaindex", "OpenAI.task", {}, False),
     ("cohere", "cohere.rerank", {"llm.request.type": "rerank"}, False),
@@ -414,6 +411,7 @@ def test_a_span_that_outlives_the_embedding_call_still_moves():
     ("http.response.header.content_location", ("example?q=two WORD",), ("example",)),
     ("http.response.header.location", ("//user:pass@h/a//b@c",), ("//h/a//b@c",)),
     ("http.response.header.content-location", ("https://h/s3://team@x/items",), ("https://h/s3://team@x/items",)),
+    ("http.request.header.referer", (' "https://user:pass@h/x"',), (' "https://h/x"',)),
     ("http.request.header.x-from", ("a https://user:pass@h/x",), ("a https://h/x",)),
     ("http.response.header.link", ("<https://user:pass@h/x>; rel=next",), ("<https://h/x>; rel=next",)),
     ("http.request.method", "GET", "GET"),
@@ -476,6 +474,16 @@ def test_long_values_are_cleaned_in_linear_time():
     tracer.start_span("GET", attributes={"http.response.header.x": (header, ":" * 300_000, "//" * 150_000)}).end()
     assert time.process_time() - started < 2  # the quadratic one took minutes
     assert moda.get_finished_spans()[0].attributes["http.response.header.x"][0] == header
+
+
+@pytest.mark.parametrize("limit", range(8, 40, 4))
+def test_errors_are_cleaned_when_the_url_is_cut_short(limit):
+    provider, moda, _ = pipeline(limits=SpanLimits(max_span_attribute_length=limit))
+    url = "http://host/down?token=S3CRET a S3CRET"
+    span = provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={"http.url": url})
+    span.set_status(StatusCode.ERROR, f"Failed: {url}")
+    span.end()
+    assert moda.get_finished_spans()[0].status.description == "Failed: http://host/down"
 
 
 def test_dropped_counts_are_kept():
