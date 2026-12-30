@@ -14,6 +14,8 @@
     is still too long, its text and tool calls are sent in separate attributes, without the
     thinking.
   - Replies without thinking are sent as before.
+- **A streamed Anthropic reply has all its text and tool calls.** Without thinking, only the
+  last tool call and the last block of text were sent.
 - The signature of Anthropic thinking, and redacted thinking, are no longer sent when an app
   passes a reply back in `messages`.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
