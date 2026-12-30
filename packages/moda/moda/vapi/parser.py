@@ -6,7 +6,7 @@ that is null, missing or of the wrong type is treated as absent.
 
 import json
 import math
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from moda.vapi.types import (
     VapiAnalysis,
@@ -69,11 +69,34 @@ def as_json(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, default=str)
 
 
+def _records(value: Any) -> list[Any]:
+    return [item for item in as_list(value) if as_dict(item)]
+
+
+# How the fields that can be in two places are read. Any other field is used as it is.
+_READERS: dict[str, Callable[[Any], Any]] = {
+    "messages": _records,
+    "transfers": _records,
+    "costs": _records,
+    "performanceMetrics": as_dict,
+    "cost": as_number,
+    "startedAt": as_identifier,
+    "endedAt": as_identifier,
+    "endedReason": as_identifier,
+    "number": as_identifier,
+    "summary": as_text,
+}
+
+
+def _is_usable(key: str, value: Any) -> bool:
+    return _READERS.get(key, lambda item: item)(value) not in (None, "", [], {})
+
+
 def _with_defaults(first: Any, second: Any) -> dict[str, Any]:
-    """`first`, with the fields it lacks (or has empty) taken from `second`."""
+    """`first`, with the fields it lacks (or has empty, or of a wrong type) taken from `second`."""
     merged = dict(as_dict(first))
     for key, value in as_dict(second).items():
-        if merged.get(key) in (None, "", [], {}):
+        if key not in merged or (not _is_usable(key, merged[key]) and _is_usable(key, value)):
             merged[key] = value
     return merged
 
@@ -170,25 +193,33 @@ def _normalize_messages(artifact: Any) -> list[dict[str, Any]]:
     return [_normalize_message(message) for message in messages if isinstance(message, dict)]
 
 
-def _turn_latencies(artifact: Any) -> list[Any]:
-    latencies = as_dict(as_dict(artifact).get("performanceMetrics")).get("turnLatencies")
-    return [as_dict(latency) for latency in as_list(latencies)]
-
-
-def _find_latency(latencies: list[Any], turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
-    """The latency of one assistant turn.
+class _Latencies:
+    """Finds the latency of each assistant turn.
 
     An entry can name its turn. Vapi's documented entries do not: there is one
-    for each reply to the caller, so an opening greeting has none.
+    for each reply to the caller, so an opening greeting has none. The older
+    shape, which has `totalLatency`, has one for each assistant turn.
     """
-    for latency in latencies:
-        if latency.get("turnIndex") == turn_index:
-            return latency or None
-    named = any(as_number(latency.get("turnIndex")) is not None for latency in latencies)
-    position = turn_index if named else reply_index
-    if position is None or not 0 <= position < len(latencies):
-        return None
-    return latencies[position] or None
+
+    def __init__(self, artifact: Any) -> None:
+        entries = as_dict(as_dict(artifact).get("performanceMetrics")).get("turnLatencies")
+        self._entries: list[Any] = [as_dict(entry) for entry in as_list(entries)]
+        self._by_turn: dict[float, VapiTurnLatency] = {}
+        for entry in self._entries:
+            named_turn = as_number(entry.get("turnIndex"))
+            if named_turn is not None:
+                self._by_turn.setdefault(named_turn, entry)
+        self._one_per_turn = bool(self._by_turn) or any(
+            as_number(entry.get("totalLatency")) is not None for entry in self._entries
+        )
+
+    def find(self, turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
+        if turn_index in self._by_turn:
+            return self._by_turn[turn_index]
+        position = turn_index if self._one_per_turn else reply_index
+        if position is None or not 0 <= position < len(self._entries):
+            return None
+        return self._entries[position] or None
 
 
 def _extract_calls(message: dict[str, Any], results: dict[str, str], first_index: int) -> list[ExtractedToolCall]:
@@ -224,7 +255,7 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
         result. System messages are left out.
     """
     messages = _normalize_messages(artifact)
-    latencies = _turn_latencies(artifact)
+    latencies = _Latencies(artifact)
     results: dict[str, str] = {
         message["tool_call_id"]: message["content"]
         for message in messages
@@ -250,7 +281,7 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
                 turn["userMessage"] = user_message
             # A message of only tool calls is not the reply yet: that is the next one with text.
             is_reply = user_message is not None and bool(message["content"])
-            timing = _find_latency(latencies, turn_index, reply_index if is_reply else None)
+            timing = latencies.find(turn_index, reply_index if is_reply else None)
             if timing is not None:
                 turn["timing"] = timing
             timeline.append({**times, "kind": "turn", "content": message["content"], "turn": turn})
@@ -393,4 +424,4 @@ def get_turn_timing(
     turns = extract_turns(artifact)
     if 0 <= turn_index < len(turns):
         return turns[turn_index].get("timing")
-    return _find_latency(_turn_latencies(artifact), turn_index, turn_index)
+    return _Latencies(artifact).find(turn_index, turn_index)
