@@ -81,12 +81,11 @@ def as_json(value: Any) -> str:
 # A list is only as good as its records: one that Moda can read nothing from must
 # not hide a copy that it can.
 def _messages(value: Any) -> list[Any]:
-    found = [_normalize_message(item) for item in as_list(value) if isinstance(item, dict)]
     return [
         message
-        for message in found
+        for message in _normalize_messages({"messages": value})
         if message["role"] in ("user", "assistant", "tool", "tool_calls")
-        and (message["content"] or message.get("is_empty_result") or any(map(as_dict, message["tool_calls"])))
+        and (message["content"] or message["is_empty_result"] or _extract_calls(message, {}, 0))
     ]
 
 
@@ -99,7 +98,7 @@ def _transfers(value: Any) -> list[Any]:
 
 
 def _costs(value: Any) -> list[Any]:
-    return [item for item in as_list(value) if as_number(as_dict(item).get("cost")) is not None]
+    return [item for item in as_list(value) if extract_costs([item])]
 
 
 # How the fields that can be in two places are read. Any other field is used as it is.
@@ -210,6 +209,7 @@ def _normalize_message(raw: dict[str, Any]) -> dict[str, Any]:
     tool_calls = as_list(raw.get("tool_calls")) or as_list(raw.get("toolCalls"))
     tool_call_id = as_identifier(raw.get("tool_call_id")) or as_identifier(raw.get("toolCallId"))
     text = as_text(raw.get("content")) or as_text(raw.get("message"))
+    is_empty_result = False
 
     if role in _ASSISTANT_ROLES:
         role = "assistant"
@@ -220,9 +220,11 @@ def _normalize_message(raw: dict[str, Any]) -> dict[str, Any]:
     elif role in _TOOL_RESULT_ROLES or tool_call_id:
         role = "tool"
         text = as_json(raw.get("result")) or text or as_json(raw.get("content"))
-        message["is_empty_result"] = not text and "" in (raw.get("result"), raw.get("content"))
+        is_empty_result = not text and "" in (raw.get("result"), raw.get("content"))
 
-    message.update(role=role, content=text, tool_calls=tool_calls, tool_call_id=tool_call_id)
+    message.update(
+        role=role, content=text, tool_calls=tool_calls, tool_call_id=tool_call_id, is_empty_result=is_empty_result
+    )
     return message
 
 

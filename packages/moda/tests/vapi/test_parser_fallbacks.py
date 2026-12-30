@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 PAYLOAD = json.loads((Path(__file__).parent / "end_of_call_report.json").read_text())["payload"]
+REPORT = {"type": "end-of-call-report"}
 SYSTEM_ONLY = [{"role": "system", "message": "Be brief"}]
 
 
@@ -31,6 +32,21 @@ def test_a_wrong_type_in_the_call_does_not_hide_the_field_beside_it(junk):
     assert call["artifact"]["transfers"] == report["artifact"]["transfers"]
     assert (call["costs"], call["cost"]) == (report["costs"], 2)
     assert payload == before
+
+
+def test_a_copy_that_records_nothing_does_not_hide_the_one_beside_it():
+    said = [{"role": "user", "message": "Hi"}]
+    costs = [{"type": "voice", "cost": 1}]
+    nothing = [{"role": "assistant", "content": "", "is_empty_result": True}]
+    own = {"artifact": {"messages": nothing}, "costs": [{"cost": 1}]}
+    report = {**REPORT, "call": own, "artifact": {"messages": said}, "costs": costs}
+    call = normalize_payload({"message": report})["call"]
+    assert (call["artifact"]["messages"], call["costs"]) == (said, costs)
+
+    unnamed = [{"role": "assistant", "content": None, "toolCalls": [{}]}]
+    own = {"artifact": {"messages": unnamed}}
+    call = normalize_payload({"message": {**REPORT, "call": own, "artifact": {"messages": said}}})["call"]
+    assert call["artifact"]["messages"] == unnamed
 
 
 def test_a_wrong_type_beside_the_call_replaces_nothing():
