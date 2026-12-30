@@ -1,6 +1,6 @@
 import json
 import logging
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from contextvars import Context
 import pydantic
 import re
@@ -718,7 +718,7 @@ def _traced_request(kwargs: dict, call: dict, span: Optional[Span]) -> TracedDat
 def _in_background(kwargs: dict) -> bool:
     """Whether the request sent asks for it. `extra_body` overrides the arguments."""
     extra = kwargs.get("extra_body")
-    if isinstance(extra, dict) and "background" in extra:
+    if isinstance(extra, Mapping) and "background" in extra:
         return bool(extra["background"])
     return bool(kwargs.get("background"))
 

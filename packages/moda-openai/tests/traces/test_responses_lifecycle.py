@@ -7,6 +7,7 @@ and the newest `openai` that has the Responses API.
 import copy
 import json
 import threading
+from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -386,9 +387,11 @@ async def test_background_stream_can_be_left_and_collected_later(api, only_span)
     assert only_span().attributes["gen_ai.completion.0.content"] == "Hi there"
 
 
-async def test_background_stream_whose_events_do_not_say_so(api, only_span):
+@pytest.mark.parametrize("mapping", [dict, UserDict])
+async def test_background_stream_whose_events_do_not_say_so(api, only_span, mapping):
     # Only the request, through `extra_body`, says that it runs in the background.
-    await api.read(await api.create(Events(streamed(COMPLETED, "Hi")[:2]), stream=True, **BACKGROUND))
+    start, extra_body = Events(streamed(COMPLETED, "Hi")[:2]), mapping(background=True)
+    await api.read(await api.create(start, stream=True, extra_body=extra_body))
     await api.retrieve(COMPLETED)
     assert only_span().status.status_code is StatusCode.OK
     assert only_span().attributes["gen_ai.completion.0.content"] == "Hi there"
