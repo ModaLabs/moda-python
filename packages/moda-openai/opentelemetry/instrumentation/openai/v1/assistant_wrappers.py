@@ -16,7 +16,6 @@ from opentelemetry.instrumentation.openai.shared.event_models import (
 from opentelemetry.instrumentation.openai.utils import (
     _with_tracer_wrapper,
     dont_throw,
-    record_exception,
     should_emit_events,
 )
 from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
@@ -137,7 +136,7 @@ def messages_list_wrapper(tracer, wrapped, instance, args, kwargs):
     with trace.use_span(span, end_on_exit=False):
         if exception := run.get("exception"):
             span.set_attribute(ERROR_TYPE, exception.__class__.__name__)
-            record_exception(span, exception)
+            span.record_exception(exception)
             span.set_status(Status(StatusCode.ERROR, str(exception)))
             span.end()
             return response
@@ -324,7 +323,7 @@ def runs_create_and_stream_wrapper(tracer, wrapped, instance, args, kwargs):
             return response
         except Exception as e:
             span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-            record_exception(span, e)
+            span.record_exception(e)
             span.set_status(Status(StatusCode.ERROR, str(e)))
             span.end()
             raise

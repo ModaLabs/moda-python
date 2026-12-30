@@ -40,7 +40,6 @@ from opentelemetry.instrumentation.openai.utils import (
     _with_chat_telemetry_wrapper,
     dont_throw,
     is_openai_v1,
-    record_exception,
     run_async,
     should_emit_events,
     should_send_prompts,
@@ -117,7 +116,7 @@ def chat_wrapper(
                 exception_counter.add(1, attributes=attributes)
 
             span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-            record_exception(span, e)
+            span.record_exception(e)
             span.set_status(Status(StatusCode.ERROR, str(e)))
             span.end()
 
@@ -218,7 +217,7 @@ async def achat_wrapper(
                 exception_counter.add(1, attributes=attributes)
 
             span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-            record_exception(span, e)
+            span.record_exception(e)
             span.set_status(Status(StatusCode.ERROR, str(e)))
             span.end()
 

@@ -37,7 +37,6 @@ from opentelemetry.instrumentation.openai.shared import (
 from opentelemetry.instrumentation.openai.utils import (
     _with_tracer_wrapper,
     dont_throw,
-    record_exception,
     should_send_prompts,
 )
 
@@ -806,7 +805,7 @@ def _set_outcome(traced: TracedData, span: Span, exception: Optional[BaseExcepti
         span.set_attribute(ERROR_TYPE, name)
         # The message can repeat the prompt.
         if traced.trace_content:
-            record_exception(span, exception)
+            span.record_exception(exception)
         span.set_status(StatusCode.ERROR, str(exception) if traced.trace_content else name)
     elif traced.error or traced.status == "failed":
         error = traced.error or {}

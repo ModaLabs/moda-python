@@ -9,7 +9,6 @@ from typing import (
     cast,
 )
 import inspect
-import traceback
 import warnings
 import types
 
@@ -90,14 +89,6 @@ def aentity_class(
     )
 
 
-def _record_exception(span, exception):
-    """Record an exception without the ones that it contains or that caused it, which can quote request headers."""
-    if span.is_recording():
-        stacktrace = ["Traceback (most recent call last):\n", *traceback.format_tb(exception.__traceback__)]
-        stacktrace += traceback.format_exception_only(type(exception), exception)
-        span.record_exception(exception, attributes={"exception.stacktrace": "".join(stacktrace)})
-
-
 def _handle_generator(span, res):
     # for some reason the SPAN_KEY is not being set in the context of the generator, so we re-set it
     context_api.attach(trace.set_span_in_context(span))
@@ -106,7 +97,7 @@ def _handle_generator(span, res):
             yield item
     except Exception as e:
         span.set_status(Status(StatusCode.ERROR, str(e)))
-        _record_exception(span, e)
+        span.record_exception(e)
         raise
     finally:
         span.end()
@@ -121,7 +112,7 @@ async def _ahandle_generator(span, ctx_token, res):
             yield part
     except Exception as e:
         span.set_status(Status(StatusCode.ERROR, str(e)))
-        _record_exception(span, e)
+        span.record_exception(e)
         raise
     finally:
         span.end()
@@ -270,7 +261,7 @@ def entity_method(
                         return res
                     except Exception as e:
                         span.set_status(Status(StatusCode.ERROR, str(e)))
-                        _record_exception(span, e)
+                        span.record_exception(e)
                         raise
                     finally:
                         _cleanup_span(span, ctx_token)
@@ -289,7 +280,7 @@ def entity_method(
                     res = fn(*args, **kwargs)
                 except Exception as e:
                     span.set_status(Status(StatusCode.ERROR, str(e)))
-                    _record_exception(span, e)
+                    span.record_exception(e)
                     _cleanup_span(span, ctx_token)
                     raise
 
