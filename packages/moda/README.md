@@ -293,15 +293,16 @@ are ignored without a warning, even though the trace itself arrives.
   writes queued for HTTP. In asyncio code, use `await
   asyncio.to_thread(moda.flush)`, which does not block the event loop.
   `moda.state.flush_state_writes_async()` waits only for the HTTP queue, not for
-  spans. A normal interpreter exit flushes too, waiting up to 10 seconds for
-  queued writes; `os._exit`, a `multiprocessing` worker that ends and a killed
+  spans. A normal interpreter exit flushes too, waiting about 10 seconds at
+  most for queued writes, or longer if the server answers very slowly; `os._exit`, a `multiprocessing` worker that ends and a killed
   sandbox do not.
 - **Inside a span that Moda exports**, the write is sent with that span, when
   it ends, as a `moda.state_write` event. Only Moda gets the event: it is not on
   the span that your other exporters see. If the write names no user or
   conversation, it gets those of the span. To report shared state from a span
   that has a user, use a writer with `span_events=False`. Under any other span,
-  or with a custom `exporter`, the write goes over HTTP with the span's trace ID.
+  with a custom `exporter`, or when the span is too large to carry it, the write
+  goes over HTTP with the span's trace ID.
   `span_events=True` also puts writes on such spans: only use it if they reach
   Moda. Every exporter of the span then gets them, and a span that fills up with
   later events can lose them.
@@ -326,7 +327,9 @@ are ignored without a warning, even though the trace itself arrives.
   `TRACELOOP_TRACE_CONTENT=false`, Moda leaves prompts and output out of your
   traces, but each write you report is still sent with its content, because your
   code reports it explicitly. `moda.init(enabled=False)`
-  and `TRACELOOP_TRACING_ENABLED=false` do stop them, unless you pass `api_key` to the writer.
+  and `TRACELOOP_TRACING_ENABLED=false` do stop them, unless you pass `api_key`
+  to the writer. A write on a span that has already ended still goes with that
+  span, and so does one that `span_events=True` put on another exporter's span.
 - **Limits:** 64 KiB for `value`, `fields` and `before` together, and 32 levels
   of nesting. At most 5,000 writes or 64 MiB wait to be sent. What does not fit
   is dropped and reported.

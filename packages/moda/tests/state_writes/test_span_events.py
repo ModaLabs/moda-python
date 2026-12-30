@@ -1,9 +1,11 @@
 import asyncio
 import contextvars
+import copy
 import functools
 import gc
 import json
 import threading
+from collections import deque
 
 import pytest
 from opentelemetry import trace
@@ -16,6 +18,7 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 import traceloop.sdk.tracing.tracing as tracing
 import moda
 from moda import state
+from traceloop.sdk.tracing.state_events import Route
 
 ROW = {"store": "memories", "op": "upsert"}
 
@@ -210,6 +213,7 @@ def test_a_span_moda_skips_goes_over_http(turn, ingest, make_writer, monkeypatch
         {"value": 1, "write_id": "has space"},
         {"value": 1, "at": 0},
         {"value": 1, "user_id": "u" * 600},
+        {"value": [1.2e-6] * 7500},
     ],
 )
 def test_a_write_moda_may_refuse_goes_over_http_to_hear_of_it(turn, ingest, make_writer, write):
@@ -340,6 +344,65 @@ def test_a_large_batch_is_sent_in_several_requests(ingest, make_writer, spans, w
     processor.shutdown()
 
 
+def test_a_span_that_is_too_large_leaves_its_writes_to_http(ingest, make_writer):
+    """With the real exporter: the span is within ingest's limit, and with its writes would not be."""
+
+    def mask(span):
+        for event in span.events:
+            if event.name == state.STATE_WRITE_EVENT:
+                text = event.attributes[state.STATE_WRITE_ATTRIBUTE].replace("PRIVATE", "masked")
+                event._attributes = {state.STATE_WRITE_ATTRIBUTE: text}
+
+    processor = tracing.get_default_span_processor(
+        api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}, before_end=mask
+    )
+    traces = []
+
+    def respond(n):
+        path, _, body = ingest.requests[n - 1]
+        if path == "/v1/traces":
+            traces.append(body)
+            return 200, ""
+        return 202
+
+    ingest.respond = respond
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    writer = make_writer()
+    writer.record_state_write(**ROW, key="before", value=1)
+    attributes = {"ordinary": "o" * 4_900_000, "moda.user_id": "u1", "moda.conversation_id": "c1"}
+    with provider.get_tracer("t").start_as_current_span("turn", attributes=attributes) as span:
+        span.add_event("the app's own")
+        for i in range(3):
+            writer.record_state_write(**ROW, key=str(i), value="PRIVATE" + "x" * 60_000)
+    processor.force_flush()
+    assert writer.flush(10)
+    (body,) = traces
+    assert 4_900_000 < len(body) < 5_000_000
+    assert b"the app's own" in body and state.STATE_WRITE_EVENT.encode() not in body
+    sent = [w for path, _, b in ingest.requests if path != "/v1/traces" for w in json.loads(b)["writes"]][1:]
+    assert [(w["key"], w["sequence"], w["userId"], w["conversationId"]) for w in sent] == [
+        (str(i), i + 1, "u1", "c1") for i in range(3)
+    ]
+    assert {w["traceId"] for w in sent} == {trace.format_trace_id(span.get_span_context().trace_id)}
+    assert all(w["value"].startswith("masked") for w in sent)
+    processor.shutdown()
+
+
+def test_a_write_taken_back_while_its_span_ends_does_not_raise(ingest):
+    """`add`, on another thread, can empty the queue between any two steps of `attach`."""
+
+    class Emptied(deque):
+        def __bool__(self):
+            return True
+
+    events_ = moda_processor(ingest.url)._moda_state_events
+    span = TracerProvider().get_tracer("t").start_span("turn")
+    context = span.get_span_context()
+    events_._waiting[context.trace_id, context.span_id] = Emptied()
+    assert events_.attach(span) is span
+
+
 def test_span_postprocess_callback_can_filter_the_writes(turn, ingest, make_writer):
     seen = []
 
@@ -357,9 +420,10 @@ def test_span_postprocess_callback_can_filter_the_writes(turn, ingest, make_writ
     assert len(turn.exporter.get_finished_spans()) == 1 and not events(turn.exporter)
 
 
-def test_later_processors_see_what_the_callback_changed(turn, ingest, make_writer):
+@pytest.mark.parametrize("keep", [lambda event: event, copy.copy], ids=["the same events", "copies"])
+def test_later_processors_see_what_the_callback_changed(turn, ingest, make_writer, keep):
     def scrub(span):
-        span._events = [event for event in span.events if event.name != "private"]
+        span._events = [keep(event) for event in span.events if event.name != "private"]
         span._attributes = {"scrubbed": True}
 
     processor = tracing.get_default_span_processor(
@@ -386,8 +450,9 @@ def test_a_write_that_comes_as_the_span_ends_does_not_remove_earlier_ones(turn, 
         def on_end(self, ended):
             events_ = processor._moda_state_events
             # What a thread does that saw the span still recording a moment ago.
-            assert events_.add(live, state.STATE_WRITE_EVENT, state.STATE_WRITE_ATTRIBUTE, "{}", lambda: True) is False
+            assert events_.add(live, state.STATE_WRITE_EVENT, state.STATE_WRITE_ATTRIBUTE, "{}", route) is False
 
+    route = Route(lambda: True, lambda events, span: None)
     processor = moda_processor(ingest.url)
     with turn(processors=[LateWrite(), processor]) as live:
         writer.record_state_write(**ROW, key="earlier", value=1)

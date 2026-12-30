@@ -56,17 +56,19 @@ from typing import (
     Mapping,
     Optional,
     Pattern,
+    Sequence,
     TypedDict,
     Union,
 )
 
 from opentelemetry import trace
+from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.trace import Span
 
 from moda.experiments._rules import USER_AGENT, _suppress_instrumentation
 from traceloop.sdk import DEFAULT_ENDPOINT
 from traceloop.sdk.config import is_tracing_enabled
-from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_BYTES, SpanStateEvents, authorization_of
+from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_BYTES, Route, SpanStateEvents, authorization_of
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -426,8 +428,12 @@ def _would_be_stored(wire: Mapping[str, Any]) -> bool:
     else:
         has_content = op == "delete" or "value" in wire
     now = time.time()
+    content = _dumps([wire.get(name) for name in ("value", "fields", "before")])
+    # JavaScript writes 1.2e-06 as 0.0000012, up to 3 characters longer.
+    size = len(content.encode()) + 3 * content.count("e-0")
     return (
         has_content
+        and size <= MAX_STATE_WRITE_VALUE_BYTES
         and isinstance(wire.get("fields", {}), dict)
         and all(_depth(wire.get(name)) <= _MAX_DEPTH for name in ("value", "fields", "before"))
         and _STORE.fullmatch(wire["store"]) is not None
@@ -436,6 +442,15 @@ def _would_be_stored(wire: Mapping[str, Any]) -> bool:
         and all(len(wire.get(name, "")) <= 256 for name in ("key", "userId", "conversationId"))
         and _iso_time(now - 729 * 86400) <= wire["at"] <= _iso_time(now + 86000)
     )
+
+
+def _give_owner(wire: Dict[str, Any], span: Any) -> None:
+    """Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner."""
+    attributes = getattr(span, "attributes", None) or {}
+    for name, attribute in (("userId", "moda.user_id"), ("conversationId", "moda.conversation_id")):
+        inherited = attributes.get(attribute)
+        if not wire.get(name) and isinstance(inherited, str) and 0 < len(inherited) <= 512:
+            wire[name] = inherited
 
 
 def _has_room(span: Span, size: int) -> bool:
@@ -627,19 +642,25 @@ class StateWriter:
             with self._changed:
                 text = self._stamp(_dumps(wire))
             if moda_events is not None:
-                wanted = functools.partial(_still_on, self._follows_init)
-                if moda_events.add(span, STATE_WRITE_EVENT, STATE_WRITE_ATTRIBUTE, text, wanted):  # type: ignore[arg-type]
+                route = Route(functools.partial(_still_on, self._follows_init), self._send_instead)
+                if moda_events.add(span, STATE_WRITE_EVENT, STATE_WRITE_ATTRIBUTE, text, route):  # type: ignore[arg-type]
                     return True
             elif _has_room(span, len(text.encode())):
                 span.add_event(STATE_WRITE_EVENT, {STATE_WRITE_ATTRIBUTE: text})
                 return True
-        # Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner.
-        attributes = getattr(span, "attributes", None) or {}
-        for name, attribute in (("userId", "moda.user_id"), ("conversationId", "moda.conversation_id")):
-            inherited = attributes.get(attribute)
-            if not wire.get(name) and isinstance(inherited, str) and 0 < len(inherited) <= 512:
-                wire[name] = inherited
+        _give_owner(wire, span)
         return False
+
+    def _send_instead(self, events: Sequence[Event], span: ReadableSpan) -> None:
+        """Queue for HTTP the writes of a span that is too large to carry them. Runs as the span is exported."""
+        for event in events:
+            try:
+                wire = json.loads(str((event.attributes or {})[STATE_WRITE_ATTRIBUTE]))
+                _give_owner(wire, span)
+                wire["traceId"] = trace.format_trace_id(span.get_span_context().trace_id)
+                self._enqueue(wire)
+            except Exception as error:
+                self._report(error, "Moda state write could not leave its span")
 
     def _stamp(self, text: str) -> str:
         """Add the write's place among this writer's writes: it orders those of one millisecond."""
@@ -650,8 +671,8 @@ class StateWriter:
     def _enqueue(self, wire: Dict[str, Any]) -> None:
         text = _dumps(wire)
         with self._changed:
-            # Numbered and queued in one step, so the queue is in sequence order.
-            body = self._stamp(text).encode()
+            # Numbered and queued in one step, so the queue is in sequence order. One from a span has its number.
+            body = (text if "sequence" in wire else self._stamp(text)).encode()
             if len(_BODY_START) + len(body) + len(_BODY_END) > _MAX_BODY_BYTES:
                 raise StateWriteError(f"Moda state write is over the {_MAX_BODY_BYTES}-byte request limit; dropped")
             if len(self._queue) >= _MAX_QUEUED_WRITES or self._queued_bytes + len(body) > _MAX_QUEUED_BYTES:

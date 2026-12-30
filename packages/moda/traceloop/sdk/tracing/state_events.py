@@ -7,7 +7,7 @@ get the agent's state, and OpenTelemetry silently drops events past its limits.
 import copy
 import weakref
 from collections import deque
-from typing import Callable, Deque, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.trace import Event, ReadableSpan, Span
@@ -25,14 +25,37 @@ MAX_REQUEST_BYTES = 4_000_000
 Export = Callable[[Sequence[ReadableSpan]], SpanExportResult]
 
 
-#: Set on a copy that carries state writes: the events it was given.
-_ADDED = "_moda_state_writes"
+class Route(NamedTuple):
+    """How the writer of a state write wants it handled once it waits for a span."""
+
+    #: Whether to send it still, asked when the span ends.
+    wanted: Callable[[], bool]
+    #: Sends events that their span turned out to have no room for another way. Must not raise.
+    instead: Callable[[Sequence[Event], ReadableSpan], None]
 
 
 class _Waiting(NamedTuple):
     event: Event
     size: int
-    wanted: Callable[[], bool]
+    route: Route
+
+
+#: Set on a copy that carries state writes: what it was given.
+_ADDED = "_moda_state_writes"
+
+
+def _separate(carrying: ReadableSpan, before: Sequence[Event]) -> Tuple[List[Event], List[Event]]:
+    """The state writes on `carrying`, and its other events. Events the span had `before` are never state writes.
+
+    By name, because a callback may have replaced the events with copies.
+    """
+    names = {write.event.name for write in getattr(carrying, _ADDED)}
+    old = {id(event) for event in before}
+    writes: List[Event] = []
+    others: List[Event] = []
+    for event in carrying.events:
+        (writes if event.name in names and id(event) not in old else others).append(event)
+    return writes, others
 
 
 def _set_events(span: ReadableSpan, events: Sequence[Event], dropped: int) -> None:
@@ -66,8 +89,8 @@ class SpanStateEvents:
         self._duplicates = duplicates
         self._waiting: Dict[Tuple[int, int], Deque[_Waiting]] = {}
 
-    def add(self, span: Span, name: str, attribute: str, text: str, wanted: Callable[[], bool]) -> bool:
-        """Send `text` with the span, if it is still `wanted` when the span ends.
+    def add(self, span: Span, name: str, attribute: str, text: str, route: Route) -> bool:
+        """Send `text` with the span, if it is still wanted when the span ends.
 
         False when the span will not be exported, or carries enough already.
         """
@@ -81,7 +104,7 @@ class SpanStateEvents:
         size = len(text.encode())
         if size + sum(other.size for other in list(waiting)) > MAX_SPAN_STATE_BYTES:
             return False
-        added = _Waiting(Event(name, {attribute: text}), size, wanted)
+        added = _Waiting(Event(name, {attribute: text}), size, route)
         waiting.append(added)
         if span.is_recording():
             return True
@@ -98,37 +121,53 @@ class SpanStateEvents:
         waiting = self._waiting.pop(_key(span.get_span_context()), None)
         added = []
         while waiting:
-            write = waiting.popleft()
-            if write.wanted():
-                added.append(write.event)
+            try:
+                write = waiting.popleft()
+            except IndexError:  # `add`, on another thread, took back the last one
+                break
+            if write.route.wanted():
+                added.append(write)
         if not added:
             return span
         carrying = copy.copy(span)
-        _set_events(carrying, [*span.events, *added], span.dropped_events)
+        _set_events(carrying, [*span.events, *(write.event for write in added)], span.dropped_events)
         setattr(carrying, _ADDED, added)
         return carrying
 
     @staticmethod
     def copy_back(carrying: ReadableSpan, span: ReadableSpan) -> None:
         """Give `span` what a callback changed on its copy, for later processors. Not the state writes."""
-        added = {id(event) for event in getattr(carrying, _ADDED)}
-        events = [event for event in carrying.events if id(event) not in added]
+        _, events = _separate(carrying, span.events)
         dropped = span.dropped_events
         vars(span).update({name: value for name, value in vars(carrying).items() if name != _ADDED})
         _set_events(span, events, dropped)
 
     @staticmethod
     def split(export: Export) -> Export:
-        """`export`, in more than one request when a batch with state writes is too large for one."""
+        """`export`, in more than one request when a batch with state writes is too large for one.
+
+        A span that is too large on its own goes without its writes, which its writer sends another way.
+        """
 
         def splitting(spans: Sequence[ReadableSpan]) -> SpanExportResult:
-            if len(spans) < 2 or not any(hasattr(span, _ADDED) for span in spans):
+            if not any(hasattr(span, _ADDED) for span in spans) or encode_spans(spans).ByteSize() <= MAX_REQUEST_BYTES:
                 return export(spans)
-            if encode_spans(spans).ByteSize() <= MAX_REQUEST_BYTES:
-                return export(spans)
+            if len(spans) == 1:
+                return export([_without_writes(spans[0])])
             middle = len(spans) // 2
             results = [splitting(spans[:middle]), splitting(spans[middle:])]
             failed = any(result is not SpanExportResult.SUCCESS for result in results)
             return SpanExportResult.FAILURE if failed else SpanExportResult.SUCCESS
 
         return splitting
+
+
+def _without_writes(carrying: ReadableSpan) -> ReadableSpan:
+    # Every writer of a span has the key and endpoint of its processor, so the first can send for all.
+    route: Route = getattr(carrying, _ADDED)[0].route
+    writes, others = _separate(carrying, ())
+    bare = copy.copy(carrying)
+    delattr(bare, _ADDED)
+    _set_events(bare, others, carrying.dropped_events)
+    route.instead(writes, bare)
+    return bare
