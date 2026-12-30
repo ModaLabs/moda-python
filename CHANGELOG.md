@@ -1,3 +1,27 @@
+## Unreleased
+
+### Fixed
+
+- **Vapi calls keep their transcript when the end-of-call report has the shape Vapi
+  documents**: `artifact`, `analysis`, `customer` and costs beside `call`, role
+  `bot`, text in `message`, and `toolCalls` and `toolCallId` on tool messages.
+  Only the call itself was recorded. The older shape still works.
+- `process_vapi_end_of_call_report` never raises. A null `customer` or
+  `performanceMetrics` used to fail the webhook it was called from.
+- Every message of a Vapi call is now in the call's conversation, in order.
+  Turns and tool calls used to be in a conversation of their own. That includes
+  tool results, the last thing a caller says, and words said more than once.
+- `TRACELOOP_TRACE_CONTENT=false` now applies to Vapi calls too.
+- Vapi latencies are no longer shifted by one when the assistant speaks first.
+- Vapi's charge for voicemail detection is no longer added to the voice cost.
+
+### Changed
+
+- **What a Vapi caller says is in a span of its own, `vapi.user.{index}`**, and no
+  longer in the `llm.prompts` attributes of the assistant's `vapi.turn.{index}`. A
+  tool result has a span too, `vapi.tool_result.{name}`.
+- Vapi spans have the times stated in the report, not the time it was processed.
+
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
 Upgrade both packages together: `pip install -U moda-ai`. With `moda-ai` 0.1.7

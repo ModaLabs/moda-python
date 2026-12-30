@@ -27,7 +27,10 @@ class VapiToolCallFunction(TypedDict):
 
 
 class VapiToolCall(TypedDict):
-    """Tool call made by the assistant."""
+    """Tool call made by the assistant.
+
+    In `VapiMessage.toolCalls` and in `VapiMessage.tool_calls`.
+    """
 
     id: str
     """Unique ID for this tool call."""
@@ -40,10 +43,18 @@ class VapiToolCall(TypedDict):
 
 
 class VapiMessage(TypedDict, total=False):
-    """Message in the conversation."""
+    """Message in the conversation.
 
-    role: Literal["system", "user", "assistant", "tool", "function"]
+    Vapi documents `role`, `message`, `time` and `endTime`, with `toolCalls` on
+    a tool call and `toolCallId`, `name` and `result` on its result. The
+    OpenAI-style names (`content`, `tool_calls`, `tool_call_id`) are read too.
+    """
+
+    role: Literal["system", "user", "bot", "assistant", "tool_calls", "tool_call_result", "tool", "function"]
     """Role of the message sender."""
+
+    message: str
+    """Message text (Vapi's name for it)."""
 
     content: str
     """Message content."""
@@ -56,6 +67,24 @@ class VapiMessage(TypedDict, total=False):
 
     tool_calls: list[VapiToolCall]
     """Tool calls made by the assistant."""
+
+    toolCalls: list[VapiToolCall]
+    """Tool calls made by the assistant (Vapi's name for them)."""
+
+    toolCallId: str
+    """Tool call ID, on a tool result (Vapi's name for it)."""
+
+    result: str
+    """What the tool returned, on a tool result."""
+
+    time: float
+    """When the message started, in epoch milliseconds."""
+
+    endTime: float
+    """When the message ended, in epoch milliseconds."""
+
+    secondsFromStart: float
+    """Seconds from the start of the call."""
 
     timestamp: float
     """Timestamp of the message."""
@@ -77,8 +106,40 @@ class VapiNode(TypedDict, total=False):
     """Variables set in this node."""
 
 
+class VapiTransferDestination(TypedDict, total=False):
+    """Where a call was transferred."""
+
+    type: str
+    """"number", "sip" or "assistant"."""
+
+    number: str
+    """Phone number, for a number destination."""
+
+    sipUri: str
+    """SIP URI, for a SIP destination."""
+
+    assistantName: str
+    """Assistant, for an assistant destination."""
+
+    name: str
+    """Name of the destination, for reference."""
+
+
 class VapiTransfer(TypedDict, total=False):
-    """Squad transfer record."""
+    """Transfer record.
+
+    Vapi documents `destination`, `mode`, `status` and `transcript`. The
+    assistant names are of the older squad transfer shape.
+    """
+
+    destination: VapiTransferDestination
+    """Where the call was transferred."""
+
+    mode: str
+    """Transfer mode, such as "blind-transfer"."""
+
+    transcript: str
+    """Transcript or announcement of the transfer."""
 
     fromAssistant: str
     """Source assistant identifier."""
@@ -108,8 +169,17 @@ class VapiTurnLatency(TypedDict, total=False):
     transcriberLatency: float
     """Transcriber latency in milliseconds."""
 
-    totalLatency: float
+    endpointingLatency: float
+    """Latency of deciding that the caller had finished, in milliseconds."""
+
+    turnLatency: float
     """Total turn latency in milliseconds."""
+
+    totalLatency: float
+    """Total turn latency in milliseconds, in the older shape."""
+
+    unmeasured: list[str]
+    """Components whose latency here is not a real measurement."""
 
     startTime: float
     """Start timestamp."""
@@ -277,8 +347,20 @@ class VapiMessagePayload(TypedDict, total=False):
     endedAt: str
     """ISO timestamp when the call ended."""
 
+    endedReason: str
+    """Reason the call ended."""
+
+    customer: VapiCustomer
+    """Customer information."""
+
+    destination: VapiTransferDestination
+    """Where the call was transferred, if it was."""
+
     cost: float
     """Total cost of the call."""
+
+    costs: list[VapiCost]
+    """Cost breakdown by component."""
 
     recordingUrl: str
     """URL to the call recording."""
@@ -330,6 +412,34 @@ class ExtractedToolCall(TypedDict, total=False):
 
     index: int
     """Index in the conversation."""
+
+
+class TimelineEntry(TypedDict, total=False):
+    """One thing that was said or done in the call."""
+
+    kind: Literal["user", "turn", "tool_call", "tool_result"]
+    """A caller message, an assistant turn, a tool call or a tool result."""
+
+    content: str
+    """Its text. For a tool result, what the tool returned."""
+
+    time: Any
+    """When it started, as the report states it. Not validated."""
+
+    end_time: Any
+    """When it ended, as the report states it. Not validated."""
+
+    turn: ExtractedTurn
+    """The assistant turn."""
+
+    tool_call: ExtractedToolCall
+    """The tool call."""
+
+    tool_call_id: str
+    """The call a tool result answers."""
+
+    name: str
+    """The tool a result is from."""
 
 
 class ProcessVapiOptions(TypedDict, total=False):

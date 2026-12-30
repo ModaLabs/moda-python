@@ -1,0 +1,545 @@
+{
+  "about": "Vapi's documented end-of-call report (https://docs.vapi.ai/server-url/end-of-call-report) with made-up data, and what both Moda SDKs must record for it. Shared by moda-python and moda-node: change both copies together. In `expected`, `messages` lists the child spans in order; the span at position N has `moda.message_order` N. It starts at `time`, in epoch milliseconds: 1 ms after the message before it if the report gives both the same time.",
+  "payload": {
+    "message": {
+      "type": "end-of-call-report",
+      "timestamp": 1736937040000,
+      "endedReason": "assistant-forwarded-call",
+      "startedAt": "2025-01-15T10:30:00.000Z",
+      "endedAt": "2025-01-15T10:30:32.000Z",
+      "cost": 0.057,
+      "costs": [
+        {
+          "type": "transport",
+          "provider": "twilio",
+          "minutes": 0.53,
+          "cost": 0.008
+        },
+        {
+          "type": "transcriber",
+          "minutes": 0.53,
+          "cost": 0.006
+        },
+        {
+          "type": "model",
+          "promptTokens": 1840,
+          "completionTokens": 96,
+          "cost": 0.004
+        },
+        {
+          "type": "voice",
+          "characters": 266,
+          "cost": 0.012
+        },
+        {
+          "type": "vapi",
+          "subType": "normal",
+          "minutes": 0.53,
+          "cost": 0.0265
+        },
+        {
+          "type": "voicemail-detection",
+          "cost": 0.0005
+        }
+      ],
+      "destination": {
+        "type": "number",
+        "number": "+14155550142",
+        "name": "Workshop"
+      },
+      "artifact": {
+        "transcript": "AI: Thanks for calling the bike shop. How can I help?\nUser: Is my bike ready? The ticket is A-17.\n",
+        "messages": [
+          {
+            "role": "system",
+            "message": "You are the front desk of a made-up bicycle shop.",
+            "time": 1736937000000,
+            "secondsFromStart": 0
+          },
+          {
+            "role": "bot",
+            "message": "Thanks for calling the bike shop. How can I help?",
+            "time": 1736937000500,
+            "secondsFromStart": 0.5,
+            "endTime": 1736937003100,
+            "duration": 2600,
+            "source": "",
+            "assistantName": "Front desk"
+          },
+          {
+            "role": "user",
+            "message": "Is my bike ready? The ticket is A-17.",
+            "time": 1736937004000,
+            "secondsFromStart": 4.0,
+            "endTime": 1736937006200,
+            "duration": 2200
+          },
+          {
+            "role": "tool_calls",
+            "message": "",
+            "time": 1736937006900,
+            "secondsFromStart": 6.9,
+            "toolCalls": [
+              {
+                "id": "call_ticket",
+                "type": "function",
+                "function": {
+                  "name": "lookupTicket",
+                  "arguments": "{\"ticket\":\"A-17\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "bot",
+            "message": "One moment.",
+            "time": 1736937007000,
+            "secondsFromStart": 7.0,
+            "endTime": 1736937008000,
+            "duration": 1000,
+            "source": "",
+            "assistantName": "Front desk"
+          },
+          {
+            "role": "tool_call_result",
+            "toolCallId": "call_ticket",
+            "name": "lookupTicket",
+            "result": "{\"status\":\"ready\",\"total\":42.5}",
+            "time": 1736937008600,
+            "secondsFromStart": 8.6
+          },
+          {
+            "role": "bot",
+            "message": "It is ready, and the total is 42.50. Shall I text you the address and hold it at the counter?",
+            "time": 1736937009400,
+            "secondsFromStart": 9.4,
+            "endTime": 1736937013000,
+            "duration": 3599,
+            "source": "",
+            "assistantName": "Front desk"
+          },
+          {
+            "role": "user",
+            "message": "Yes.",
+            "time": 1736937013800,
+            "secondsFromStart": 13.8,
+            "endTime": 1736937014200,
+            "duration": 399
+          },
+          {
+            "role": "tool_calls",
+            "message": "",
+            "time": 1736937014900,
+            "secondsFromStart": 14.9,
+            "toolCalls": [
+              {
+                "id": "call_text",
+                "type": "function",
+                "function": {
+                  "name": "sendAddress",
+                  "arguments": "{\"ticket\":\"A-17\"}"
+                }
+              },
+              {
+                "id": "call_hold",
+                "type": "function",
+                "function": {
+                  "name": "holdBike",
+                  "arguments": "{\"ticket\":\"A-17\",\"until\":\"18:00\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool_call_result",
+            "toolCallId": "call_text",
+            "name": "sendAddress",
+            "result": "{\"ok\":true}",
+            "time": 1736937015500,
+            "secondsFromStart": 15.5
+          },
+          {
+            "role": "tool_call_result",
+            "toolCallId": "call_hold",
+            "name": "holdBike",
+            "result": "{\"ok\":true}",
+            "time": 1736937015700,
+            "secondsFromStart": 15.7
+          },
+          {
+            "role": "bot",
+            "message": "Done. Would you like to speak to the workshop?",
+            "time": 1736937016400,
+            "secondsFromStart": 16.4,
+            "endTime": 1736937019000,
+            "duration": 2600,
+            "source": "",
+            "assistantName": "Front desk"
+          },
+          {
+            "role": "user",
+            "message": "Yes.",
+            "time": 1736937019600,
+            "secondsFromStart": 19.6,
+            "endTime": 1736937020000,
+            "duration": 399
+          },
+          {
+            "role": "tool_calls",
+            "message": "",
+            "time": 1736937020600,
+            "secondsFromStart": 20.6,
+            "toolCalls": [
+              {
+                "id": "call_transfer",
+                "type": "function",
+                "function": {
+                  "name": "transferCall",
+                  "arguments": "{\"destination\":\"+14155550142\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool_call_result",
+            "toolCallId": "call_transfer",
+            "name": "transferCall",
+            "result": "Transfer initiated.",
+            "time": 1736937020900,
+            "secondsFromStart": 20.9
+          },
+          {
+            "role": "bot",
+            "message": "Connecting you to the workshop now.",
+            "time": 1736937021400,
+            "secondsFromStart": 21.4,
+            "endTime": 1736937023000,
+            "duration": 1600,
+            "source": "",
+            "assistantName": "Front desk"
+          },
+          {
+            "role": "user",
+            "message": "Thank you, bye.",
+            "time": 1736937023500,
+            "secondsFromStart": 23.5,
+            "endTime": 1736937024100,
+            "duration": 600
+          }
+        ],
+        "messagesOpenAIFormatted": [
+          {
+            "role": "system",
+            "content": "You are the front desk of a made-up bicycle shop."
+          },
+          {
+            "role": "assistant",
+            "content": "Thanks for calling the bike shop. How can I help?"
+          }
+        ],
+        "transfers": [
+          {
+            "destination": {
+              "type": "sip",
+              "sipUri": "sip:workshop@example.com",
+              "name": "Workshop desk"
+            },
+            "mode": "warm-transfer-experimental",
+            "status": "no-answer",
+            "transcript": "AI: A caller is asking about a bike repair. Can you take it?",
+            "messages": [
+              {
+                "role": "bot",
+                "message": "A caller is asking about a bike repair. Can you take it?",
+                "time": 1736937030000,
+                "secondsFromStart": 30.0,
+                "endTime": 1736937031000,
+                "duration": 1000,
+                "source": "",
+                "assistantName": "Transfer assistant"
+              }
+            ]
+          },
+          {
+            "destination": {
+              "type": "number",
+              "number": "+14155550142",
+              "name": "Workshop"
+            },
+            "mode": "blind-transfer",
+            "status": "completed"
+          }
+        ],
+        "recordingUrl": "https://example.com/recording.wav",
+        "logUrl": "https://example.com/call.log",
+        "structuredOutputs": {
+          "00000000-0000-4000-8000-000000000002": {
+            "name": "caller_intent",
+            "result": "Pick up a repaired bike"
+          }
+        },
+        "assistantActivations": [
+          {
+            "assistantName": "Front desk"
+          }
+        ],
+        "variableValues": {},
+        "performanceMetrics": {
+          "turnLatencies": [
+            {
+              "modelLatency": 420,
+              "voiceLatency": 160,
+              "transcriberLatency": 130,
+              "endpointingLatency": 240,
+              "turnLatency": 950
+            },
+            {
+              "modelLatency": 510,
+              "voiceLatency": 170,
+              "transcriberLatency": 0,
+              "endpointingLatency": 250,
+              "turnLatency": 930,
+              "unmeasured": [
+                "transcriber"
+              ]
+            },
+            {
+              "modelLatency": 390,
+              "voiceLatency": 150,
+              "transcriberLatency": 110,
+              "endpointingLatency": 230,
+              "turnLatency": 880
+            }
+          ],
+          "modelLatencyAverage": 440,
+          "voiceLatencyAverage": 160,
+          "transcriberLatencyAverage": 80,
+          "endpointingLatencyAverage": 240,
+          "turnLatencyAverage": 920,
+          "turnLatencyUnmeasuredTracked": true
+        }
+      },
+      "analysis": {
+        "summary": "The caller asked whether a repaired bike was ready and was sent to the workshop.",
+        "structuredData": {
+          "ticket": "A-17",
+          "ready": true
+        },
+        "successEvaluation": "true"
+      },
+      "call": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "orgId": "00000000-0000-4000-8000-000000000003",
+        "type": "inboundPhoneCall",
+        "status": "ended",
+        "createdAt": "2025-01-15T10:29:59.000Z",
+        "updatedAt": "2025-01-15T10:30:33.000Z",
+        "assistantId": "00000000-0000-4000-8000-000000000004"
+      },
+      "assistant": {
+        "name": "Front desk"
+      },
+      "customer": {
+        "number": "+14155550123"
+      },
+      "phoneNumber": {
+        "number": "+14155550100"
+      }
+    }
+  },
+  "expected": {
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "user_id": "+14155550123",
+    "call": {
+      "llm.vendor": "vapi",
+      "vapi.call.ended_reason": "assistant-forwarded-call",
+      "vapi.call.cost": 0.057,
+      "vapi.call.assistant_id": "00000000-0000-4000-8000-000000000004",
+      "vapi.call.status": "ended",
+      "vapi.call.started_at": "2025-01-15T10:30:00.000Z",
+      "vapi.call.ended_at": "2025-01-15T10:30:32.000Z",
+      "vapi.cost.transport": 0.008,
+      "vapi.cost.transcriber": 0.006,
+      "vapi.cost.model": 0.004,
+      "vapi.cost.voice": 0.012,
+      "vapi.cost.vapi": 0.0265,
+      "vapi.cost.voicemail-detection": 0.0005,
+      "vapi.analysis.summary": "The caller asked whether a repaired bike was ready and was sent to the workshop.",
+      "vapi.analysis.success_evaluation": "true"
+    },
+    "structured_data": {
+      "ticket": "A-17",
+      "ready": true
+    },
+    "messages": [
+      {
+        "span": "vapi.turn.0",
+        "role": "assistant",
+        "text": "Thanks for calling the bike shop. How can I help?",
+        "time": 1736937000500,
+        "latency": {}
+      },
+      {
+        "span": "vapi.user.0",
+        "role": "user",
+        "text": "Is my bike ready? The ticket is A-17.",
+        "time": 1736937004000
+      },
+      {
+        "span": "vapi.tool.lookupTicket",
+        "role": "assistant",
+        "tool_call": {
+          "id": "call_ticket",
+          "name": "lookupTicket",
+          "arguments": "{\"ticket\":\"A-17\"}"
+        },
+        "time": 1736937006900
+      },
+      {
+        "span": "vapi.turn.1",
+        "role": "assistant",
+        "text": "One moment.",
+        "time": 1736937007000,
+        "latency": {
+          "vapi.turn.model_latency_ms": 420,
+          "vapi.turn.voice_latency_ms": 160,
+          "vapi.turn.transcriber_latency_ms": 130,
+          "vapi.turn.endpointing_latency_ms": 240,
+          "vapi.turn.total_latency_ms": 950
+        }
+      },
+      {
+        "span": "vapi.tool_result.lookupTicket",
+        "role": "tool",
+        "tool_result": {
+          "tool_call_id": "call_ticket",
+          "content": "{\"status\":\"ready\",\"total\":42.5}"
+        },
+        "time": 1736937008600
+      },
+      {
+        "span": "vapi.turn.2",
+        "role": "assistant",
+        "text": "It is ready, and the total is 42.50. Shall I text you the address and hold it at the counter?",
+        "time": 1736937009400,
+        "latency": {}
+      },
+      {
+        "span": "vapi.user.1",
+        "role": "user",
+        "text": "Yes.",
+        "time": 1736937013800
+      },
+      {
+        "span": "vapi.tool.sendAddress",
+        "role": "assistant",
+        "tool_call": {
+          "id": "call_text",
+          "name": "sendAddress",
+          "arguments": "{\"ticket\":\"A-17\"}"
+        },
+        "time": 1736937014900
+      },
+      {
+        "span": "vapi.tool.holdBike",
+        "role": "assistant",
+        "tool_call": {
+          "id": "call_hold",
+          "name": "holdBike",
+          "arguments": "{\"ticket\":\"A-17\",\"until\":\"18:00\"}"
+        },
+        "time": 1736937014901
+      },
+      {
+        "span": "vapi.tool_result.sendAddress",
+        "role": "tool",
+        "tool_result": {
+          "tool_call_id": "call_text",
+          "content": "{\"ok\":true}"
+        },
+        "time": 1736937015500
+      },
+      {
+        "span": "vapi.tool_result.holdBike",
+        "role": "tool",
+        "tool_result": {
+          "tool_call_id": "call_hold",
+          "content": "{\"ok\":true}"
+        },
+        "time": 1736937015700
+      },
+      {
+        "span": "vapi.turn.3",
+        "role": "assistant",
+        "text": "Done. Would you like to speak to the workshop?",
+        "time": 1736937016400,
+        "latency": {
+          "vapi.turn.model_latency_ms": 510,
+          "vapi.turn.voice_latency_ms": 170,
+          "vapi.turn.endpointing_latency_ms": 250
+        }
+      },
+      {
+        "span": "vapi.user.2",
+        "role": "user",
+        "text": "Yes.",
+        "time": 1736937019600
+      },
+      {
+        "span": "vapi.tool.transferCall",
+        "role": "assistant",
+        "tool_call": {
+          "id": "call_transfer",
+          "name": "transferCall",
+          "arguments": "{\"destination\":\"+14155550142\"}"
+        },
+        "time": 1736937020600
+      },
+      {
+        "span": "vapi.tool_result.transferCall",
+        "role": "tool",
+        "tool_result": {
+          "tool_call_id": "call_transfer",
+          "content": "Transfer initiated."
+        },
+        "time": 1736937020900
+      },
+      {
+        "span": "vapi.turn.4",
+        "role": "assistant",
+        "text": "Connecting you to the workshop now.",
+        "time": 1736937021400,
+        "latency": {
+          "vapi.turn.model_latency_ms": 390,
+          "vapi.turn.voice_latency_ms": 150,
+          "vapi.turn.transcriber_latency_ms": 110,
+          "vapi.turn.endpointing_latency_ms": 230,
+          "vapi.turn.total_latency_ms": 880
+        }
+      },
+      {
+        "span": "vapi.user.3",
+        "role": "user",
+        "text": "Thank you, bye.",
+        "time": 1736937023500
+      }
+    ],
+    "transfers": [
+      {
+        "vapi.transfer.destination": "sip:workshop@example.com",
+        "vapi.transfer.destination_name": "Workshop desk",
+        "vapi.transfer.mode": "warm-transfer-experimental",
+        "vapi.transfer.status": "no-answer",
+        "vapi.transfer.transcript": "AI: A caller is asking about a bike repair. Can you take it?",
+        "vapi.transfer.index": 0
+      },
+      {
+        "vapi.transfer.destination": "+14155550142",
+        "vapi.transfer.destination_name": "Workshop",
+        "vapi.transfer.mode": "blind-transfer",
+        "vapi.transfer.status": "completed",
+        "vapi.transfer.index": 1
+      }
+    ]
+  }
+}
