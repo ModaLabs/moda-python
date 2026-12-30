@@ -15,7 +15,9 @@ and `moda-anthropic` 0.1.4, Anthropic calls are still sent twice.
   `beta.messages.stream()`.
 - **Token counts of Anthropic streams are the final ones.** Some output tokens
   were counted twice, and the final input and cache totals were ignored. Beta
-  calls that sample more than once have the sum of their iterations.
+  calls that sample more than once have the sum of their sampling iterations.
+  Compaction tokens are recorded separately, in
+  `anthropic.usage.compaction.input_tokens` and `.output_tokens`.
 - `async with client.beta.messages.stream()` no longer raises a `TypeError`.
 - With `TRACELOOP_TRACE_CONTENT=false`, a failed Anthropic call records only the
   type of the error, because its message can repeat the prompt.
