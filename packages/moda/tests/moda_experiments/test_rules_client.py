@@ -7,7 +7,6 @@ then the default written in code.
 
 import asyncio
 import copy
-import io
 import json
 import logging
 import os
@@ -443,7 +442,7 @@ def test_waiting_gives_up_and_uses_the_default_when_moda_is_slow(stub):
     assert decision.reason == "no_rules" and decision.option == "v1"
 
 
-def test_refresh_rules_downloads_now_on_the_calling_thread(stub, example_rules):
+def test_refresh_rules_waits_for_a_fresh_download(stub, example_rules):
     configure(stub, experiments=True, rules_refresh_interval=None)
     assert wait_for_rules(5)
     stub.document = newer(example_rules, 413)
@@ -963,14 +962,14 @@ def test_a_late_answer_cannot_change_a_replaced_entry(monkeypatch, answer):
         def __exit__(self, *args):
             pass
 
-        def __init__(self):
-            self.read1 = io.BytesIO(b'{"schemaVersion":1,"version":11,"experiments":{}}').read1
+        def read(self, limit):
+            return b'{"schemaVersion":1,"version":11,"experiments":{}}'
 
     class Opener:
         def open(self, *args, **kwargs):
             return Response()
 
-    monkeypatch.setattr(_rules, "_opener", Opener)
+    monkeypatch.setattr(_rules, "_opener", lambda transport: Opener())
     thread = threading.Thread(target=client.refresh)
     thread.start()
     try:
@@ -1001,21 +1000,21 @@ def test_the_entry_check_and_install_are_atomic(monkeypatch):
     class Response:
         status = 200
         def __init__(self, version):
-            self.read1 = io.BytesIO(
-                json.dumps({"schemaVersion": 1, "version": version, "experiments": {}}).encode()
-            ).read1
+            self.version = version
             self.headers = {"ETag": f'"v{version}"', "Cache-Control": "max-age=300"}
         def __enter__(self):
             return self
         def __exit__(self, *args):
             pass
+        def read(self, limit):
+            return json.dumps({"schemaVersion": 1, "version": self.version, "experiments": {}}).encode()
 
     class Opener:
         def open(self, *args, **kwargs):
             return Response(11)
 
     monkeypatch.setattr(_rules, "Loaded", paused_loaded)
-    monkeypatch.setattr(_rules, "_opener", Opener)
+    monkeypatch.setattr(_rules, "_opener", lambda transport: Opener())
     fetch = threading.Thread(target=client.refresh)
 
     def replace():
@@ -1054,9 +1053,7 @@ def rules_transport(monkeypatch):
     class Response:
         def __init__(self, status, interval, version):
             self.status = status
-            self.read1 = io.BytesIO(
-                json.dumps({"schemaVersion": 1, "version": version, "experiments": {}}).encode()
-            ).read1
+            self.version = version
             self.headers = Message()
             self.headers["Cache-Control"] = f"max-age={interval}"
             self.headers["Retry-After"] = str(interval)
@@ -1070,6 +1067,8 @@ def rules_transport(monkeypatch):
             return self
         def __exit__(self, *args):
             pass
+        def read(self, limit):
+            return json.dumps({"schemaVersion": 1, "version": self.version, "experiments": {}}).encode()
 
     class Opener:
         def open(self, *args, **kwargs):
@@ -1077,7 +1076,7 @@ def rules_transport(monkeypatch):
             sent.append(response)
             return response
 
-    monkeypatch.setattr(_rules, "_opener", Opener)
+    monkeypatch.setattr(_rules, "_opener", lambda transport: Opener())
     client = RulesClient("https://rules.example/v1/rules")
     yield client, answers, sent, now, entered, release
     release.set()
@@ -1129,103 +1128,46 @@ def test_a_skipped_poll_only_finishes_the_existing_retry_wait(rules_transport):
     assert len(sent) == 1
 
 
-@pytest.mark.parametrize("status, expected", [(200, True), (304, True), (429, False)])
-def test_refresh_joins_the_in_flight_poll(monkeypatch, rules_transport, status, expected):
+@pytest.mark.parametrize("status", [200, 304, 429])
+def test_waiting_refreshes_share_one_fresh_followup(monkeypatch, rules_transport, status):
     client, answers, sent, now, entered, release = rules_transport
     held = {"schemaVersion": 1, "version": 10, "experiments": {}}
     client.set_document(held)
     answers.extend([(status, 120, 11), (200, 30, 12)])
     client.start()
     assert entered.wait(5)
-    joined = threading.Event()
+    waiting = threading.Barrier(4)
     wait = client._in_flight.done.wait
 
-    def observe_wait(timeout):
-        joined.set()
-        return wait(timeout)
+    def observe_wait():
+        waiting.wait(5)
+        return wait()
 
     monkeypatch.setattr(client._in_flight.done, "wait", observe_wait)
     results = []
-    refresh = threading.Thread(target=lambda: results.append(client.refresh()))
-    refresh.start()
+    refreshes = [threading.Thread(target=lambda: results.append(client.refresh())) for _ in range(3)]
+    for refresh in refreshes:
+        refresh.start()
     try:
-        assert joined.wait(5)
+        waiting.wait(5)
         assert len(sent) == 1
     finally:
         release.set()
-        refresh.join(5)
+        for refresh in refreshes:
+            refresh.join(5)
         client.stop()
         client._thread.join(5)
-    assert results == [expected]
-    assert len(sent) == 1
     if status == 429:
+        assert results == [False] * 3
         assert not client.refresh()
         assert client.document is held
         assert len(sent) == 1
         now[0] += 120
-    assert client.refresh()
+        assert client.refresh()
+    else:
+        assert results == [True] * 3
+    assert len(sent) == 2
     assert client.document["version"] == 12
-
-
-def test_a_progressing_response_body_expires_and_releases_the_request_slot(monkeypatch, rules_transport):
-    from moda.experiments import _rules
-
-    client, answers, sent, now, _, release = rules_transport
-    client._timeout = 3
-    answers.extend([(200, 30, 11), (200, 30, 12)])
-    release.set()
-    opener = _rules._opener()
-    open_response = opener.open
-
-    def drip_first_response(*args, **kwargs):
-        response = open_response(*args, **kwargs)
-        if len(sent) == 1:
-            def read_one_byte(limit):
-                now[0] += 1
-                return b" "
-
-            response.read1 = read_one_byte
-        return response
-
-    monkeypatch.setattr(opener, "open", drip_first_response)
-    monkeypatch.setattr(_rules, "_opener", lambda: opener)
-    assert not client.refresh()
-    assert now[0] == 103
-    assert client._attempted.is_set()
-    assert client.document is None
-    assert not client.refresh()
-    assert len(sent) == 1
-    now[0] += 30
-    assert client.refresh()
-    assert client.document["version"] == 12
-
-
-def test_poll_join_timeout_does_not_signal_the_first_attempt(monkeypatch, rules_transport):
-    client, answers, _, _, entered, release = rules_transport
-    client._timeout = 0.01
-    answers.append((200, 30, 11))
-    explicit = threading.Thread(target=client.refresh)
-    explicit.start()
-    poll_timed_out = threading.Event()
-
-    def after_poll(ok):
-        poll_timed_out.set()
-        return 30
-
-    monkeypatch.setattr(client, "_delay", after_poll)
-    try:
-        assert entered.wait(5)
-        client.start()
-        assert poll_timed_out.wait(5)
-        assert not client._attempted.is_set()
-        release.set()
-        assert client.wait(5)
-    finally:
-        release.set()
-        explicit.join(5)
-        client.stop()
-        if client._thread is not None:
-            client._thread.join(5)
 
 
 def test_a_logging_callback_can_refresh_without_blocking(rules_transport):
@@ -1250,20 +1192,100 @@ def test_a_logging_callback_can_refresh_without_blocking(rules_transport):
     assert len(sent) == 1
 
 
-def test_joining_refresh_stops_waiting_at_the_request_timeout(rules_transport):
+
+def test_first_attempt_waits_for_the_shared_explicit_request(monkeypatch, rules_transport):
     client, answers, sent, _, entered, release = rules_transport
-    client._timeout = 0.01
     answers.append((200, 30, 11))
-    client.start()
+    refresh = threading.Thread(target=client.refresh)
+    refresh.start()
     try:
         assert entered.wait(5)
-        assert not client.refresh()
+        wait = client._in_flight.done.wait
+        joined = threading.Event()
+
+        def observe_wait():
+            joined.set()
+            return wait()
+
+        monkeypatch.setattr(client._in_flight.done, "wait", observe_wait)
+        client.start()
+        assert joined.wait(5)
+        assert not client._attempted.is_set()
         assert len(sent) == 1
-    finally:
-        client.stop()
         release.set()
-        client._thread.join(5)
-    assert client.document["version"] == 11
+        assert client._attempted.wait(5)
+        assert client.document["version"] == 11
+    finally:
+        release.set()
+        client.stop()
+        refresh.join(5)
+        if client._thread is not None:
+            client._thread.join(5)
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+def test_rules_request_deadline_interrupts_a_trickling_response(monkeypatch, stub, example_rules, phase):
+    from moda.experiments import _rules
+
+    client = RulesClient(stub.url, initial=example_rules, timeout=1)
+    finished = threading.Event()
+
+    def trickle(handler):
+        try:
+            if phase == "headers":
+                handler.wfile.write(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+            else:
+                handler.send_response(200)
+                handler.end_headers()
+            for _ in range(200):
+                handler.wfile.write(b" ")
+                time.sleep(0.01)
+        finally:
+            finished.set()
+
+    respond = stub.respond
+    stub.respond = trickle
+    monkeypatch.setattr(_rules, "RULES_REQUEST_DEADLINE", 0.15)
+    started = time.monotonic()
+    assert not client.refresh()
+    assert time.monotonic() - started < 1
+    assert finished.wait(1)
+    assert client.document is example_rules
+    assert not client.refresh()
+    assert len(stub.requests) == 1
+
+    stub.respond = respond
+    stub.document = newer(example_rules, 413)
+    monkeypatch.setattr(_rules.time, "monotonic", lambda: client._retry_deadline)
+    assert client.refresh()
+    assert client.document["version"] == 413
+
+
+def test_expired_dns_lookup_cannot_dispatch_a_rules_request(monkeypatch, stub):
+    from moda.experiments import _rules
+
+    getaddrinfo = _rules.socket.getaddrinfo
+    release = threading.Event()
+    resolvers = []
+
+    def hold_dns(host, port, **kwargs):
+        if host == "127.0.0.1" and threading.current_thread().name == "moda-rules-download":
+            resolvers.append(threading.current_thread())
+            assert release.wait(5)
+        return getaddrinfo(host, port, **kwargs)
+
+    monkeypatch.setattr(_rules.socket, "getaddrinfo", hold_dns)
+    monkeypatch.setattr(_rules, "RULES_REQUEST_DEADLINE", 0.2)
+    client = RulesClient(stub.url)
+    try:
+        assert not client.refresh()
+        assert client._attempted.is_set()
+        assert len(resolvers) == 1
+    finally:
+        release.set()
+        for resolver in resolvers:
+            resolver.join(5)
+    assert stub.requests == []
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -1295,12 +1317,11 @@ def test_reconfiguration_does_not_join_the_old_clients_request(rules_transport):
     _, answers, _, _, entered, release = rules_transport
     answers.extend([(200, 30, 11), (200, 30, 12)])
     state = _Runtime()
-    config = dict(api_key="test-key", rules_url="https://rules.example/v1/rules", experiments=True)
-    state.configure(**config)
+    state.configure(api_key="test-key", rules_url="https://rules.example/v1/rules", experiments=True)
     old = state._client
     try:
         assert entered.wait(5)
-        state.configure(**config, environment="staging")
+        state.configure(api_key="test-key", rules_url="https://other.example/v1/rules", experiments=True)
         assert state.wait(1)
         assert state.document()["version"] == 12
     finally:

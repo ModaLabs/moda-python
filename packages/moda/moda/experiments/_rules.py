@@ -14,18 +14,21 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import http.client
 import json
 import logging
 import os
 import random
+import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
-from http.client import HTTPResponse
-from typing import Any, Dict, Mapping, Optional, Union
+from concurrent.futures import Future
+from contextvars import copy_context
+from typing import Any, Callable, Dict, Mapping, Optional, Union
 
 from moda.experiments._contract import SCHEMA_VERSION
 
@@ -52,6 +55,8 @@ MAX_MAX_AGE = 3600.0
 #: ask again no sooner than this.
 SLOW_RETRY = 300.0
 DEFAULT_TIMEOUT = 5.0
+#: Wall-clock limit for one rules GET, including connect, headers, and body.
+RULES_REQUEST_DEADLINE = 5.0
 #: A rules document is kilobytes. Anything this large is not one.
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 #: After repeated failures, never wait longer than this between attempts.
@@ -135,7 +140,8 @@ _clients: "weakref.WeakSet[RulesClient]" = weakref.WeakSet()
 
 class _RulesRequest:
     def __init__(self) -> None:
-        self.owner = threading.get_ident()
+        self.owner: Optional[int] = None
+        self.followup: Optional[_RulesRequest] = None
         self.done = threading.Event()
         self.ok = False
 
@@ -250,14 +256,14 @@ class RulesClient:
         return self._loaded.document is not None
 
     def refresh(self) -> bool:
-        """Download once on the calling thread and return whether it worked.
+        """Wait for a fresh rules download and return whether it worked.
 
-        May wait up to the request timeout for an in-flight poll and then reflects that poll's answer.
+        May wait for two requests of up to five seconds each: the in-flight download and a shared fresh download.
         During backoff, keep the current rules and return False without sending a request.
         """
         if self.url is None:
             return False
-        return self._fetch() is True
+        return self._fetch(fresh=True) is True
 
     # ---------------------------------------------------------------- internals
 
@@ -315,25 +321,48 @@ class RulesClient:
                 interval = max(interval, SLOW_RETRY)
         return interval
 
-    def _fetch(self) -> Optional[bool]:
+    def _fetch(self, *, fresh: bool = False) -> Optional[bool]:
+        owner = threading.get_ident()
+        previous = None
         with self._lock:
             if time.monotonic() < self._retry_deadline:
                 return None
             request = self._in_flight
-            owns_request = request is None
             if request is None:
                 self._in_flight = request = _RulesRequest()
-        if not owns_request:
-            # A synchronous logging handler can refresh from the request thread.
-            return request.owner != threading.get_ident() and request.done.wait(self._timeout) and request.ok
+            if request.owner == owner:
+                # A synchronous logging handler may refresh recursively.
+                return False
+            if fresh and request.owner is not None:
+                previous = request
+                if previous.followup is None:
+                    previous.followup = _RulesRequest()
+                request = previous.followup
+            elif request.owner is None:
+                request.owner = owner
+
+        if previous is not None:
+            previous.done.wait()
+            with self._lock:
+                if self._in_flight is request and request.owner is None:
+                    request.owner = owner
+
+        if request.owner != owner:
+            request.done.wait()
+            return request.ok
+
         try:
             request.ok = self._download()
             return request.ok
         finally:
             with self._lock:
                 if self._in_flight is request:
-                    self._in_flight = None
-                self._attempted.set()
+                    followup = request.followup
+                    if followup is not None and time.monotonic() < self._retry_deadline:
+                        followup.done.set()
+                        followup = None
+                    self._in_flight = followup
+                    self._attempted.set()
                 request.done.set()
 
     def _download(self) -> bool:
@@ -346,25 +375,15 @@ class RulesClient:
             # of Moda's ingest, before the request reaches the rules endpoint.
             headers.setdefault("User-Agent", USER_AGENT)
             request = urllib.request.Request(self.url or "", headers=headers, method="GET")
-            opener = _opener()
-            try:
+
+            def prepare() -> Loaded:
                 with self._lock:
                     loaded = self._loaded
                     if loaded.etag:
                         request.add_header("If-None-Match", loaded.etag)
-                deadline = time.monotonic() + self._timeout
-                with opener.open(request, timeout=self._timeout) as response:
-                    status = response.status
-                    etag = response.headers.get("ETag")
-                    max_age = _max_age(response.headers.get("Cache-Control"))
-                    body = _read_document(response, deadline) if status == 200 else b""
-            except urllib.error.HTTPError as error:
-                if error.code == 304:
-                    max_age = _max_age(error.headers.get("Cache-Control")) if error.headers else None
-                    return self._accept(loaded, max_age)
-                status = error.code
-                retry_after = _seconds(error.headers.get("Retry-After")) if error.headers else None
-                raise
+                    return loaded
+
+            loaded, status, etag, max_age, retry_after, body = _read_response(request, self._timeout, prepare)
             if status == 304:
                 return self._accept(loaded, max_age)
             if status != 200:
@@ -424,22 +443,6 @@ class RulesClient:
             self._stop.set()
 
 
-def _read_document(response: HTTPResponse, deadline: float) -> bytearray:
-    # urllib's socket timeout limits inactivity. Read one buffer at a time so
-    # a body that keeps making progress also has a time limit.
-    body = bytearray()
-    while len(body) <= MAX_DOCUMENT_BYTES:
-        if time.monotonic() >= deadline:
-            raise TimeoutError("the rules download exceeded its time budget")
-        chunk = response.read1(min(64 * 1024, MAX_DOCUMENT_BYTES + 1 - len(body)))
-        if time.monotonic() >= deadline:
-            raise TimeoutError("the rules download exceeded its time budget")
-        if not chunk:
-            break
-        body.extend(chunk)
-    return body
-
-
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """A redirect would carry the API key to another address. Treat it as a failure."""
 
@@ -447,15 +450,108 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_shared_opener: Optional[urllib.request.OpenerDirector] = None
+class _DownloadSocket:
+    """Shut down the active socket even if urllib is blocked reading it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._socket: Optional[socket.socket] = None
+        self._closed = False
+
+    def connect(self, address: tuple[str, int], timeout: float, source_address: Any) -> socket.socket:
+        # urllib calls this in the download thread. DNS can finish after the
+        # deadline, but the closed guard prevents any subsequent connection.
+        error: OSError = OSError("no addresses for the rules endpoint")
+        for family, kind, protocol, _, target in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, protocol)
+            try:
+                with self._lock:
+                    if self._closed:
+                        raise TimeoutError("rules request deadline exceeded")
+                    if self._socket is not None:
+                        self._socket.close()
+                    # TLS may take ownership of the original socket descriptor.
+                    self._socket = sock.dup()
+                sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(target)
+                with self._lock:
+                    if self._closed:
+                        raise TimeoutError("rules request deadline exceeded")
+                return sock
+            except OSError as exc:
+                sock.close()
+                error = exc
+        raise error
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._socket is not None:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                finally:
+                    self._socket.close()
+                    self._socket = None
 
 
-def _opener() -> urllib.request.OpenerDirector:
-    # Built on first use. Proxy settings from the environment are honoured.
-    global _shared_opener
-    if _shared_opener is None:
-        _shared_opener = urllib.request.build_opener(_NoRedirects())
-    return _shared_opener
+def _opener(transport: _DownloadSocket) -> urllib.request.OpenerDirector:
+    # Preserve urllib's HTTP proxy and TLS behavior, and forbid redirects.
+    def connection(kind: type[http.client.HTTPConnection], host: str, **kwargs: Any) -> http.client.HTTPConnection:
+        conn = kind(host, **kwargs)
+        setattr(conn, "_create_connection", transport.connect)
+        return conn
+
+    class HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, request: urllib.request.Request) -> Any:
+            return self.do_open(lambda host, **kw: connection(http.client.HTTPConnection, host, **kw), request)
+
+    class HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, request: urllib.request.Request) -> Any:
+            return self.do_open(
+                lambda host, **kw: connection(http.client.HTTPSConnection, host, **kw),
+                request,
+            )
+
+    return urllib.request.build_opener(_NoRedirects(), HTTPHandler(), HTTPSHandler())
+
+
+def _read_response(
+    request: urllib.request.Request, timeout: float, prepare: Callable[[], Loaded],
+) -> tuple[Loaded, int, Optional[str], Optional[float], Optional[float], bytes]:
+    transport = _DownloadSocket()
+    result: Future[tuple[Loaded, int, Optional[str], Optional[float], Optional[float], bytes]] = Future()
+
+    def read() -> None:
+        try:
+            opener = _opener(transport)
+            loaded = prepare()
+            try:
+                with opener.open(request, timeout=timeout) as response:
+                    status = response.status
+                    headers = response.headers or {}
+                    body = response.read(MAX_DOCUMENT_BYTES + 1) if status == 200 else b""
+            except urllib.error.HTTPError as error:
+                with error:
+                    status, headers, body = error.code, error.headers or {}, b""
+            result.set_result((
+                loaded, status, headers.get("ETag"), _max_age(headers.get("Cache-Control")),
+                _seconds(headers.get("Retry-After")), body,
+            ))
+        except BaseException as error:
+            result.set_exception(error)
+
+    try:
+        threading.Thread(target=copy_context().run, args=(read,), name="moda-rules-download", daemon=True).start()
+        try:
+            return result.result(timeout=RULES_REQUEST_DEADLINE)
+        except TimeoutError as error:
+            raise TimeoutError("rules request deadline exceeded") from error
+    finally:
+        transport.close()
 
 
 def _describe(error: BaseException) -> str:
