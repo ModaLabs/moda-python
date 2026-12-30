@@ -135,7 +135,7 @@ class RecordForModa(Sampler):
         self.sampler = sampler
 
     def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
-        result = self.sampler.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
+        result = self.sampler.should_sample(parent_context, trace_id, name, kind, attributes, links)
         if result.decision is Decision.DROP:
             return SamplingResult(Decision.RECORD_ONLY, attributes, result.trace_state)
         return result
@@ -155,7 +155,8 @@ Moda then also gets the other spans of requests you don't sample. Do not use thi
 
 What you pass to `moda.init` is used as it is. A `sampler` decides alone. A `processor` that skips
 unsampled spans, as OpenTelemetry's own do, does not export these requests; the one from
-`moda.Moda.get_default_span_processor()` does. A rate in `OTEL_TRACES_SAMPLER` still counts.
+`moda.Moda.get_default_span_processor()` does. Without the example above, a rate in
+`OTEL_TRACES_SAMPLER` also limits what Moda gets.
 
 ## Experiments
 
