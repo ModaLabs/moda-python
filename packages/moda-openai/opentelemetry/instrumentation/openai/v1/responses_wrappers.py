@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import Hashable
 from contextvars import Context
 import pydantic
 import re
@@ -231,8 +232,12 @@ class TracedData(pydantic.BaseModel):
     # arrive where another answer applies.
     trace_content: bool = pydantic.Field(default_factory=lambda: bool(should_send_prompts()))
 
-    # The API that made the response, whose IDs mean nothing to another one
-    base_url: str = pydantic.Field(default="")
+    # The API and account that made the response, from `_scope`
+    scope: tuple = pydantic.Field(default=())
+
+    # The text a background response has streamed so far, by sequence number. It
+    # can come in parts, or twice, over several streams.
+    deltas: dict[int, str] = pydantic.Field(default_factory=dict)
 
     # Started with the request, so it belongs to the request's trace whoever
     # collects the response.
@@ -242,16 +247,32 @@ class TracedData(pydantic.BaseModel):
         arbitrary_types_allowed = True
 
     @property
-    def key(self) -> tuple[str, str]:
-        return self.base_url, self.response_id
+    def key(self) -> tuple[tuple, str]:
+        return self.scope, self.response_id
 
 
-# Background responses that have not ended yet, by base URL and response ID.
-responses: dict[tuple[str, str], TracedData] = {}
+# Background responses that have not ended yet, by scope and response ID.
+responses: dict[tuple[tuple, str], TracedData] = {}
 # Held to add, change or take out an entry. Whoever takes one out owns it, and
 # nobody else may change it. Reentrant, because a stream that is garbage
 # collected can need it in a thread that already holds it.
 _responses_lock = threading.RLock()
+
+
+def _scope(instance, kwargs: dict) -> tuple:
+    """Where a response ID is valid. Behind one gateway, two accounts can have
+    the same ID. Only a hash is kept, never the credentials."""
+    client = getattr(instance, "_client", None)
+    # A key that a function supplies can change between two polls. The function stays.
+    names = ["_azure_ad_token_provider", "_azure_ad_token", "workload_identity", "organization", "project"]
+    names.append("_api_key_provider" if getattr(client, "_api_key_provider", None) else "api_key")
+    account = [getattr(client, name, None) for name in names]
+    headers = {**(getattr(client, "_custom_headers", None) or {}), **(kwargs.get("extra_headers") or {})}
+    account += sorted(
+        (name.lower(), str(value)) for name, value in headers.items()
+        if name.lower() in ("authorization", "api-key", "x-api-key", "openai-organization", "openai-project")
+    )
+    return _get_openai_base_url(instance), hash(tuple(v if isinstance(v, Hashable) else id(v) for v in account))
 
 
 def _update_pending(traced: TracedData, **fields: Any) -> None:
@@ -260,6 +281,15 @@ def _update_pending(traced: TracedData, **fields: Any) -> None:
         if responses.get(traced.key) is traced:
             for name, value in fields.items():
                 setattr(traced, name, value)
+
+
+def _add_delta(traced: TracedData, sequence_number: Optional[int], text: str) -> None:
+    """Add streamed text to a pending response, once."""
+    with _responses_lock:
+        if responses.get(traced.key) is traced:
+            if sequence_number is None:
+                sequence_number = max(traced.deltas, default=-1) + 1
+            traced.deltas[sequence_number] = text
 
 
 def _claim(traced: TracedData) -> bool:
@@ -665,6 +695,9 @@ def set_data_attributes(traced_response: TracedData, span: Span):
 def _traced_request(kwargs: dict, call: dict, span: Optional[Span]) -> TracedData:
     """The request. `call` is what `_begin_call` returned."""
     known = dict(call, span=span, response_id="", output_blocks={}, input=process_input(kwargs.get("input")))
+    # Not before the span starts: Moda's span processor decides it then, for this
+    # request, and an earlier request's decision can still be in the context.
+    known["trace_content"] = bool(should_send_prompts())
     try:
         reasoning = kwargs.get("reasoning") or {}
         return TracedData(
@@ -690,7 +723,10 @@ def _start(tracer: Tracer, instance, kwargs: dict, call: dict) -> TracedData:
     except Exception:
         logger.debug("Could not record all of a request", exc_info=True)
     traced = _traced_request(kwargs, call, span)
-    traced.base_url = _get_openai_base_url(instance)
+    try:
+        traced.scope = _scope(instance, kwargs)
+    except Exception:
+        logger.debug("Could not tell which account a request is for", exc_info=True)
     return traced
 
 
@@ -722,8 +758,8 @@ def _add_response(traced: TracedData, response: Response, streamed_text: str) ->
     elif _field(response, "status") not in (*PENDING_STATUSES, "failed"):
         traced.error = None  # what broke a stream did not stop the response
     # A response that failed can come without the text that a stream already gave.
-    traced.output_text = streamed_text or traced.output_text
-    traced.output_text = _field(response, "output_text") or traced.output_text
+    traced.output_text = streamed_text
+    traced.output_text = _field(response, "output_text") or streamed_text
 
 
 def _record(
@@ -736,10 +772,11 @@ def _record(
     take the others with it, nor reach the app."""
     span = traced.span
     try:
+        streamed_text = streamed_text or "".join(text for _, text in sorted(traced.deltas.items()))
         if response is not None:
             _add_response(traced, response, streamed_text)
         else:
-            traced.output_text = streamed_text or traced.output_text
+            traced.output_text = streamed_text
     except Exception:
         logger.debug("Could not read a response", exc_info=True)
     try:
@@ -790,7 +827,6 @@ def _begin_call() -> dict:
     return {
         "start_time": time.time_ns(),
         "conversation_ids": _capture_conversation_ids(),
-        "trace_content": bool(should_send_prompts()),
     }
 
 
@@ -824,18 +860,18 @@ def _on_collect(instance, args: tuple, kwargs: dict, response: Any) -> Optional[
     record nothing for a response that is already recorded or that this process
     did not create."""
     response_id = kwargs["response_id"] if "response_id" in kwargs else args[0]
-    key = (_get_openai_base_url(instance), response_id)
-    traced = responses.get(key)
+    kwargs = _sanitize_sentinel_values(kwargs)
+    traced = responses.get((_scope(instance, kwargs), response_id))
     if traced is None:
         return
     if isinstance(response, (Stream, AsyncStream)):
         return ResponseStream(span=traced.span, response=response, traced_data=traced, pending=True)
-    parsed = _read(response, _sanitize_sentinel_values(kwargs).get("stream"))
+    parsed = _read(response, kwargs.get("stream"))
     if parsed is None:
         return
     status = _field(parsed, "status")
     if status in PENDING_STATUSES:
-        _update_pending(traced, status=status, error=None)
+        _update_pending(traced, status=status)  # not the error of a stream that broke
     elif _claim(traced):  # else another thread got here first
         _record(traced, parsed)
 
@@ -1028,7 +1064,7 @@ class ResponseStream(ObjectProxy):
         if kind == "response.output_text.delta":
             self._output_text += chunk.delta or ""
             if self._pending:
-                self._save_text()
+                _add_delta(self._traced_data, _field(chunk, "sequence_number"), chunk.delta or "")
         elif kind == "error":
             self._stream_error = {"code": _field(chunk, "code"), "message": _field(chunk, "message")}
 
@@ -1043,14 +1079,9 @@ class ResponseStream(ObjectProxy):
         elif not self._pending and (self._request_kwargs.get("background") or _field(response, "background")):
             # The app can already collect it elsewhere. Whichever sees it end first records it.
             self._pending = True
+            if self._output_text:
+                self._traced_data.deltas[-1] = self._output_text
             _wait_for(self._traced_data, response)
-
-    def _save_text(self):
-        """Keep the text with the pending response, for whoever records it. A
-        stream that was resumed has only the rest of it, so the longest stays."""
-        _update_pending(
-            self._traced_data, output_text=max(self._output_text, self._traced_data.output_text or "", key=len)
-        )
 
     @dont_throw
     def _finish(self, exception=None, exhausted=False):
@@ -1079,4 +1110,5 @@ class ResponseStream(ObjectProxy):
                 traced.error = traced.error or {
                     "code": "stream_interrupted", "message": "The stream stopped before the response ended"
                 }
-        _record(traced, self._last_response, exception, self._output_text)
+        # A pending response has the text of all its streams already.
+        _record(traced, self._last_response, exception, "" if self._pending else self._output_text)

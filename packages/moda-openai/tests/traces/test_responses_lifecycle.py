@@ -17,6 +17,7 @@ from opentelemetry import context as context_api
 from opentelemetry.instrumentation.openai.shared.config import Config
 from opentelemetry.instrumentation.openai.utils import TRACELOOP_TRACE_CONTENT
 from opentelemetry.instrumentation.openai.v1 import responses_wrappers
+from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.trace import StatusCode
 
 FUNCTION_CALL = {
@@ -251,11 +252,70 @@ async def test_content_policy_is_the_one_of_the_request(api, only_span, monkeypa
     assert only_span().status.description == ("it broke" if allowed else "server_error")
 
 
-async def test_same_response_id_at_two_providers(api, server, span_exporter):
+class DecidesContent(SpanProcessor):
+    """Allows or denies content when a span starts, as Moda's allow-list does."""
+
+    def __init__(self, allowed):
+        self.allowed = allowed
+
+    def on_start(self, span, parent_context=None):
+        context_api.attach(context_api.set_value("override_enable_content_tracing", self.allowed))
+
+
+@pytest.mark.parametrize("how", ["direct", "streamed", "background", "raises"])
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_content_policy_decided_when_the_span_starts(
+    api, only_span, monkeypatch, tracer_provider, how, allowed
+):
+    monkeypatch.setenv(TRACELOOP_TRACE_CONTENT, "false")
+    processors = tracer_provider._active_span_processor
+    monkeypatch.setattr(processors, "_span_processors", (DecidesContent(allowed), *processors._span_processors))
+    token = None
+    if not allowed:  # an earlier request was allowed
+        token = context_api.attach(context_api.set_value("override_enable_content_tracing", True))
+    try:
+        if how == "direct":
+            await api.create(reply("failed", "Secret", error=FAILED["error"]))
+        elif how == "streamed":
+            await api.read(await api.create(streamed(FAILED, "Secret"), stream=True))
+        elif how == "background":
+            await api.create(QUEUED, **BACKGROUND)
+            context_api.attach(context_api.set_value("override_enable_content_tracing", not allowed))
+            await api.retrieve(reply("failed", "Secret", error=FAILED["error"]))
+        else:
+            with pytest.raises(openai.BadRequestError):
+                await api.create((400, {"error": {"message": "it broke"}}))
+    finally:
+        context_api.attach(context_api.set_value("override_enable_content_tracing", None))
+        if token:
+            context_api.detach(token)
+
+    span = only_span()
+    exported = str([dict(span.attributes), span.status.description, [dict(e.attributes) for e in span.events]])
+    assert ("Hello" in exported) is allowed
+    assert ("it broke" in exported) is allowed
+    if how != "raises":
+        assert ("Secret" in exported) is allowed
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"base_url": "http://127.0.0.1:{port}/other/"},
+        {"api_key": "other"},
+        {"organization": "other"},
+        {"default_headers": {"Authorization": "Bearer other"}},
+    ],
+    ids=lambda options: next(iter(options)),
+)
+async def test_same_response_id_in_two_accounts(api, server, span_exporter, options):
+    if "base_url" in options:
+        options = {"base_url": options["base_url"].format(port=server.server_port)}
     other = Api(server, api.is_async)
-    other.client = other.client.with_options(base_url=f"{api.client.base_url}other/")
+    other.client = other.client.with_options(**options)
     await api.create(QUEUED, input="First", **BACKGROUND)
     await other.create(QUEUED, input="Second", **BACKGROUND)
+    assert "Bearer other" not in str(responses_wrappers.responses.keys())
     await other.retrieve(reply("completed", "Answer 2"))
     await api.retrieve(reply("completed", "Answer 1"))
     seen = [
@@ -263,6 +323,34 @@ async def test_same_response_id_at_two_providers(api, server, span_exporter):
         for s in span_exporter.get_finished_spans()
     ]
     assert seen == [("Second", "Answer 2"), ("First", "Answer 1")]
+
+
+async def test_response_collected_with_another_client_of_the_same_account(api, server, only_span):
+    await api.create(QUEUED, **BACKGROUND)
+    for answer in (QUEUED, IN_PROGRESS, COMPLETED):
+        await Api(server, api.is_async).retrieve(answer)
+    assert only_span().attributes["gen_ai.prompt.0.content"] == "Hello"
+
+
+async def test_key_that_changes_between_polls(api, only_span):
+    keys = iter(["key 1", "key 2", "key 3"])
+
+    async def async_key():
+        return next(keys)
+
+    try:
+        api.client = type(api.client)(
+            api_key=async_key if api.is_async else lambda: next(keys), base_url=api.client.base_url, max_retries=0
+        )
+        await api.create(QUEUED, **BACKGROUND)
+    except (TypeError, openai.OpenAIError):
+        pytest.skip("this openai version takes no function as a key")
+    if not getattr(api.client, "_api_key_provider", None):
+        responses_wrappers.responses.clear()
+        pytest.skip("this openai version takes no function as a key")
+    await api.retrieve(IN_PROGRESS)
+    await api.retrieve(COMPLETED)
+    assert only_span().attributes["gen_ai.completion.0.content"] == "Hi there"
 
 
 async def test_cancel_is_recorded_once(api, only_span):
@@ -319,6 +407,7 @@ async def test_broken_background_stream_that_is_never_collected(api, only_span, 
     stream = await api.create(broken, stream=True, **BACKGROUND)
     with pytest.raises(openai.APIError, match="cut"):
         await api.read(stream)
+    await api.retrieve(IN_PROGRESS)  # does not say that the stream did not break
     monkeypatch.setattr(responses_wrappers, "MAX_PENDING_RESPONSES", 1)
     await api.create(reply("queued", response_id="resp_2"), **BACKGROUND)
     responses_wrappers.responses.clear()
@@ -359,6 +448,29 @@ async def test_streamed_text_is_kept_when_the_response_fails_later(api, only_spa
     await api.retrieve(FAILED)
     assert only_span().status.status_code is StatusCode.ERROR
     assert only_span().attributes["gen_ai.completion.0.content"] == "Hi"
+
+
+@pytest.mark.parametrize("failure_seen_by", ["stream", "poll"])
+async def test_text_of_a_resumed_stream_is_joined(api, only_span, failure_seen_by):
+    def delta(number, text):
+        event = streamed(COMPLETED, text)[1]
+        return {**event, "sequence_number": number}
+
+    created = streamed(COMPLETED, background=True)[0]
+    failed = {"type": "response.failed", "response": FAILED, "sequence_number": 4}
+    await api.read(await api.create(Events([created, delta(1, "One "), delta(2, "two ")]), stream=True, **BACKGROUND))
+    # The second event comes again.
+    rest = [delta(2, "two "), delta(3, "three")] + ([failed] if failure_seen_by == "stream" else [])
+    try:
+        stream = await api.retrieve(Events(rest), stream=True)
+    except TypeError:
+        responses_wrappers.responses.clear()
+        pytest.skip("this openai version cannot retrieve a stream")
+    await api.read(stream)
+    if failure_seen_by == "poll":
+        await api.retrieve(FAILED)
+    assert only_span().status.description == "it broke"
+    assert only_span().attributes["gen_ai.completion.0.content"] == "One two three"
 
 
 async def test_stream_that_the_app_closes_early(api, only_span):
