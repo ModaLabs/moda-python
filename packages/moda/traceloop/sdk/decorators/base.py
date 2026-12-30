@@ -24,7 +24,7 @@ from traceloop.sdk.tracing.tracing import (
     get_chained_entity_path,
 )
 from traceloop.sdk.conversation import get_conversation_id, get_user_id
-from traceloop.sdk.utils import camel_to_snake, record_exception
+from traceloop.sdk.utils import camel_to_snake
 from traceloop.sdk.utils.json_encoder import JSONEncoder
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -97,7 +97,7 @@ def _handle_generator(span, res):
             yield item
     except Exception as e:
         span.set_status(Status(StatusCode.ERROR, str(e)))
-        record_exception(span, e)
+        span.record_exception(e)
         raise
     finally:
         span.end()
@@ -112,7 +112,7 @@ async def _ahandle_generator(span, ctx_token, res):
             yield part
     except Exception as e:
         span.set_status(Status(StatusCode.ERROR, str(e)))
-        record_exception(span, e)
+        span.record_exception(e)
         raise
     finally:
         span.end()
@@ -261,7 +261,7 @@ def entity_method(
                         return res
                     except Exception as e:
                         span.set_status(Status(StatusCode.ERROR, str(e)))
-                        record_exception(span, e)
+                        span.record_exception(e)
                         raise
                     finally:
                         _cleanup_span(span, ctx_token)
@@ -280,7 +280,7 @@ def entity_method(
                     res = fn(*args, **kwargs)
                 except Exception as e:
                     span.set_status(Status(StatusCode.ERROR, str(e)))
-                    record_exception(span, e)
+                    span.record_exception(e)
                     _cleanup_span(span, ctx_token)
                     raise
 

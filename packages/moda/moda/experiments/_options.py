@@ -31,7 +31,6 @@ from traceloop.sdk.conversation import (
     get_user_id,
 )
 from traceloop.sdk.exposures import stamp_exposures
-from traceloop.sdk.utils import record_exception
 
 from moda.experiments import _contract, _registry
 from moda.experiments._decide import make_decision
@@ -274,7 +273,7 @@ def _running(span: Span, end: bool = True) -> Iterator[Span]:
         failed = True
         if isinstance(error, Exception):
             try:
-                record_exception(span, error)
+                span.record_exception(error)
                 span.set_attribute("error.type", type(error).__qualname__)
                 span.set_status(Status(StatusCode.ERROR, str(error)))
             except Exception:

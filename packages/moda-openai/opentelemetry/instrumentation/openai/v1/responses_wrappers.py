@@ -34,7 +34,6 @@ from opentelemetry.instrumentation.openai.shared import (
 from opentelemetry.instrumentation.openai.utils import (
     _with_tracer_wrapper,
     dont_throw,
-    record_exception,
     should_send_prompts,
 )
 
@@ -695,7 +694,7 @@ def responses_get_or_create_wrapper(tracer: Tracer, wrapped, instance, args, kwa
         )
         _set_request_attributes(span, prepare_kwargs_for_shared_attributes(non_sentinel_kwargs), instance)
         span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-        record_exception(span, e)
+        span.record_exception(e)
         span.set_status(StatusCode.ERROR, str(e))
         if traced_data:
             set_data_attributes(traced_data, span)
@@ -861,7 +860,7 @@ async def async_responses_get_or_create_wrapper(
         )
         _set_request_attributes(span, prepare_kwargs_for_shared_attributes(non_sentinel_kwargs), instance)
         span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-        record_exception(span, e)
+        span.record_exception(e)
         span.set_status(StatusCode.ERROR, str(e))
         if traced_data:
             set_data_attributes(traced_data, span)
@@ -963,7 +962,7 @@ def responses_cancel_wrapper(tracer: Tracer, wrapped, instance, args, kwargs):
             context=ctx,
         )
         _set_request_attributes(span, prepare_kwargs_for_shared_attributes(non_sentinel_kwargs), instance)
-        record_exception(span, Exception("Response cancelled"))
+        span.record_exception(Exception("Response cancelled"))
         set_data_attributes(existing_data, span)
         span.end()
     return response
@@ -995,7 +994,7 @@ async def async_responses_cancel_wrapper(
             context=ctx,
         )
         _set_request_attributes(span, prepare_kwargs_for_shared_attributes(non_sentinel_kwargs), instance)
-        record_exception(span, Exception("Response cancelled"))
+        span.record_exception(Exception("Response cancelled"))
         set_data_attributes(existing_data, span)
         span.end()
     return response
@@ -1210,7 +1209,7 @@ class ResponseStream(ObjectProxy):
 
             if self._span and self._span.is_recording():
                 self._span.set_attribute(ERROR_TYPE, exception.__class__.__name__)
-                record_exception(self._span, exception)
+                self._span.record_exception(exception)
                 self._span.set_status(StatusCode.ERROR, str(exception))
                 self._span.end()
 
