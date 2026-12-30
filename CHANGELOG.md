@@ -33,6 +33,16 @@
 
 ### Fixed
 
+- **Model calls are recorded when a request arrives marked as not sampled**, by a
+  `traceparent` header that ends in `-00`. FastAPI has read that header since 0.142.0,
+  and every model call in such a request was lost, without a warning. If a service in
+  front of yours samples its traces, Moda now receives more calls than before. Your own
+  exporters and the header your app passes on are unchanged.
+  If your app has its own tracer provider, its sampler still decides. Moda now warns once
+  when that leaves out a call, and the README shows how to keep them. This also sends
+  spans that your sampler records without sampling them.
+  Upgrade `moda-anthropic` too. With an older one, Anthropic calls in those requests are
+  sent twice with `anthropic` 1.14.0 and later.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.

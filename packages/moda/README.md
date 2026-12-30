@@ -108,6 +108,37 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
   of every span** sent to Moda, such as `url.query` and `http.url`. Your app's own exporters still
   get every span as it was recorded.
 
+### Requests that are not sampled
+
+A request can arrive with a `traceparent` header that marks it as not sampled (it ends in `-00`).
+A web library that reads the header, as FastAPI does from 0.142.0, puts everything in the request
+in that trace. The mark is about the traces of the service that sent it, so Moda records the
+model calls of the request all the same. Other exporters still skip them, and your app passes
+the mark on as it came.
+
+**If your app sets up its own tracer provider**, that provider's sampler decides, and by default
+it leaves these requests out. Moda then logs one warning. To send their model calls to Moda,
+let the sampler record them without sampling them:
+
+```python
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON, Decision, ParentBased, StaticSampler
+
+record = StaticSampler(Decision.RECORD_ONLY)
+trace.set_tracer_provider(TracerProvider(
+    # Your own sampler can take the place of ALWAYS_ON.
+    sampler=ParentBased(ALWAYS_ON, remote_parent_not_sampled=record, local_parent_not_sampled=record)
+))
+moda.init("YOUR_MODA_API_KEY")
+```
+
+OpenTelemetry's batch and simple processors skip such spans, so your own backend gets what it got
+before. A span processor you wrote yourself receives them too: check `span.context.trace_flags.sampled`.
+
+A `sampler` or `processor` that you pass to `moda.init` is used as it is, and a rate in
+`OTEL_TRACES_SAMPLER` still counts.
+
 ## Experiments
 
 Run an A/B test, a rollout or remote config on anything about your agent: a

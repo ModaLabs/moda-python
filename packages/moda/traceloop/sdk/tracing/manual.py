@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from typing import Optional
 from traceloop.sdk.exposures import stamp_prompt_version
 from traceloop.sdk.tracing.context_manager import get_tracer
+from traceloop.sdk.tracing.sampling import warn_not_recorded
 
 
 class LLMMessage(BaseModel):
@@ -77,6 +78,8 @@ class LLMSpan:
 def track_llm_call(vendor: str, type: str):
     with get_tracer() as tracer:
         span = tracer.start_span(name=f"{vendor}.{type}")
+        if not span.is_recording():
+            warn_not_recorded()
         span.set_attribute(GenAIAttributes.GEN_AI_SYSTEM, vendor)
         span.set_attribute(SpanAttributes.LLM_REQUEST_TYPE, type)
         # The prompt version chosen by moda.prompt. The span processor only
