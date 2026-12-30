@@ -32,6 +32,7 @@ from opentelemetry.instrumentation.openai.shared import (
     _get_openai_base_url,
     _set_request_attributes,
     _set_span_attribute,
+    keep_newest,
     model_as_dict,
 )
 from opentelemetry.instrumentation.openai.utils import (
@@ -745,6 +746,7 @@ def _in_background(kwargs: dict) -> bool:
 def _start(tracer: Tracer, instance, kwargs: dict, call: dict) -> TracedData:
     """The request, on a span that starts when the call did."""
     span = tracer.start_span(SPAN_NAME, kind=SpanKind.CLIENT, start_time=call["start_time"])
+    keep_newest(span)
     try:
         _set_request_attributes(span, prepare_kwargs_for_shared_attributes(kwargs), instance)
     except Exception:

@@ -39,6 +39,15 @@ def _set_span_attribute(span, name, value):
     span.set_attribute(name, value)
 
 
+def keep_newest(span):
+    """Have a long conversation drop its oldest messages when the span is full."""
+    try:
+        from traceloop.sdk.tracing.keep_newest import keep_newest as keep
+    except ImportError:  # Moda SDK not installed, or an older one
+        return
+    keep(span)
+
+
 def _set_client_attributes(span, instance):
     if not span.is_recording():
         return

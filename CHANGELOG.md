@@ -33,6 +33,11 @@
 - **Moda no longer records request headers on OpenAI spans.** The `llm.headers`
   attribute is gone.
 - The base URL on OpenAI spans and metrics no longer includes a login or a query.
+- **A long conversation no longer loses its IDs, model or tokens.** OpenTelemetry
+  keeps 128 attributes on a span and drops the oldest. From about 57 messages, OpenAI
+  and Anthropic calls lost the provider and the model of the request, and Responses
+  calls also the conversation ID, user ID and tokens. The oldest messages are dropped
+  instead, each of them whole. The app's own spans are not changed.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.
