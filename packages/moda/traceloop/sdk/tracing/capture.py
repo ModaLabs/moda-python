@@ -13,9 +13,11 @@ import weakref
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, attach, detach, set_value
 from opentelemetry.sdk.trace import Event, ReadableSpan, Span, SpanProcessor
-from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME
+from opentelemetry.sdk.util import BoundedList
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME, GEN_AI_REQUEST_MODEL
 from opentelemetry.semconv_ai import (
     SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY,
     LLMRequestTypeValues,
@@ -29,8 +31,10 @@ _HTTP_SCOPES = (_SCOPES + "requests", _SCOPES + "urllib3")
 _EMBEDDING_SCOPES = tuple(_SCOPES + name for name in ("openai", "cohere", "mistralai", "ollama"))
 _URL_ATTRIBUTES = ("http.url", "http.target", "url.full", "url.path")
 _URL_CREDENTIALS = re.compile(r"^([a-z][a-z0-9+.-]*:)?//[^/?#]*@", re.IGNORECASE)
-# In a text, `//` starts a URL after a scheme, a quote, a space or `<`. Elsewhere it is part of a path.
-_TEXT_CREDENTIALS = re.compile(r"(^|[\s<\"']|[a-z][a-z0-9+.-]*:)//[^/?#\s]*@", re.IGNORECASE)
+# In a text, `//` starts a URL after a colon, a quote, a space or `<`. Elsewhere it is part of a path.
+_TEXT_CREDENTIALS = re.compile(r"(?:^|(?<=[\s<\"':]))//[^/?#\s]*@")
+_URL_HEADER = re.compile(r"\.header\.(location|content[-_]location|referer)$")
+_TRACEBACK_FRAME = re.compile(r'((?: *\| )?)  File "')
 # amazon.titan-embed-text-v2:0, cohere.embed-english-v3, amazon.nova-2-multimodal-embeddings-v1:0
 _BEDROCK_EMBEDDING_MODEL = re.compile(r"(^|[.-])embed(dings?)?([-:]|$)")
 # Set while LlamaIndex's instrumentation starts the span of an embedding call.
@@ -50,7 +54,10 @@ def _is_embedding_call(span: ReadableSpan) -> bool:
             attributes.get(SpanAttributes.LLM_REQUEST_TYPE) == LLMRequestTypeValues.EMBEDDING.value
             or attributes.get(GEN_AI_OPERATION_NAME) == "embeddings"
         )
-    # LlamaIndex does not mark them (mark_llama_index_embeddings). The name is the one before llama-index-core 0.10.20.
+    # These two do not mark them. A Bedrock span is only here if the app turned its instrumentation on before `init`.
+    if _in_scope(span, _SCOPES + "bedrock"):
+        return bool(_BEDROCK_EMBEDDING_MODEL.search(str(attributes.get(GEN_AI_REQUEST_MODEL, ""))))
+    # See mark_llama_index_embeddings. The name is the one before llama-index-core 0.10.20.
     return _in_scope(span, _SCOPES + "llamaindex") and (
         _starting_embedding.get() or span.name == "get_query_embedding.task")
 
@@ -153,6 +160,21 @@ def mark_llama_index_embeddings() -> None:
         "opentelemetry.instrumentation.llamaindex.dispatcher_wrapper", "OpenLLMetrySpanHandler.new_span", new_span)
 
 
+def _without_source_lines(traceback: str) -> str:
+    """A traceback with only its files, lines and errors. A line of source code can have a URL's parts in any form."""
+    kept = []
+    source = None  # how the source lines of the last frame start: those of an exception group have `|` before them
+    for line in traceback.split("\n"):
+        if frame := _TRACEBACK_FRAME.match(line):
+            source = frame.group(1) + "    "
+        elif source and (line.startswith(source) or line.strip(" |") == ""):
+            continue
+        else:
+            source = None
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
     """A copy of an HTTP client span without query strings, fragments and `user:pass@`, also in its error."""
     recorded = span.attributes or {}
@@ -166,7 +188,7 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
             return value
         for query in queries:
             value = value.replace(query, "")
-        return re.sub(r"[?#]\S*", "", _TEXT_CREDENTIALS.sub(r"\1//", value))
+        return re.sub(r"[?#]\S*", "", _TEXT_CREDENTIALS.sub("//", value))
 
     def clean_attribute(key: str, value: Any) -> Any:
         if isinstance(value, (list, tuple)):
@@ -178,22 +200,24 @@ def _without_url_secrets(span: ReadableSpan) -> ReadableSpan:
             value = re.split(r"[?#]", value, maxsplit=1)[0]
             if key in ("http.target", "url.path"):  # `//team@x/` is a path here
                 return value
-            if key in _URL_ATTRIBUTES:
+            if key in _URL_ATTRIBUTES or _URL_HEADER.search(key):
                 return _URL_CREDENTIALS.sub(lambda match: f"{match.group(1) or ''}//", value)
         return clean(value)
 
     def clean_event(event: Event) -> Event:
         attributes = dict(event.attributes or {})
         if "exception.stacktrace" in attributes:
-            # The lines of source code can have the URL's parts in any form. Files, lines and errors stay.
-            attributes["exception.stacktrace"] = re.sub(r"(?m)^    .*\n?", "", str(attributes["exception.stacktrace"]))
-        return Event(event.name, {key: clean(value) for key, value in attributes.items()}, event.timestamp)
+            attributes["exception.stacktrace"] = _without_source_lines(str(attributes["exception.stacktrace"]))
+        cleaned = BoundedAttributes(attributes={key: clean(value) for key, value in attributes.items()})
+        cleaned.dropped = event.dropped_attributes
+        return Event(event.name, cleaned, event.timestamp)
 
     cleaned = copy.copy(span)
-    cleaned._attributes = {
-        key: clean_attribute(key, value) for key, value in recorded.items() if key != "url.query"
-    }
-    cleaned._events = [clean_event(event) for event in span.events]
+    cleaned._attributes = BoundedAttributes(
+        attributes={key: clean_attribute(key, value) for key, value in recorded.items() if key != "url.query"})
+    cleaned._attributes.dropped = span.dropped_attributes
+    cleaned._events = BoundedList.from_seq(None, [clean_event(event) for event in span.events])
+    cleaned._events.dropped = span.dropped_events
     cleaned._status = Status(span.status.status_code, clean(span.status.description))
     return cleaned
 

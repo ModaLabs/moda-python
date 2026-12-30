@@ -880,9 +880,10 @@ def init_llama_index_instrumentor(record_embeddings: bool = True):
             from opentelemetry.instrumentation.llamaindex import LlamaIndexInstrumentor
 
             instrumentor = LlamaIndexInstrumentor()
+            if not record_embeddings:
+                # Also when the app has turned the instrumentation on.
+                mark_llama_index_embeddings()
             if not instrumentor.is_instrumented_by_opentelemetry:
-                if not record_embeddings:
-                    mark_llama_index_embeddings()
                 instrumentor.instrument()
             return True
     except Exception as e:

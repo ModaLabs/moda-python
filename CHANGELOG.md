@@ -38,7 +38,7 @@
   package that supports your version of the library is installed. Moda looked for
   these libraries under the wrong package names, so it never turned them on.
   The watsonx instrumentation needs `ibm-watson-machine-learning` installed next to
-  `ibm-watsonx-ai`.
+  `ibm-watsonx-ai`. Weaviate is a vector database, so you also have to name it.
 
 ### Security
 

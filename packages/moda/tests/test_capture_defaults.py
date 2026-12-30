@@ -10,19 +10,20 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import set_span_in_context
 
 from traceloop.sdk.instruments import DEFAULT_INSTRUMENTS, Instruments
-from traceloop.sdk.tracing.capture import limit_capture
+from traceloop.sdk.tracing.capture import _without_source_lines, limit_capture
 
 USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
 CHAT = {"id": "c", "object": "chat.completion", "created": 1, "model": "gpt-test", "usage": USAGE, "choices": [
@@ -41,6 +42,13 @@ from moda import DEFAULT_INSTRUMENTS, Instruments
 BASE, DOWN = sys.argv[1], "http://user:S3CRET@127.0.0.1:9/down?token=S3CRET'S3CRET)#S3CRET"
 AUTH = BASE.replace("//", "//user:S3CRET@")
 messages = [{"role": "user", "content": "Hi"}]
+def before_init():
+    """The app turns LlamaIndex's instrumentation on itself, for the provider that Moda then uses too."""
+    from opentelemetry import trace
+    from opentelemetry.instrumentation.llamaindex import LlamaIndexInstrumentor
+    from opentelemetry.sdk.trace import TracerProvider
+    trace.set_tracer_provider(TracerProvider())
+    LlamaIndexInstrumentor().instrument()
 moda.init("test-key", endpoint=BASE + "/v1/traces", disable_batch=True, INIT)
 moda.conversation_id = "conv?1"
 
@@ -294,6 +302,12 @@ def test_bedrock_embeddings_can_be_recorded(run_app):
     assert [name for name, _ in bedrock_as_one_name(app)] == ["app", "bedrock", "bedrock"]
 
 
+def test_llama_index_instrumented_before_init(run_app):
+    app = run_app("llama_index", "instruments=(before_init(), {Instruments.LLAMA_INDEX})[1]")
+    assert any(name.startswith("MockLLM.") for name in app.names)
+    assert b"S3CRET" not in app.sent
+
+
 def test_ollama_embeddings_are_left_out(run_app):
     assert run_app("ollama ollama_chat", "instruments={Instruments.OLLAMA}").names == ["ollama.completion"] * 2
 
@@ -330,10 +344,10 @@ def test_only_a_chosen_set_that_records_nothing_is_warned_about(run_app, init, w
     assert ("No valid instruments set" in run_app("", init).output) == warns
 
 
-def pipeline(record_embeddings=False):
+def pipeline(record_embeddings=False, limits=None):
     """A provider that exports to Moda and to the app, and what each received."""
     moda, own = InMemorySpanExporter(), InMemorySpanExporter()
-    provider, processor = TracerProvider(), SimpleSpanProcessor(moda)
+    provider, processor = TracerProvider(span_limits=limits), SimpleSpanProcessor(moda)
     limit_capture(processor, record_embeddings)
     provider.add_span_processor(processor)
     provider.add_span_processor(SimpleSpanProcessor(own))
@@ -344,6 +358,9 @@ def pipeline(record_embeddings=False):
     ("openai.v1", "openai.embeddings", {"llm.request.type": "embedding"}, True),
     ("cohere", "cohere.embed", {"llm.request.type": "embedding"}, True),
     ("mistralai", "embeddings", {"gen_ai.operation.name": "embeddings"}, True),
+    ("bedrock", "bedrock.completion", {"gen_ai.request.model": "titan-embed-text-v2:0"}, True),
+    ("bedrock", "chat", {"gen_ai.request.model": "nova-2-multimodal-embeddings-v1:0"}, True),
+    ("bedrock", "chat", {"gen_ai.request.model": "acme-embedded-assistant"}, False),
     ("llamaindex", "get_query_embedding.task", {}, True),
     ("llamaindex", "OpenAI.task", {}, False),
     ("cohere", "cohere.rerank", {"llm.request.type": "rerank"}, False),
@@ -396,6 +413,8 @@ def test_a_span_that_outlives_the_embedding_call_still_moves():
     ("http.response.header.content-location", ("/example?q=two WORD",), ("/example",)),
     ("http.response.header.content_location", ("example?q=two WORD",), ("example",)),
     ("http.response.header.location", ("//user:pass@h/a//b@c",), ("//h/a//b@c",)),
+    ("http.response.header.content-location", ("https://h/s3://team@x/items",), ("https://h/s3://team@x/items",)),
+    ("http.request.header.x-from", ("a https://user:pass@h/x",), ("a https://h/x",)),
     ("http.response.header.link", ("<https://user:pass@h/x>; rel=next",), ("<https://h/x>; rel=next",)),
     ("http.request.method", "GET", "GET"),
 ])
@@ -403,6 +422,72 @@ def test_only_the_secret_parts_of_a_url_are_removed(key, recorded, sent):
     provider, moda, _ = pipeline()
     provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={key: recorded}).end()
     assert dict(moda.get_finished_spans()[0].attributes) == {key: sent}
+
+
+def test_tracebacks_keep_frames_without_their_source():
+    group = """  + Exception Group Traceback (most recent call last):
+  |   File "a.py", line 1, in f
+  |     get("S3CRET",
+  | 
+  |         "S3CRET")
+  |     ~~~^^^
+  | ExceptionGroup: two (2 sub-exceptions)
+  +-+---------------- 1 ----------------
+    | Traceback (most recent call last):
+    |   File "b.py", line 2, in g
+    |     | S3CRET
+    | ValueError: one
+    +------------------------------------
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "c.py", line 3, in h
+    + "S3CRET"
+
+    | "S3CRET"
+  [Previous line repeated 3 more times]
+KeyError: 'x'
+"""  # noqa: W291
+    secret_or_marks = ("S3CRET", "~~~")
+    kept = _without_source_lines(group).split("\n")
+    assert kept == [line for number, line in enumerate(group.split("\n"))
+                    if not any(text in line for text in secret_or_marks) and number not in (3, 19)]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="needs exception groups")
+def test_a_real_exception_group_is_sent_without_source_lines():
+    provider, moda, _ = pipeline()
+    with pytest.raises(ExceptionGroup):  # noqa: F821
+        with provider.get_tracer("opentelemetry.instrumentation.requests").start_as_current_span("GET"):
+            try:
+                raise ValueError("inner")  # S3CRET
+            except ValueError as error:
+                raise ExceptionGroup("S3CRET"[:0] + "outer", [error])  # noqa: F821
+    stacktrace = moda.get_finished_spans()[0].events[0].attributes["exception.stacktrace"]
+    assert "S3CRET" not in stacktrace and "ValueError: inner" in stacktrace and stacktrace.count('File "') >= 2
+
+
+def test_long_values_are_cleaned_in_linear_time():
+    provider, moda, _ = pipeline()
+    header = "a" * 300_000
+    tracer = provider.get_tracer("opentelemetry.instrumentation.requests")
+    started = time.process_time()
+    tracer.start_span("GET", attributes={"http.response.header.x": (header, ":" * 300_000, "//" * 150_000)}).end()
+    assert time.process_time() - started < 2  # the quadratic one took minutes
+    assert moda.get_finished_spans()[0].attributes["http.response.header.x"][0] == header
+
+
+def test_dropped_counts_are_kept():
+    limits = SpanLimits(max_span_attributes=1, max_events=1, max_event_attributes=1)
+    provider, moda, own = pipeline(limits=limits)
+    span = provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={"a": 1, "b": 2})
+    for _ in range(2):
+        span.add_event("event", {"a": 1, "b": 2})
+    span.end()
+    for exporter in (moda, own):
+        sent = exporter.get_finished_spans()[0]
+        assert (sent.dropped_attributes, sent.dropped_events, sent.events[0].dropped_attributes) == (1, 1, 1)
 
 
 def test_the_app_still_exports_the_whole_url():
