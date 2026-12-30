@@ -95,7 +95,8 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
   carry the header either way.
 - **`EMBEDDINGS` also covers metrics.** Without it, embedding calls send neither spans nor metrics.
 - **Spans your app creates itself**, or through OpenTelemetry instrumentation it turns on,
-  are still sent to Moda when both use the same tracer provider.
+  are still sent to Moda when both use the same tracer provider. They are sent as recorded:
+  those of `httpx` or `aiohttp`, for example, can contain whole URLs.
 
 ## Experiments
 

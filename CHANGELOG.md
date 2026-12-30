@@ -27,9 +27,9 @@
 
 ### Security
 
-- **Recorded HTTP calls no longer contain query strings, fragments or `user:pass@`**,
-  in any URL attribute, captured header or error. Stack traces of failed calls keep
-  files and line numbers, without the lines of source code.
+- **HTTP calls recorded by `REQUESTS` and `URLLIB3` no longer contain query strings,
+  fragments or `user:pass@`**, in any URL attribute, captured header or error. Stack
+  traces of failed calls keep files and line numbers, without the lines of source code.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
