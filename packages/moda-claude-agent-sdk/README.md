@@ -103,29 +103,28 @@ An exception marks it too, with the name of its class. Stopping early is not an 
 - **A prompt sent during a turn** goes with the next reply. If more than 32 prompts wait for one
   reply, the first ones have spans of their own, because OpenTelemetry limits a span to 128
   attributes.
-- **A client shared by several users or conversations** is recorded correctly when each
-  prompt is sent after the last answer is complete. If prompts of several senders wait
-  together, it depends on the CLI's version which of them a reply answers. Newer SDKs say so
-  if you send prompts as messages with a `uuid`, and that is used. Without it, the reply gets
-  only the IDs that the senders share, and otherwise the agent's session ID and no user, so
-  that it never ends up with the wrong one. Each prompt keeps its sender's IDs, on a span of
-  its own.
-- **The answer to a background task** belongs to the sender who started the task. If the
-  task ends in another sender's turn, the replies after that can be about either, so they get
-  only the IDs that both share.
-- **Any other turn that the CLI starts by itself** gets the IDs that all senders so far share.
-  Newer SDKs say in the result that a turn was one of these. So once a client has had several
-  senders, the spans of a turn can be sent at its result. If the result does not say, because
-  the app stopped reading, a background task is running or the SDK is older, the reply is
-  treated like one that could answer several.
+- **A client shared by several users** gives a reply a user only when the SDK says which
+  prompt it answers. Send every prompt as a message with a `uuid` of its own, and read each
+  turn to its `ResultMessage`, which lists the prompts that the turn took in. The spans of a
+  turn are then sent at its result. This needs a `claude-agent-sdk` whose `ResultMessage` has
+  `user_message_uuids`. Otherwise, once a client has had prompts from several users, its
+  replies have no user, so that none ends up with the wrong one: nothing else shows for
+  certain which prompt a reply answers. They have the agent's session ID as their
+  conversation, unless all prompts were for the same one. Each prompt keeps its own user and
+  conversation, on a span of its own. For complete traces, use one client for each user.
+- **One user who goes on to another conversation** with the same client has the replies in
+  the conversation of the last prompt, or of the prompt that the SDK names.
+- **A turn that the CLI starts by itself**, such as after a background task, belongs to the
+  sender of the prompts on that client. If there were several, it has no user.
 - **Parallel tool calls** are in the one reply that made them. Each result has its own span
   and names its call in `tool_use_id`.
 - **Subagents** are in the same conversation. `claude_agent.parent_tool_use_id` is the ID of
-  the call that started the subagent, and `gen_ai.agent.name` is its `subagent_type`. One
-  that goes on in the background still belongs to the sender whose turn started it. Its
-  prompt is the input of that call, and its answer is the result. The CLI gives a subagent's
-  tool calls and results, and its text and thinking only with `forward_subagent_text=True`.
-  Its spans have no tokens, because `ResultMessage` leaves them out.
+  the call that started the subagent, and `gen_ai.agent.name` is its `subagent_type`. On a
+  client shared by several users, one that goes on after the call has its result has no
+  user, and neither has other late output of a tool. A subagent's prompt is the input of the
+  call, and its answer is the result. The CLI gives its tool calls and results, and its text
+  and thinking only with `forward_subagent_text=True`. Its spans have no tokens, because
+  `ResultMessage` leaves them out.
 - **Concurrent sessions** share nothing. Each has its own conversation and user.
 
 Not recorded: the system prompt, and text that the CLI adds or repeats as a user message.
@@ -145,5 +144,6 @@ Set `TRACELOOP_TRACE_CONTENT=false` to send no text: no prompts, replies, thinki
 names, inputs or results, subagent names or error messages. Models, tokens, times, IDs and
 error types are still sent, and `claude_agent.tool_result` spans are not.
 
-When it is allowed for some requests only, each prompt needs its own permission, and a reply
-needs that of every prompt that it can answer.
+When it is allowed for some requests only, each prompt needs its own permission. A reply or a
+tool result needs that of the prompts it answers, if the SDK says which (see the shared client
+above), and otherwise that of every prompt so far on that client.

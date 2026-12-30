@@ -901,57 +901,53 @@ async def test_concurrent_sessions_in_one_conversation_have_their_own_seconds(in
     assert len({span["moda.message_order"] for span in attributes(span_exporter)}) == 12
 
 
-async def test_a_reply_belongs_to_the_request_that_asked(instrumentor, span_exporter, cli, moda):
-    """One task reads for every request, with the IDs of an unrelated one."""
-    cli.turns = [turn(1), turn(2), turn(3)]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        answered = asyncio.Queue()
-
-        async def reader():
-            async for message in client.receive_messages():
-                if isinstance(message, ResultMessage):
-                    answered.put_nowait(message)
-
-        task = asyncio.create_task(in_request(moda, reader(), "reader", "eve"))
-        for sender, expected in (
-            ((None, None), (SESSION, None)),
-            (("conv", "ada"), ("conv", "ada")),
-            ((None, "bob"), (SESSION, "bob")),  # not ada's conversation
-        ):
-            await in_request(moda, client.query("x"), *sender)
-            await answered.get()
-            assert ids(span_exporter) == {expected}
-            span_exporter.clear()
-        task.cancel()
-
-
 def by_sender(exporter):
     """What each user, or None, has in each conversation."""
     found = {}
     for span in attributes(exporter):
-        for role, kind in (("user", "prompts"), ("assistant", "completions")):
+        for role, kind in (("user", "prompts"), ("tool", "prompts"), ("assistant", "completions")):
             if span.get(f"llm.{kind}.0.role") == role:
                 key = span["moda.conversation_id"], span.get("moda.user_id")
                 found.setdefault(key, []).append(span[f"llm.{kind}.0.content"])
     return found
 
 
-def answer(n, **listed):
-    return [init(), assistant(f"msg_{n}", text(f"ANSWER_{n}"), **listed), result(usage(1, 0, 0, 1), **listed)]
-
-
-async def queue(moda, client, *senders):
-    for conversation_id, user_id in senders:
-        await in_request(moda, client.query(f"from {user_id}"), conversation_id, user_id)
-
-
 ADA, BOB, CID = ("conv-1", "ada"), ("conv-2", "bob"), ("conv-3", "cid")
+NO_ONE = (SESSION, None)
+
+HAS_UUIDS = "user_message_uuids" in ResultMessage.__dataclass_fields__
+needs_uuids = pytest.mark.skipif(not HAS_UUIDS, reason="this SDK does not say what a turn answers")
+
+
+def answer(n, *uuids, **extra):
+    """A turn of which the CLI says that it answers the prompts with these `uuid`s."""
+    if uuids:
+        extra["user_message_uuids"] = list(uuids)
+    return [init(), assistant(f"msg_{n}", text(f"ANSWER_{n}")), result(usage(1, 0, 0, 1), **extra)]
+
+
+async def send(moda, client, sender, uuid=None):
+    async def message():
+        yield {**user(f"from {sender[1]}"), "uuid": uuid}
+
+    await in_request(moda, client.query(message() if uuid else f"from {sender[1]}"), *sender)
+
+
+async def test_a_reader_in_another_request(instrumentor, span_exporter, cli, moda):
+    """One task reads for every request, with the IDs of an unrelated one."""
+    cli.turns = [turn(1), turn(2)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        for _ in range(2):
+            await send(moda, client, ADA)
+            await in_request(moda, read(client), "reader", "eve")
+    assert ids(span_exporter) == {ADA}
 
 
 async def test_queued_prompts_of_one_sender(instrumentor, span_exporter, cli, moda):
     cli.turns = [[], [*answer(1), *answer(2)]]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await queue(moda, client, ADA, ADA)
+        await send(moda, client, ADA)
+        await send(moda, client, ADA)
         await read(client)
         await read(client)
     assert ids(span_exporter) == {ADA}
@@ -963,411 +959,254 @@ async def test_queued_prompts_of_one_sender(instrumentor, span_exporter, cli, mo
     ]
 
 
-async def test_a_reply_that_can_be_anyones_is_given_to_no_one(instrumentor, span_exporter, cli, moda):
-    """Some CLI versions answer queued prompts together, others one by one."""
-    cli.turns = [[], [], [*answer(1), *answer(2)], answer(3)]
+async def test_replies_on_a_shared_client_have_no_user(instrumentor, span_exporter, cli, moda):
+    """Each can be the answer to another prompt, or a turn that the CLI started by itself."""
+    cli.turns = [answer(1), answer(2), [], [*answer(3), *answer(4)]]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await queue(moda, client, ADA, BOB, CID)
-        await read(client)
-        await read(client)
-        await queue(moda, client, ADA)  # the CLI may still owe an answer to cid
-        await read(client)
-    assert by_sender(span_exporter) == {
-        ADA: ["from ada", "from ada"],
-        BOB: ["from bob"],
-        CID: ["from cid"],
-        (SESSION, None): ["ANSWER_1", "ANSWER_2", "ANSWER_3"],
-    }
-
-
-async def test_a_prompt_of_another_request_during_a_turn(instrumentor, span_exporter, cli, moda):
-    cli.turns = [turn()[:4], turn()[4:]]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await queue(moda, client, ADA)
-        await first_messages(client.receive_response(), 4)
-        await queue(moda, client, BOB)
-        await read(client)
-    found = by_sender(span_exporter)
-    assert "LOOKING_1" in found[ADA][1]
-    assert found[BOB] == ["from bob"]
-    assert found[(SESSION, None)] == ["ANSWER_1"]
-
-
-@pytest.mark.skipif(
-    "user_message_uuids" not in ResultMessage.__dataclass_fields__, reason="this SDK does not say what a turn answers"
-)
-async def test_the_cli_says_which_prompts_a_turn_answers(instrumentor, span_exporter, cli, moda):
-    async def prompt(name):
-        yield {**user(f"from {name}"), "uuid": name}
-
-    cli.turns = [[], [], [*answer(1, user_message_uuids=["ada"]), *answer(2, user_message_uuids=["bob"])], []]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        for sender in (ADA, BOB, CID):
-            await in_request(moda, client.query(prompt(sender[1])), *sender)
-        await read(client)
-        await read(client)
-    assert by_sender(span_exporter) == {
-        ADA: ["from ada", "ANSWER_1"],
-        BOB: ["from bob", "ANSWER_2"],
-        CID: ["from cid"],
-    }
-
-
-HAS_ORIGIN = "origin" in ResultMessage.__dataclass_fields__
-NOTIFICATION = {"origin": {"kind": "task-notification"}} if HAS_ORIGIN else {}
-
-
-def task(subtype, **extra):
-    return {
-        "type": "system",
-        "subtype": subtype,
-        "task_id": "task-1",
-        "description": "look",
-        "uuid": "task-uuid",
-        "session_id": SESSION,
-        **extra,
-    }
-
-
-def task_started(**extra):
-    return task("task_started", **extra)
-
-
-def task_ended(**extra):
-    return task("task_notification", status="completed", output_file="", summary="done", **extra)
-
-
-def background_agent(n):
-    """A turn that starts an agent, which goes on after it."""
-    return [
-        init(),
-        assistant(f"msg_{n}", tool_use("toolu_a", "Agent", subagent_type="scout", prompt="look")),
-        task_started(tool_use_id="toolu_a"),
-        tool_result("toolu_a", "launched"),
-        result(usage(1, 0, 0, 1)),
-    ]
-
-
-def notified(n):
-    """The CLI's own turn after a background task."""
-    return [init(), assistant(f"msg_{n}", text(f"NOTIFIED_{n}")), result(usage(1, 0, 0, 1), **NOTIFICATION)]
-
-
-@pytest.mark.parametrize("uuid", [None, "bob"])
-async def test_a_turn_the_cli_starts_takes_nothing_from_the_next_prompt(instrumentor, span_exporter, cli, moda, uuid):
-    async def prompt():
-        yield {**user("from bob"), **({"uuid": uuid} if uuid else {})}
-
-    listed = {"user_message_uuids": [uuid]} if uuid and HAS_ORIGIN else {}
-    cli.turns = [[task_started(), *answer(1)], [*notified(2), *answer(3, **listed)]]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, client.query(prompt()), *BOB)
-        await read(client)
-        await read(client)
-    found = by_sender(span_exporter)
-    assert found[ADA][:2] == ["from ada", "ANSWER_1"]
-    assert "NOTIFIED_2" not in found[BOB]
-    if listed:
-        assert found == {ADA: ["from ada", "ANSWER_1", "NOTIFIED_2"], BOB: ["from bob", "ANSWER_3"]}
-
-
-@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
-async def test_a_turn_the_cli_starts_has_the_permission_of_who_was_before(
-    instrumentor, span_exporter, cli, monkeypatch, before, after
-):
-    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
-    cli.turns = [[task_started(), *answer(1)], [*notified(2), *answer(3)]]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        for n, value in enumerate((before, after)):
-            token = context_api.attach(context_api.set_value("override_enable_content_tracing", value))
-            await client.query(f"prompt {n}")
-            context_api.detach(token)
+        for senders in (ADA,), (BOB,), (ADA, CID):
+            for sender in senders:
+                await send(moda, client, sender)
             await read(client)
         await read(client)
-    assert "NOTIFIED_2" not in str(messages(span_exporter))
-
-
-@pytest.mark.parametrize("named", [True, False], ids=["with the call", "without"])
-@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
-async def test_the_answer_to_a_background_task_belongs_to_who_started_it(
-    instrumentor, span_exporter, cli, moda, monkeypatch, before, after, named
-):
-    async def request(value, prompt):
-        context_api.attach(context_api.set_value("override_enable_content_tracing", value))
-        await ask(client, prompt)
-
-    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
-    ended = task_ended(tool_use_id="toolu_a") if named else {**task_ended(), "task_id": "unknown"}
-    cli.turns = [background_agent(1), [*answer(2), ended, *notified(3)]]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, request(before, "from ada"), *ADA)
-        await in_request(moda, request(after, "from bob"), *BOB)
-        span_exporter.clear()
-        await read(client)
-    [span] = attributes(span_exporter)
-    owner = (span["moda.conversation_id"], span.get("moda.user_id"))
-    assert owner == (ADA if named else (SESSION, None))
-    assert ("NOTIFIED_3" in str(span)) == (before and named)
+    assert by_sender(span_exporter) == {
+        ADA: ["from ada", "ANSWER_1", "from ada"],
+        BOB: ["from bob"],
+        CID: ["from cid"],
+        NO_ONE: ["ANSWER_2", "ANSWER_3", "ANSWER_4"],
+    }
 
 
 @pytest.mark.parametrize(
-    "ended", [task_ended(tool_use_id="toolu_a"), task("task_updated", patch={"status": "completed"})]
+    "senders, shared",
+    [
+        ([ADA, ("conv-1", "bob")], ("conv-1", None)),
+        ([ADA, ("conv-1", None)], ("conv-1", None)),
+        ([("conv-1", None), ("conv-2", None)], NO_ONE),
+        ([ADA, ("conv-2", "ada")], ("conv-2", "ada")),  # one user, who goes on to another conversation
+        ([ADA, BOB, BOB], NO_ONE),
+        ([ADA, ("conv-2", "ada"), BOB], NO_ONE),
+        ([ADA, ("conv-1", "bob"), ("conv-2", "bob"), ("conv-2", "bob")], NO_ONE),
+    ],
 )
-async def test_a_background_task_that_ends_in_the_turn_of_another(instrumentor, span_exporter, cli, moda, ended):
-    """The CLI tells the model about it in the turn that is going on."""
-    cli.turns = [
-        background_agent(1),
-        [
-            init(),
-            assistant("msg_2", text("ANSWER_2")),
-            ended,
-            assistant("msg_3", text("ABOUT THE TASK")),
-            result(usage(1, 0, 0, 1)),
-        ],
-        answer(4),
-    ]
+async def test_a_reply_has_the_ids_that_all_senders_share(instrumentor, span_exporter, cli, moda, senders, shared):
+    cli.turns = [answer(n) for n in range(len(senders))]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-        await in_request(moda, ask(client, "again"), *BOB)
-    found = by_sender(span_exporter)
-    assert "ABOUT THE TASK" in found[(SESSION, None)]
-    assert "ABOUT THE TASK" not in found[ADA] + found[BOB]
-    assert found[BOB][-2:] == ["again", "ANSWER_4"]
+        for sender in senders:
+            await send(moda, client, sender)
+            await read(client)
+    assert by_sender(span_exporter)[shared][-1] == f"ANSWER_{len(senders) - 1}"
 
 
-@pytest.mark.parametrize("started", [[], [task_started()]], ids=["", "with a task"])
-async def test_a_turn_that_was_not_read_to_its_end_can_be_the_clis_own(instrumentor, span_exporter, cli, moda, started):
-    cli.turns = [[*started, *answer(1)], notified(2)]
+async def test_a_prompt_of_another_user_during_a_turn(instrumentor, span_exporter, cli, moda):
+    cli.turns = [turn()[:4], turn()[4:]]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, client.query("from bob"), *BOB)
-        await first_messages(client.receive_response(), 2)
-    found = by_sender(span_exporter)
-    if HAS_ORIGIN or started:
-        assert found == {ADA: ["from ada", "ANSWER_1"], BOB: ["from bob"], (SESSION, None): ["NOTIFIED_2"]}
-
-
-async def test_a_result_that_does_not_say_who_started_the_turn(instrumentor, span_exporter, cli, moda):
-    cli.turns = [[task_started(), *answer(1)], [init(), assistant("msg_2", text("NOTIFIED_2")), result()], answer(3)]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-    assert by_sender(span_exporter)[(SESSION, None)] == ["NOTIFIED_2"]
-
-
-async def test_a_prompt_can_still_be_answered_after_a_turn_of_the_cli(instrumentor, span_exporter, cli, moda):
-    """The result does not say that the CLI started the turn, as with older ones."""
-    own = [task_ended(tool_use_id="toolu_a"), init(), assistant("msg_2", text("NOTIFIED_2")), result()]
-    cli.turns = [background_agent(1), own, [*answer(3), *answer(4)], answer(5)]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-        await in_request(moda, ask(client, "from cid"), *CID)  # reads the answer to bob
+        await send(moda, client, ADA)
+        await first_messages(client.receive_response(), 4)
+        await send(moda, client, BOB)
         await read(client)
-        await in_request(moda, ask(client, "again"), *CID)
     found = by_sender(span_exporter)
+    assert "LOOKING_1" in found[ADA][1]
+    assert "OUTPUT_1" in found[ADA][2]  # of the call in that reply
     assert found[BOB] == ["from bob"]
-    assert "ANSWER_3" in found[(SESSION, None)]
-    assert found[CID][-2:] == ["again", "ANSWER_5"]
+    assert found[NO_ONE] == ["ANSWER_1"]
 
 
-@needs_message_tokens
-async def test_text_after_a_task_is_not_part_of_the_reply_before(instrumentor, span_exporter, cli, moda):
-    """An SDK can give tokens and no message ID, and two messages can have the same tokens."""
-    tokens = usage(10, 0, 0, 1)
-    during = [
-        init(),
-        assistant(None, text("ANSWER_2"), tokens=tokens),
-        task_ended(tool_use_id="toolu_a"),
-        assistant(None, text("ABOUT THE TASK"), tokens=tokens),
-        result(usage(10, 0, 0, 7)),
+async def test_text_after_the_prompt_of_another_user_is_a_reply_of_its_own(instrumentor, span_exporter, cli, moda):
+    """An SDK can give no message ID, and two messages can have the same tokens."""
+    tokens = {"tokens": usage(10, 0, 0, 1)} if "usage" in AssistantMessage.__dataclass_fields__ else {}
+    cli.turns = [
+        [init(), assistant(None, text("ANSWER_1"), **tokens)],
+        [assistant(None, text("ANSWER_2"), **tokens), result(usage(10, 0, 0, 7))],
     ]
-    cli.turns = [background_agent(1), during]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        span_exporter.clear()
-        await in_request(moda, ask(client, "from bob"), *BOB)
-    found = by_sender(span_exporter)
-    assert "ABOUT THE TASK" in found[(SESSION, None)]
-    assert "ABOUT THE TASK" not in found[BOB]
+        await send(moda, client, ADA)
+        await first_messages(client.receive_response(), 2)
+        await send(moda, client, BOB)
+        await read(client)
+    assert by_sender(span_exporter) == {ADA: ["from ada", "ANSWER_1"], BOB: ["from bob"], NO_ONE: ["ANSWER_2"]}
     assert total(span_exporter, "input_tokens") == 10
     assert total(span_exporter, "output_tokens") == 7
 
 
-@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say who started a turn")
+@needs_uuids
+async def test_the_sdk_says_which_prompt_a_turn_answers(instrumentor, span_exporter, cli, moda):
+    cli.turns = [turn(1), turn(2), [], [*answer(3, "3"), *answer(4, "4"), *answer(5)]]
+    for n in (1, 2):
+        cli.turns[n - 1][-1]["user_message_uuids"] = [str(n)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        for n, sender in enumerate((ADA, BOB), 1):
+            await send(moda, client, sender, str(n))
+            await read(client)
+            assert ids(span_exporter) == {sender}
+            assert messages(span_exporter) == conversation(n, f"from {sender[1]}")
+            span_exporter.clear()
+        for n, sender in enumerate((ADA, CID), 3):
+            await send(moda, client, sender, str(n))
+        for _ in range(3):
+            await read(client)
+    # The last turn answers no prompt.
+    assert by_sender(span_exporter) == {
+        ADA: ["from ada", "ANSWER_3"],
+        CID: ["from cid", "ANSWER_4"],
+        NO_ONE: ["ANSWER_5"],
+    }
+
+
+@needs_uuids
 @pytest.mark.parametrize(
-    "origin", [{"kind": "channel", "server": "x"}, {"kind": "task-notification", "subkind": "scheduled-trigger"}]
+    "listed",
+    [
+        {},
+        {"user_message_uuid": "bob"},  # an older CLI, which names only the last one
+        {"user_message_uuids": []},
+        {"user_message_uuids": ["ada", "bob"]},
+        {"user_message_uuids": ["bob", "unknown"]},
+        {"user_message_uuids": ["bob"] * 64},  # the CLI lists no more than this
+        {"user_message_uuids": ["bob"], "origin": {"kind": "task-notification"}},
+    ],
+    ids=["none", "the last", "empty", "two", "unknown", "full", "injected"],
 )
-async def test_another_turn_of_the_cli_is_not_about_the_task(instrumentor, span_exporter, cli, moda, origin):
-    other = [init(), assistant("msg_3", text("OTHER")), result(origin=origin)]
-    cli.turns = [background_agent(1), [*answer(2), task_ended(tool_use_id="toolu_a"), *other, *notified(4)]]
+async def test_a_turn_that_can_be_about_more_than_the_prompt_listed(instrumentor, span_exporter, cli, moda, listed):
+    cli.turns = [[], [init(), assistant("msg_1", text("ANSWER_1")), result(usage(1, 0, 0, 1), **listed)]]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
+        await send(moda, client, ADA, "ada")
+        await send(moda, client, BOB, "bob")
         await read(client)
+    assert by_sender(span_exporter) == {ADA: ["from ada"], BOB: ["from bob"], NO_ONE: ["ANSWER_1"]}
+
+
+@needs_uuids
+async def test_a_prompt_without_a_uuid_can_be_in_any_turn(instrumentor, span_exporter, cli, moda):
+    cli.turns = [[], answer(1, "bob")]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await send(moda, client, ADA)
+        await send(moda, client, BOB, "bob")
         await read(client)
+    assert by_sender(span_exporter) == {ADA: ["from ada"], BOB: ["from bob"], NO_ONE: ["ANSWER_1"]}
+
+
+async def test_a_shared_client_that_is_not_read_to_the_result(instrumentor, span_exporter, cli, moda):
+    cli.turns = [[], turn()[:-1]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await send(moda, client, ADA, "ada")
+        await send(moda, client, BOB, "bob")
+        await first_messages(client.receive_response(), 6)
     found = by_sender(span_exporter)
-    assert "OTHER" in found[(SESSION, None)]
-    assert "OTHER" not in found[ADA] + found[BOB]
+    assert (found.pop(ADA), found.pop(BOB)) == (["from ada"], ["from bob"])
+    assert list(found) == [NO_ONE]
+    assert len(found[NO_ONE]) == 3
 
 
-@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say who started a turn")
-@pytest.mark.parametrize("between", [[], [task("task_updated", task_id="task-2", patch={"status": "completed"})]])
-async def test_a_task_that_is_reported_again_after_another_turn(instrumentor, span_exporter, cli, moda, between):
+async def test_a_prompt_that_was_not_sent_to_a_shared_client(instrumentor, span_exporter, cli, moda, monkeypatch):
+    cli.turns = [[], turn()[:2]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await send(moda, client, ADA, "ada")
+        await send(moda, client, BOB, "bob")
+        await first_messages(client.receive_response(), 2)
+        sending = client._moda_recorder.prompt("still being sent", "lost")
+        assert sending
+    assert "still being sent" not in everything(span_exporter)
+    assert {"from ada", "from bob"} <= {content for _, content in messages(span_exporter) if isinstance(content, str)}
 
-    async def prompt():
-        yield {**user("from bob"), "uuid": "bob"}
 
-    other = [init(), assistant("msg_3", text("OTHER")), result(origin={"kind": "channel", "server": "x"})]
-    bobs = [
+async def test_prompts_that_the_cli_never_lists(instrumentor, span_exporter, cli, moda):
+    cli.turns = [answer(n) for n in range(100)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        for n in range(100):
+            await send(moda, client, (ADA, BOB)[n % 2], str(n))
+            await read(client)
+        assert len(client._moda_recorder._named) <= 64
+        assert not client._moda_recorder._pending
+    found = by_sender(span_exporter)
+    assert found[ADA] == ["from ada", "ANSWER_0"] + ["from ada"] * 49
+    assert found[BOB] == ["from bob"] * 50
+    assert len(found[NO_ONE]) == 99
+
+
+def background_agent(n, **extra):
+    """A turn that starts an agent, which goes on after it."""
+    return [
         init(),
-        assistant("msg_2", tool_use("toolu_b", run_in_background=True)),
-        {**task_started(tool_use_id="toolu_b"), "task_id": "task-2"},
-        tool_result("toolu_b", "started"),
-        result(usage(1, 0, 0, 1), user_message_uuids=["bob"]),
-        task("task_updated", patch={"status": "completed"}),
-        *other,
-        *between,
-        task_ended(tool_use_id="toolu_a"),
-        *notified(4),
+        assistant(f"msg_{n}", tool_use("toolu_a", "Agent", subagent_type="scout", prompt="look")),
+        tool_result("toolu_a", "launched"),
+        result(usage(1, 0, 0, 1), **extra),
     ]
-    cli.turns = [background_agent(1), bobs]
+
+
+async def test_a_subagent_that_goes_on_after_its_turn(instrumentor, span_exporter, cli, moda):
+    inside = [
+        assistant("sub_1", tool_use("toolu_b", "Agent", subagent_type="helper", prompt="help"), parent="toolu_a"),
+        assistant("sub_2", text("DEEP"), parent="toolu_b"),
+        tool_result("toolu_b", "HELPED", parent="toolu_a"),
+    ]
+    cli.turns = [background_agent(1), [*inside, *answer(2)], [*inside, *answer(3)]]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, prompt()), *BOB)
-        await read(client)
-        await read(client)
-    found = by_sender(span_exporter)
-    assert "NOTIFIED_4" not in found[BOB]
-    # With two that have ended, it can be about either.
-    assert found[(SESSION, None) if between else ADA][-1] == "NOTIFIED_4"
+        for sender, expected in (ADA, {ADA}), (ADA, {ADA}), (BOB, {BOB, NO_ONE}):
+            await send(moda, client, sender)
+            await read(client)
+            assert ids(span_exporter) == expected
+            last = attributes(span_exporter)
+            span_exporter.clear()
+    lanes = {(span.get("claude_agent.parent_tool_use_id"), span.get("gen_ai.agent.name")) for span in last}
+    assert lanes == {(None, None), ("toolu_a", "scout"), ("toolu_b", "helper")}
 
 
-@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say what a turn answers")
-async def test_a_late_repeat_does_not_claim_the_answer_to_another_task(instrumentor, span_exporter, cli, moda):
-    """The turn between can have used up both reports, so the answer can be about either."""
-
-    async def prompt():
-        yield {**user("from cid"), "uuid": "cid"}
-
-    bobs = [
+@needs_uuids
+async def test_a_subagent_belongs_to_the_turn_that_started_it(instrumentor, span_exporter, cli, moda):
+    agent = [
         init(),
-        assistant("msg_2", tool_use("toolu_b", run_in_background=True)),
-        {**task_started(tool_use_id="toolu_b"), "task_id": "task-2"},
-        tool_result("toolu_b", "started"),
-        result(usage(1, 0, 0, 1)),
-        task("task_updated", patch={"status": "completed"}),
-        task("task_updated", task_id="task-2", patch={"status": "completed"}),
-    ]
-    cli.turns = [
-        background_agent(1),
-        bobs,
-        [*answer(3, user_message_uuids=["cid"]), task_ended(tool_use_id="toolu_a"), *notified(4)],
-    ]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-        await in_request(moda, ask(client, prompt()), *CID)
-        await read(client)
-    found = by_sender(span_exporter)
-    assert found[(SESSION, None)][-1] == "NOTIFIED_4"
-    assert "NOTIFIED_4" not in found[ADA] + found[BOB] + found[CID]
-
-
-@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say what a turn answers")
-async def test_a_late_repeat_is_shared_with_who_came_after_it(instrumentor, span_exporter, cli, moda):
-    async def prompt():
-        yield {**user("from bob"), "uuid": "bob"}
-
-    # The repeat comes while ada is the only sender, and the answer when bob is there too.
-    channel = result(origin={"kind": "channel", "server": "x"})
-    first = [*background_agent(1), task("task_updated", patch={"status": "completed"})]
-    second = [*answer(2, user_message_uuids=["ada"]), task_ended(tool_use_id="toolu_a"), init(), channel]
-    cli.turns = [first, second, [*answer(3, user_message_uuids=["bob"])[:-1], channel, *notified(4)]]
-
-    async def again():
-        yield {**user("again"), "uuid": "ada"}
-
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, again()), *ADA)
-        await read(client)
-        await in_request(moda, ask(client, prompt()), *BOB)
-        await read(client)
-    found = by_sender(span_exporter)
-    assert "NOTIFIED_4" not in str(found[ADA]) + str(found[BOB])
-
-
-async def test_text_after_a_late_repeat_is_not_part_of_the_reply_before(instrumentor, span_exporter, cli, moda):
-    """The messages have no ID here, as with older SDKs."""
-    during = [
-        init(),
-        assistant(None, text("ANSWER_3")),
-        task_ended(tool_use_id="toolu_a"),
-        assistant(None, text("ABOUT THE TASK")),
-        result(usage(1, 0, 0, 1)),
-    ]
-    first = [*background_agent(1), task("task_updated", patch={"status": "completed"})]
-    cli.turns = [first, answer(2), answer(2), during]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        for _ in range(2):
-            await in_request(moda, ask(client, "again"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-    found = by_sender(span_exporter)
-    assert "ABOUT THE TASK" not in str(found[BOB])
-    assert found[(SESSION, None)][-1] == "ABOUT THE TASK"
-
-
-async def test_a_task_that_is_reported_twice_has_one_owner(instrumentor, span_exporter, cli, moda):
-    ended = [task("task_updated", patch={"status": "completed"}), task_ended()]
-    cli.turns = [background_agent(1), [*answer(2), *ended, *notified(3)]]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-        await read(client)
-    assert by_sender(span_exporter)[ADA][-1] == "NOTIFIED_3"
-
-
-@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say who started a turn")
-async def test_a_prompt_goes_on_its_own_reply(instrumentor, span_exporter, cli):
-    async def prompt():
-        yield {**user("two"), "uuid": "two"}
-
-    cli.turns = [answer(1), [*notified(2), *answer(3)[:-1], result(user_message_uuids=["two"])]]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await ask(client, "one")
-        await ask(client, prompt())
-        await read(client)
-    assert messages(span_exporter) == [
-        ("user", "one"),
-        ("assistant", "ANSWER_1"),
-        ("assistant", "NOTIFIED_2"),
-        ("user", "two"),
-        ("assistant", "ANSWER_3"),
-    ]
-
-
-async def test_a_subagent_that_has_ended_makes_no_turn_ambiguous(instrumentor, span_exporter, cli, moda):
-    first = [
-        init(),
-        assistant("msg_1", tool_use("toolu_a", "Agent", subagent_type="scout", prompt="look")),
-        task_started(tool_use_id="toolu_a"),
-        task_ended(tool_use_id="toolu_a"),
+        assistant("msg_2", tool_use("toolu_a", "Agent", subagent_type="scout", prompt="look")),
+        assistant("sub_1", tool_use("toolu_b"), parent="toolu_a"),
+        tool_result("toolu_b", "INSIDE", parent="toolu_a"),
         tool_result("toolu_a", "DONE"),
-        *answer(2),
+        *answer(3, "bob"),
     ]
-    cli.turns = [first, answer(3)]
+    cli.turns = [answer(1, "ada"), agent]
     async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-    assert by_sender(span_exporter)[BOB] == ["from bob", "ANSWER_3"]
+        await send(moda, client, ADA, "ada")
+        await read(client)
+        span_exporter.clear()
+        await send(moda, client, BOB, "bob")
+        await read(client)
+    assert ids(span_exporter) == {BOB}
+    assert len(attributes(span_exporter)) == 5
 
 
-@pytest.mark.parametrize("tasks", [False, True, None], ids=["", "with tasks", "no result"])
-async def test_the_context_of_a_request_is_released_when_its_agent_ends(instrumentor, span_exporter, cli, tasks):
+@pytest.mark.parametrize("uuids", [False, pytest.param(True, marks=needs_uuids)], ids=["", "with a uuid"])
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_late_output_of_a_tool_needs_the_permission_of_everyone(
+    instrumentor, span_exporter, cli, moda, monkeypatch, before, after, uuids
+):
+    """It comes in the turn of a request with another setting."""
+
+    async def request(value, sender):
+        context_api.attach(context_api.set_value("override_enable_content_tracing", value))
+        await send(moda, client, sender, sender[1] if uuids else None)
+        await read(client)
+
+    def listed(uuid):
+        return {"user_message_uuids": [uuid]} if uuids else {}
+
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    ended = {"type": "system", "subtype": "task_notification", "task_id": "task-1", "tool_use_id": "toolu_a"}
+    ended |= {"status": "completed", "output_file": "", "summary": "x", "uuid": "x", "session_id": SESSION}
+    late = [
+        ended,
+        assistant("sub_1", text("LATE TEXT"), parent="toolu_a"),
+        tool_result("toolu_x", "LATE OUTPUT"),
+        ended,
+        *answer(2, **listed("bob")),
+    ]
+    cli.turns = [background_agent(1, **listed("ada")), late]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, request(before, ADA))
+        await in_request(moda, request(after, BOB))
+    assert "LATE" not in everything(span_exporter)
+    assert ("ANSWER_2" in everything(span_exporter)) == (after and uuids)
+
+
+@pytest.mark.parametrize("ended", [True, False], ids=["", "no result"])
+async def test_the_context_of_a_request_is_released(instrumentor, span_exporter, cli, ended):
     class Request:
         pass
 
@@ -1381,14 +1220,11 @@ async def test_the_context_of_a_request_is_released_when_its_agent_ends(instrume
 
     cli.turns = []
     for n in range(10):
-        call = {"task_id": f"task-{n}", "tool_use_id": f"toolu_{n}"}
         cli.turns.append(
             [
                 init(),
                 assistant(f"msg_{n}", tool_use(f"toolu_{n}", "Agent", prompt="look")),
-                *([{**task_started(), **call}] if tasks else []),
-                *([tool_result(f"toolu_{n}", "launched")] if tasks is not None else []),
-                *([{**task_ended(), **call}] if tasks else []),
+                *([tool_result(f"toolu_{n}", "launched")] if ended else []),
                 assistant(f"msg_{n}b", text("DONE")),
                 result(usage(1, 0, 0, 1)),
             ]
@@ -1398,45 +1234,6 @@ async def test_the_context_of_a_request_is_released_when_its_agent_ends(instrume
             await asyncio.create_task(request(client))
         gc.collect()
         assert sum(held() is not None for held in requests) <= 1  # the last sender's
-
-
-async def test_a_turn_waits_for_its_result_only_when_it_can_be_anothers(instrumentor, span_exporter, cli, moda):
-    cli.turns = [turn(1), turn(2)]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "one"), *ADA)
-        span_exporter.clear()
-        await in_request(moda, client.query("two"), *BOB)
-        await read(client)
-        assert ids(span_exporter) == {BOB}
-    assert messages(span_exporter) == conversation(2, "two")
-
-
-async def test_a_background_subagent_belongs_to_who_started_it(instrumentor, span_exporter, cli, moda):
-    start = [
-        init(),
-        assistant("msg_1", tool_use("toolu_a", "Agent", subagent_type="scout", prompt="look")),
-        tool_result("toolu_a", "started"),
-        result(usage(1, 0, 0, 1)),
-    ]
-    later = [
-        init(),
-        assistant("msg_2", tool_use("toolu_d")),
-        assistant("sub_1", tool_use("toolu_b", "Agent", subagent_type="helper", prompt="help"), parent="toolu_a"),
-        assistant("sub_2", tool_use("toolu_c"), parent="toolu_b"),
-        tool_result("toolu_c", "DEEP", parent="toolu_b"),
-        tool_result("toolu_d", "done"),
-        assistant("msg_3", text("ANSWER_3")),
-        result(usage(1, 0, 0, 1)),
-    ]
-    cli.turns = [start, later]
-    async with ClaudeSDKClient(OPTIONS) as client:
-        await in_request(moda, ask(client, "from ada"), *ADA)
-        await in_request(moda, ask(client, "from bob"), *BOB)
-    owners = {
-        (span.get("claude_agent.parent_tool_use_id"), span["moda.conversation_id"], span["moda.user_id"])
-        for span in attributes(span_exporter)
-    }
-    assert owners == {(None, *ADA), ("toolu_a", *ADA), ("toolu_b", *ADA), (None, *BOB)}
 
 
 async def test_a_prompt_without_a_user_does_not_join_a_users_conversation(instrumentor, span_exporter, cli, moda):
@@ -1495,7 +1292,8 @@ async def test_the_content_allowlist_applies(tracer_provider, span_exporter, ins
             token = context_api.attach(context_api.set_value("association_properties", {"customer": name}))
             await ask(client, name)
             context_api.detach(token)
-    assert messages(span_exporter) == conversation(2, "allowed")
+    # The replies after it can repeat what the other one asked.
+    assert messages(span_exporter) == [("user", "allowed")]
 
 
 async def test_the_content_allowlist_applies_again_to_each_request(

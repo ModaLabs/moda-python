@@ -18,11 +18,10 @@ import logging
 import threading
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import groupby, islice
 from typing import Any, Callable, Optional
 
-import claude_agent_sdk
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.claude_agent_sdk.utils import content_is_on, should_send_content
 from opentelemetry.trace import SpanKind, Status, StatusCode
@@ -37,11 +36,11 @@ _MS = 1_000_000
 # In bytes. Moda refuses a request of more than 5 MB, with every span in it.
 _MAX_CONTENT = 500_000
 _MAX_ERROR = 10_000
-_MAX_ENDED = 1000
+_MAX_AGENTS = 1000
 # OpenTelemetry keeps 128 attributes of a span, and drops the first ones.
 _MAX_PROMPTS = 32
-
-_TASK_HAS_ENDED = ("completed", "failed", "stopped", "killed")
+# A result lists at most 64 prompts, so a full list can be incomplete.
+_MAX_LISTED = 64
 
 # What the SDK calls each token count, and the attribute it is sent as.
 _INPUT, _CACHE_READ, _CACHE_WRITE, _OUTPUT = (
@@ -89,30 +88,33 @@ class _Owner:
     user: Optional[str]
     may_send: bool
     mixed: bool = False  # what several senders have in common
+    moved: bool = False  # and they were not all in this conversation
 
     @property
     def key(self) -> tuple:
-        return self.conversation, self.user, self.may_send, self.mixed
-
-    def without_context(self) -> "_Owner":
-        """The context holds on to whatever the app's request had in it."""
-        return replace(self, context=contextvars.Context())
+        return self.conversation, self.user, self.may_send, self.mixed, self.moved
 
 
 def _shared(owners: list) -> Optional[_Owner]:
     """Who something belongs to that can be any of these senders': only the IDs that
-    they share, and the context of no request."""
+    they share, and the context of no request. One user who goes on to another
+    conversation is most likely in the last one."""
     owners = [owner for owner in owners if owner is not None]
     if len({owner.key for owner in owners}) <= 1:
         return owners[-1] if owners else None
-    conversations = {owner.conversation for owner in owners}
-    users = {owner.user for owner in owners}
+    conversation, user = owners[-1].conversation, owners[-1].user
+    moved = any(owner.moved or owner.conversation != conversation for owner in owners)
+    if any(owner.user != user for owner in owners):
+        user = None
+    if user is None and moved:
+        conversation = None
     return _Owner(
         contextvars.Context(),
-        conversations.pop() if len(conversations) == 1 else None,
-        users.pop() if len(users) == 1 else None,
+        conversation,
+        user,
         all(owner.may_send for owner in owners),
         mixed=True,
+        moved=moved,
     )
 
 
@@ -123,8 +125,7 @@ class _Prompt:
     owner: _Owner
     # The conversation and user to continue with once it is sent.
     current: tuple[Optional[str], Optional[str]]
-    sent: bool
-    maybe_answered: bool = False
+    sent: bool = False
 
 
 @dataclass(eq=False)
@@ -134,17 +135,6 @@ class _Place:
     lane: Optional[str]
     owner: Optional[_Owner] = None
     attributes: dict = field(default_factory=dict)
-
-
-@dataclass(eq=False)
-class _Call:
-    """A tool call. One that runs in the background goes on after its result."""
-
-    agent: Optional[str]
-    place: _Place  # of the reply that made it
-    running: bool = False  # as a task of the CLI
-    returned: bool = False
-    in_background: bool = False  # was still running after its result
 
 
 @dataclass(eq=False)
@@ -162,7 +152,6 @@ class _Reply:
     stop_reason: Optional[str] = None
     error: Optional[str] = None
     has_results: bool = False
-    before_notice: bool = False  # a background task has ended since
     counted_as: Any = field(default_factory=object)  # without an ID
 
     # Set when its first content arrives.
@@ -185,15 +174,18 @@ class Recorder:
 
         self._session: Optional[str] = None
         self._current: tuple[Optional[str], Optional[str]] = (None, None)  # conversation and user
-        self._owner: Optional[_Owner] = None  # of this turn, or the last one
         self._pending: list[_Prompt] = []  # not on a span yet
-        self._unanswered: list[_Prompt] = []  # the CLI may still be working on these
-        self._anyone: Optional[_Owner] = None  # what the senders of all turns so far share
         self._recent: deque = deque(maxlen=8)
 
-        # While it is unknown whose turn this is, its spans wait.
+        # What everyone who has sent a prompt has in common, and the same for the prompts
+        # without a `uuid`, which the SDK cannot name as the ones that a turn answered.
+        self._senders: Optional[_Owner] = None
+        self._unnamed: Optional[_Owner] = None
+        self._unsent: list[_Prompt] = []  # being sent now
+        self._named: OrderedDict[str, _Owner] = OrderedDict()  # by `uuid`, until answered
+
+        # While only the result can tell whose turn this is, its spans wait.
         self._undecided = False
-        self._known_before = False  # it was known for the replies before
         self._first_undecided: Optional[_Reply] = None
         self._unplaced: list[_Place] = []
         self._waiting: list[Callable] = []
@@ -203,14 +195,9 @@ class Recorder:
         self._open: dict[Optional[str], _Reply] = {}
         self._announced: dict[Optional[str], _Reply] = {}
 
-        self._calls: dict[str, _Call] = {}  # by tool call ID, until they have ended
-        self._ended: OrderedDict[str, _Call] = OrderedDict()  # without the app's context
-        self._tasks: dict[str, Optional[str]] = {}  # running ones, with their tool call ID
-        self._ended_tasks: OrderedDict[str, Optional[str]] = OrderedDict()
-        # Background tasks that ended, and that the CLI may not have told the model yet.
-        # None if it can be about any sender's.
-        self._notices: dict[str, Optional[_Place]] = {}
-        self._heard: set[str] = set()  # those that a reply of this turn can be about
+        # The tool calls of this turn that have no result yet, with the place of their reply.
+        self._calls: dict[str, _Place] = {}
+        self._agents: OrderedDict[str, str] = OrderedDict()  # subagent names, by lane
 
         self._last_event: dict[Optional[str], int] = {}
         self._clock = 0
@@ -218,9 +205,6 @@ class Recorder:
 
     def _reset_turn(self) -> None:
         self._answered = False
-        self._began_after_task = False
-        self._heard = set()
-        self._listed: set[str] = set()  # the prompts that the CLI says this turn answers
         self._tool_calls = 0
         self._counted: dict[Any, dict] = {}
         self._sent = dict.fromkeys(_COUNTS, 0)
@@ -238,12 +222,14 @@ class Recorder:
                 if previous_user in (None, user):
                     conversation = previous
             owner = _Owner(contextvars.copy_context(), conversation, user, self._may_send())
-            prompt = _Prompt(
-                _copy(content), uuid if isinstance(uuid, str) and uuid else None, owner, current, sent=False
-            )
+            prompt = _Prompt(_copy(content), uuid if isinstance(uuid, str) and uuid else None, owner, current)
             self._last_event[None] = self._tick()
             self._pending.append(prompt)
-            self._unanswered.append(prompt)
+            self._unsent.append(prompt)
+            if prompt.uuid:
+                self._named[prompt.uuid] = _shared([self._named.get(prompt.uuid), owner])
+                if len(self._named) > _MAX_LISTED:
+                    self._named.popitem(last=False)
             return prompt
         except Exception as e:
             logger.debug(f"Failed to record a prompt: {e}")
@@ -253,10 +239,16 @@ class Recorder:
         if prompt is not None:
             prompt.sent = True
             self._current = prompt.current
+            self._unsent = [p for p in self._unsent if p is not prompt]
+            self._senders = _shared([self._senders, prompt.owner])
+            if not prompt.uuid:
+                self._unnamed = _shared([self._unnamed, prompt.owner])
 
     def not_sent(self, prompt: Optional[_Prompt]) -> None:
-        self._pending = [p for p in self._pending if p is not prompt]
-        self._unanswered = [p for p in self._unanswered if p is not prompt]
+        if prompt is not None:
+            self._pending = [p for p in self._pending if p is not prompt]
+            self._unsent = [p for p in self._unsent if p is not prompt]
+            self._named.pop(prompt.uuid, None)
 
     def message(self, message: Any) -> None:
         """The app reads a message."""
@@ -274,8 +266,6 @@ class Recorder:
                 self._on_stream_event(message)
             elif _is(message, "ResultMessage"):
                 self._on_result(message)
-            elif _is(message, "SystemMessage"):
-                self._on_system(message)
         except Exception as e:
             logger.debug(f"Failed to record a Claude Agent SDK message: {e}")
 
@@ -294,7 +284,6 @@ class Recorder:
 
     def _on_assistant(self, message: Any) -> None:
         lane = getattr(message, "parent_tool_use_id", None)
-        self._listed |= _prompt_uuids(message)
         reply = self._reply_for(lane, getattr(message, "message_id", None), getattr(message, "usage", None))
         self._touch(reply)
         reply.model = _model(message) or reply.model
@@ -308,11 +297,11 @@ class Recorder:
             if block["type"] != "tool_use":
                 continue
             self._tool_calls += lane is None
-            agent = None
-            if block["name"] in ("Agent", "Task"):
-                agent = block["input"].get("subagent_type") if isinstance(block["input"], dict) else None
-                agent = str(agent or "subagent")
-            self._calls[block["id"]] = _Call(agent, reply.place)
+            self._calls[block["id"]] = reply.place
+            if block["name"] in ("Agent", "Task") and isinstance(block["input"], dict):
+                self._agents[block["id"]] = str(block["input"].get("subagent_type") or "subagent")
+                if len(self._agents) > _MAX_AGENTS:
+                    self._last_event.pop(self._agents.popitem(last=False)[0], None)
 
     def _reply_for(self, lane: Optional[str], message_id: Optional[str], usage: Any) -> _Reply:
         """The reply this content belongs to: the open one, or a new one."""
@@ -329,20 +318,23 @@ class Recorder:
                 # Older SDKs give no message ID. The parts of a message come one
                 # after another, with the same token counts.
                 same = reply.streamed or not (
-                    reply.has_results
-                    or reply.before_notice
-                    or (reply.usage and _counts(usage) and _counts(usage) != reply.usage)
+                    reply.has_results or (reply.usage and _counts(usage) and _counts(usage) != reply.usage)
                 )
+                if same and self._has_new_sender(reply):
+                    # It can be one message still, and then its tokens count once.
+                    reply = _Reply(counted_as=reply.counted_as)
+                    self._begin(lane, reply)
+                    return reply
             if same:
-                return reply
-            if reply.before_notice and _counts(usage) == reply.usage:
-                # It can be one message still, and then its tokens count once.
-                reply = _Reply(id=message_id, counted_as=reply.counted_as)
-                self._begin(lane, reply)
                 return reply
         reply = _Reply(id=message_id)
         self._begin(lane, reply)
         return reply
+
+    def _has_new_sender(self, reply: _Reply) -> bool:
+        """What comes now can be for a user who sent a prompt after this reply began."""
+        owner, everyone = reply.place.owner, self._everyone()
+        return reply.place.lane is None and bool(owner and everyone and everyone.mixed and not owner.mixed)
 
     def _on_user(self, message: Any) -> None:
         # Only tool results. Text here is the CLI's own, a copy of a prompt that is
@@ -356,13 +348,9 @@ class Recorder:
         if lane in self._open:
             self._open[lane].has_results = True
         now = self._last_event[lane] = self._tick()
-        place = self._place(lane)
+        place = self._place_of_calls(lane, [result["tool_use_id"] for result in results])
         for result in results:
-            call = self._calls.get(result["tool_use_id"])
-            if call is not None:
-                call.returned = True
-                if not call.running:
-                    self._end_call(result["tool_use_id"])
+            self._calls.pop(result["tool_use_id"], None)
 
         def write():
             if not place.owner.may_send:
@@ -377,77 +365,9 @@ class Recorder:
 
         self._run(place, write)
 
-    def _on_system(self, message: Any) -> None:
-        """The CLI's tasks: subagents, and commands that run in the background."""
-        data = getattr(message, "data", None)
-        subtype = getattr(message, "subtype", None)
-        if not isinstance(data, dict) or not data.get("task_id"):
-            return
-        task = data["task_id"]
-        if subtype == "task_started":
-            self._tasks[task] = data.get("tool_use_id")
-            if data.get("tool_use_id") in self._calls:
-                self._calls[data["tool_use_id"]].running = True
-            return
-        patch = data.get("patch")
-        ended = subtype == "task_updated" and isinstance(patch, dict) and patch.get("status") in _TASK_HAS_ENDED
-        if not ended and subtype != "task_notification":
-            return
-        # Most are reported by both messages, and another turn can come between them.
-        is_repeated = bool(self._ended_tasks.get(task))
-        tool_use_id = self._ended_tasks.get(task) or data.get("tool_use_id") or self._tasks.get(task)
-        self._tasks.pop(task, None)
-        self._ended_tasks[task] = tool_use_id
-        if len(self._ended_tasks) > _MAX_ENDED:
-            self._ended_tasks.popitem(last=False)
-        call = self._calls.get(tool_use_id)
-        if call is not None and not call.returned:
-            call.running = False  # not in the background: its result comes next
-            return
-        call = call or self._ended.get(tool_use_id)
-        if call is not None:
-            if is_repeated and not call.in_background:
-                return
-            call.in_background = True
-        # The CLI tells the model, in the turn that is going on or in one of its own. In the
-        # first case some versions tell the app only with a `task_updated`.
-        if None in self._open:
-            self._open[None].before_notice = True
-        # If it is reported again after a turn that can have been about it, what comes now can
-        # be about another one.
-        is_known = call is not None and (not is_repeated or task in self._notices)
-        self._notices[task] = call.place if is_known else None
-        if tool_use_id in self._calls:
-            self._end_call(tool_use_id)
-
-    def _end_call(self, tool_use_id: str) -> None:
-        """Forget the call and with it the app's context. Only who made it is kept, for
-        a subagent or a task that is mentioned later."""
-        call = self._calls.pop(tool_use_id)
-        self._last_event.pop(tool_use_id, None)
-        self._ended[tool_use_id] = call
-        if len(self._ended) > _MAX_ENDED:
-            self._ended.popitem(last=False)
-
-        def forget():
-            full, call.place = call.place, _Place(None, call.place.owner.without_context())
-            for task, place in self._notices.items():
-                if place is full:
-                    self._notices[task] = call.place
-
-        self._run(call.place, forget)
-        self._end_calls_of(tool_use_id)
-
-    def _end_calls_of(self, lane: Optional[str]) -> None:
-        """This agent has stopped, so calls without a result, as after an interrupt, get none."""
-        for tool_use_id in [name for name, call in self._calls.items() if call.place.lane == lane]:
-            if tool_use_id in self._calls and not self._calls[tool_use_id].running:
-                self._end_call(tool_use_id)
-
     def _on_stream_event(self, message: Any) -> None:
         """Partial messages, which the app gets with `include_partial_messages=True`."""
         lane = getattr(message, "parent_tool_use_id", None)
-        self._listed |= _prompt_uuids(message)
         event = message.event
         kind = event.get("type")
         if kind == "message_start":
@@ -502,31 +422,11 @@ class Recorder:
             reply.end = self._tick()
         if None in self._open and not self._open[None].stop_reason:
             self._open[None].stop_reason = getattr(message, "stop_reason", None)
-        self._listed |= _prompt_uuids(message)
         self._decide(message)
         self._finish(failure, extra)
-
-        taken = self._listed_prompts()
-        kind = _origin(message)
-        if not taken and kind in (None, "human"):
-            # At least the oldest is answered. Whether the others were taken into
-            # this turn or start the next one depends on the CLI's version.
-            sent = [prompt for prompt in self._unanswered if prompt not in self._pending]
-            taken = [prompt for prompt in sent if prompt.maybe_answered]
-            oldest = [prompt for prompt in sent if not prompt.maybe_answered][:1]
-            if kind is None and self._began_after_task:
-                # The CLI may have started this turn by itself. Then the next one answers it.
-                for prompt in oldest:
-                    prompt.maybe_answered = True
-            else:
-                taken += oldest
-        self._unanswered = [prompt for prompt in self._unanswered if prompt not in taken]
-        self._end_calls_of(None)
-        if kind in (None, "human", "task-notification"):  # others are not told about them
-            for notice in self._heard:
-                self._notices.pop(notice, None)
-        self._record_prompts([prompt for prompt in self._pending if prompt in taken])
-        self._pending = [prompt for prompt in self._pending if prompt not in taken]
+        for uuid in _listed_prompts(message):
+            self._named.pop(uuid, None)
+        self._calls.clear()  # what has no result yet, as after an interrupt, gets none
         self._reset_turn()
 
     # Replies
@@ -534,9 +434,10 @@ class Recorder:
     def _begin(self, lane: Optional[str], reply: _Reply) -> None:
         self._close(lane)
         if lane is None:
-            self._ask(reply)
             self._answered = True
-        reply.place = self._place(lane)
+            reply.place = self._place_of_turn(reply)
+        else:
+            reply.place = self._place_of_calls(lane, [lane])
         # The model was called after the last thing that happened in this lane, or,
         # for a subagent that has done nothing yet, in the main one.
         since = self._last_event.get(lane) or self._last_event.get(None)
@@ -552,106 +453,83 @@ class Recorder:
             reply.end = self._clock = max(time.time_ns(), self._clock)
             self._last_event[reply.place.lane] = reply.end
 
-    def _listed_prompts(self) -> list[_Prompt]:
-        return [prompt for prompt in self._unanswered if prompt.uuid in self._listed]
+    def _everyone(self) -> Optional[_Owner]:
+        """What all who have sent a prompt on this client have in common."""
+        return _shared([self._senders, *(prompt.owner for prompt in self._unsent)])
 
-    def _ask(self, reply: _Reply) -> None:
-        """Which prompts a new reply answers, and so whose it is.
+    def _place_of_turn(self, reply: _Reply) -> _Place:
+        """Where a reply of the main agent belongs, and the prompts that go with it.
 
-        Requests of several users can share a client, and the CLI does not always say
-        what it answers, or only at the end of the turn. Prompts that were sent while
-        it was busy are answered together or one by one, depending on its version.
+        While all prompts have one sender, everything is theirs. Requests of several users
+        can share a client, and nothing in its messages shows for certain whose prompt a
+        reply answers, or whether the CLI started the turn by itself. Only the result can
+        say so, and only for prompts that were sent with a `uuid`.
         """
-        self._heard |= set(self._notices)
-        if not self._answered:
-            self._began_after_task = bool(self._heard)
-        if self._undecided:
-            return
-        listed = self._listed_prompts() if not self._answered else []
-        asked = listed + [prompt for prompt in self._unanswered if not listed or not prompt.uuid]
-        owners = [self._owner] if self._answered else []
-        owners += self._notified()
-        # A turn can be the CLI's own, also when a prompt is waiting. Newer SDKs say so in
-        # its result. With older ones it can be after a background task.
-        after_task = bool(self._heard or self._tasks)
-        if not self._answered and not listed and (not asked or _RESULT_HAS_ORIGIN or after_task):
-            owners.append(self._anyone)
-        owners += [prompt.owner for prompt in asked]
-        # Then the prompt is not on its reply, also if it has the same sender.
-        is_unsure = not listed and any(
-            after_task or (_RESULT_HAS_ORIGIN and prompt.uuid and prompt.uuid not in self._listed)
-            for prompt in asked
-            if prompt in self._pending
-        )
-        if is_unsure or len({owner.key for owner in owners if owner is not None}) > 1:
-            self._undecided = True
-            self._first_undecided = reply
-            self._known_before = self._answered
-            return
-        self._set_owner(owners)
-        reply.prompts = self._fit(self._take(asked))
+        place = _Place(None)
+        everyone = self._everyone()
+        if self._undecided or (everyone and everyone.mixed and self._named):
+            if not self._undecided:
+                self._undecided = True
+                self._first_undecided = reply
+            self._unplaced.append(place)
+            return place
+        prompts, self._pending = self._pending, []
+        if everyone and everyone.mixed:
+            self._record_prompts(prompts)
+        else:
+            reply.prompts = self._fit(prompts)
+        self._settle(place, everyone or self._reader())
+        return place
 
-    def _notified(self) -> list[_Owner]:
-        """Whose background tasks a reply of this turn can be about."""
-        places = [self._notices[notice] for notice in self._heard if notice in self._notices]
-        owners = [place.owner if place else self._anyone for place in places]
-        # Without an owner yet it is this turn's own.
-        owners = [owner for owner in owners if owner is not None]
-        # The sender of the last turn still has the app's context.
-        return [self._owner if self._owner and owner.key == self._owner.key else owner for owner in owners]
+    def _place_of_calls(self, lane: Optional[str], tool_use_ids: list) -> _Place:
+        """Where the results of these calls belong, or the messages of the subagent that one
+        of them started: with the reply that made the call. After the turn of that reply
+        another sender can have a part in them."""
+        place = _Place(lane)
+        origins = [self._calls.get(tool_use_id) for tool_use_id in tool_use_ids]
+        if all(origin and origin.owner is None for origin in origins):
+            self._unplaced.append(place)
+        elif all(origin and origin.owner for origin in origins):
+            self._settle(place, _shared([origin.owner for origin in origins]))
+        else:
+            self._settle(place, self._everyone() or self._reader())
+        return place
 
-    def _set_owner(self, owners: list) -> None:
-        self._owner = _shared(owners) or self._owner
-        self._anyone = _shared([self._anyone, self._owner])
+    def _reader(self) -> _Owner:
+        """Used only if no prompt was seen, because the client was connected before Moda started."""
+        return _Owner(contextvars.copy_context(), *_current_ids(), self._may_send())
 
     def _decide(self, result: Any = None) -> None:
         """Settle whose turn it was, now that it has ended or nothing more will come."""
         if not self._undecided:
             return
-        kind = _origin(result)
-        injected = kind not in (None, "human")
-        listed = self._listed_prompts()
-        if listed or injected:
-            asked = listed + [prompt for prompt in self._unanswered if not prompt.uuid]
-        else:
-            asked = self._unanswered
-        owners = [self._owner] if self._known_before else []
-        if kind in (None, "human", "task-notification"):
-            owners += self._notified()
-        # Who the CLI goes on for by itself is known only after a background task.
-        if injected:
-            can_be_anyones = not owners
-        elif kind is None and not listed and not self._known_before:
-            can_be_anyones = result is None or (bool(self._tasks) and not owners)
-        else:
-            can_be_anyones = False
-        if can_be_anyones or not (owners or asked):
-            owners.append(self._anyone)
-        owners += [prompt.owner for prompt in asked]
-        self._set_owner(owners or [prompt.owner for prompt in self._unanswered])
+        listed = _listed_prompts(result)
+        senders = [self._named.get(uuid) for uuid in listed]
+        owner = self._everyone()
+        if senders and None not in senders and len(listed) < _MAX_LISTED and not _is_injected(result):
+            # The turn can have taken in a prompt without a `uuid` too.
+            unnamed = [prompt.owner for prompt in self._unsent if not prompt.uuid]
+            owner = _shared([self._unnamed, *unnamed, *senders])
 
-        prompts = []
-        if injected:
-            asked = listed  # the others can still be answered in a turn of their own
-        if not self._owner.mixed:
-            prompts = self._fit(self._take(asked))
-        elif not injected:
-            self._record_prompts(self._take(asked))
+        prompts, self._pending = self._pending, []
+        answered, others = [], []
+        for prompt in prompts:
+            if prompt.uuid in listed:
+                (others if owner.mixed else answered).append(prompt)
+            elif not prompt.sent or (listed and prompt.uuid):
+                self._pending.append(prompt)  # a later result can list it
+            else:
+                others.append(prompt)
+        self._record_prompts(others)
+        self._first_undecided.prompts = self._fit(answered)
 
-        self._first_undecided.prompts = prompts
         self._first_undecided = None
         self._undecided = False
         for place in self._unplaced:
-            self._settle(place, self._owner)
+            self._settle(place, owner)
         waiting, self._unplaced, self._waiting = self._waiting, [], []
         for write in waiting:
             write()
-
-    def _take(self, asked: list[_Prompt]) -> list[_Prompt]:
-        """Those of them that are not on a span yet."""
-        taken = [prompt for prompt in self._pending if prompt in asked]
-        self._pending = [prompt for prompt in self._pending if prompt not in asked]
-        return taken
 
     def _fit(self, prompts: list[_Prompt]) -> list[_Prompt]:
         """Those that fit on the span of their reply. The ones before get their own."""
@@ -773,21 +651,6 @@ class Recorder:
 
     # Who and when
 
-    def _place(self, lane: Optional[str]) -> _Place:
-        """Where a span that starts now belongs."""
-        place = _Place(lane)
-        # A subagent can go on after its turn, and still belongs to who started it.
-        call = self._calls.get(lane) or self._ended.get(lane)
-        owner = call.place.owner if call else None
-        if owner is None and self._undecided:
-            self._unplaced.append(place)
-        else:
-            # The reader's own context is used only if no prompt was seen, because the
-            # client was connected before Moda started.
-            reader = _Owner(contextvars.copy_context(), *_current_ids(), self._may_send())
-            self._settle(place, owner or self._owner or reader)
-        return place
-
     def _settle(self, place: _Place, owner: _Owner) -> None:
         conversation = owner.conversation or self._session
         attributes = {
@@ -813,8 +676,7 @@ class Recorder:
             run()
 
     def _agent_name(self, lane: str) -> str:
-        call = self._calls.get(lane) or self._ended.get(lane)
-        return call and call.agent or "subagent"
+        return self._agents.get(lane, "subagent")
 
     def _may_send(self) -> bool:
         """Whether text may be sent for the current request."""
@@ -849,24 +711,17 @@ def _session_id(message: Any) -> Optional[str]:
     return session if isinstance(session, str) else None
 
 
-def _prompt_uuids(message: Any) -> set[str]:
-    """The prompts a turn answers. Newer CLIs list those that were sent with a `uuid`."""
-    uuids = getattr(message, "user_message_uuids", None) or [getattr(message, "user_message_uuid", None)]
-    return {uuid for uuid in uuids if isinstance(uuid, str)}
+def _listed_prompts(result: Any) -> list[str]:
+    """The `uuid` of every prompt that a turn took in. Older SDKs and CLIs do not say."""
+    uuids = getattr(result, "user_message_uuids", None)
+    return [str(uuid) for uuid in uuids] if isinstance(uuids, list) else []
 
 
-# Whether a result says that the CLI started the turn by itself.
-_RESULT_HAS_ORIGIN = "origin" in getattr(getattr(claude_agent_sdk, "ResultMessage", None), "__dataclass_fields__", ())
-
-
-def _origin(result: Any) -> Optional[str]:
-    """What started this turn: "human", or what the CLI goes on by itself for, such as
-    "task-notification" or "channel". None if it does not say."""
+def _is_injected(result: Any) -> bool:
+    """Whether the CLI started this turn by itself, such as after a background task. The
+    prompts it lists then came in later."""
     origin = getattr(result, "origin", None)
-    if not isinstance(origin, dict):
-        return None
-    # Scheduled prompts are "task-notification" too, and only their subkind tells.
-    return origin.get("subkind") or origin.get("kind")
+    return isinstance(origin, dict) and origin.get("kind") != "human"
 
 
 def _model(message: Any) -> Optional[str]:
