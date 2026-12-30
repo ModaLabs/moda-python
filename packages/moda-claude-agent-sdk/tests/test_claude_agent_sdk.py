@@ -1213,6 +1213,37 @@ async def test_a_task_that_is_reported_again_after_another_turn(instrumentor, sp
     assert found[(SESSION, None) if between else ADA][-1] == "NOTIFIED_4"
 
 
+@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say what a turn answers")
+async def test_a_late_repeat_does_not_claim_the_answer_to_another_task(instrumentor, span_exporter, cli, moda):
+    """The turn between can have used up both reports, so the answer can be about either."""
+
+    async def prompt():
+        yield {**user("from cid"), "uuid": "cid"}
+
+    bobs = [
+        init(),
+        assistant("msg_2", tool_use("toolu_b", run_in_background=True)),
+        {**task_started(tool_use_id="toolu_b"), "task_id": "task-2"},
+        tool_result("toolu_b", "started"),
+        result(usage(1, 0, 0, 1)),
+        task("task_updated", patch={"status": "completed"}),
+        task("task_updated", task_id="task-2", patch={"status": "completed"}),
+    ]
+    cli.turns = [
+        background_agent(1),
+        bobs,
+        [*answer(3, user_message_uuids=["cid"]), task_ended(tool_use_id="toolu_a"), *notified(4)],
+    ]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+        await in_request(moda, ask(client, prompt()), *CID)
+        await read(client)
+    found = by_sender(span_exporter)
+    assert found[(SESSION, None)][-1] == "NOTIFIED_4"
+    assert "NOTIFIED_4" not in found[ADA] + found[BOB] + found[CID]
+
+
 async def test_a_task_that_is_reported_twice_has_one_owner(instrumentor, span_exporter, cli, moda):
     ended = [task("task_updated", patch={"status": "completed"}), task_ended()]
     cli.turns = [background_agent(1), [*answer(2), *ended, *notified(3)]]

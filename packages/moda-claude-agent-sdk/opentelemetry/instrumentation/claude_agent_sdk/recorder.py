@@ -208,6 +208,8 @@ class Recorder:
         self._ended_tasks: OrderedDict[str, Optional[str]] = OrderedDict()
         # Background tasks that ended, and that the CLI may not have told the model yet.
         self._notices: dict[str, _Place] = {}
+        # Those that only a `task_updated` told of. A turn can be about them also later.
+        self._unannounced: OrderedDict[str, Optional[_Place]] = OrderedDict()
         self._heard: set[str] = set()  # those that a reply of this turn can be about
 
         self._last_event: dict[Optional[str], int] = {}
@@ -410,6 +412,12 @@ class Recorder:
         if None in self._open:
             self._open[None].before_notice = True
         self._notices[task] = call.place if call else _Place(None, self._anyone)
+        if subtype == "task_notification":
+            self._unannounced.pop(task, None)
+        elif not is_repeated:
+            self._unannounced[task] = None  # its owner is set when the notice is dropped
+            if len(self._unannounced) > _MAX_ENDED:
+                self._unannounced.popitem(last=False)
         if tool_use_id in self._calls:
             self._end_call(tool_use_id)
 
@@ -517,7 +525,9 @@ class Recorder:
         self._end_calls_of(None)
         if kind in (None, "human", "task-notification"):  # others are not told about them
             for notice in self._heard:
-                self._notices.pop(notice, None)
+                place = self._notices.pop(notice, None)
+                if place is not None and notice in self._unannounced:
+                    self._unannounced[notice] = place
         self._record_prompts([prompt for prompt in self._pending if prompt in taken])
         self._pending = [prompt for prompt in self._pending if prompt not in taken]
         self._reset_turn()
@@ -610,6 +620,8 @@ class Recorder:
         owners = [self._owner] if self._known_before else []
         if kind in (None, "human", "task-notification"):
             owners += self._notified()
+            if owners and not listed and kind != "human":
+                owners += [place.owner for place in self._unannounced.values() if place]
         # Who the CLI goes on for by itself is known only after a background task.
         if injected:
             can_be_anyones = not owners
