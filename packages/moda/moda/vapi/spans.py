@@ -51,8 +51,9 @@ logger = logging.getLogger("moda.vapi")
 TRACER_NAME = "moda-sdk"
 TRACER_VERSION = "0.1.0"
 
-# The epoch milliseconds a message can have: 2000-01-01, and a little ahead of this machine's clock.
+# The epoch milliseconds a report can state: 2000-01-01, and a little ahead of this machine's clock.
 _EARLIEST_MS = 946_684_800_000
+# How far a clock can be off. A message further outside its call than this has a wrong time.
 _CLOCK_SKEW_MS = 300_000
 
 
@@ -89,10 +90,16 @@ class _Clock:
     """
 
     def __init__(self, call: dict[str, Any], timeline: list[TimelineEntry]) -> None:
+        self._earliest: float = _EARLIEST_MS
         self._latest = time.time() * 1000 + _CLOCK_SKEW_MS
-        stated = [self._valid(call.get("startedAt")), *(self._valid(entry.get("time")) for entry in timeline)]
-        self.start = min((ms for ms in stated if ms is not None), default=int(time.time() * 1000))
+        started = self._valid(call.get("startedAt"))
         self._stated_end = self._valid(call.get("endedAt"))
+        if started is not None:
+            self._earliest = started - _CLOCK_SKEW_MS
+        if self._stated_end is not None and self._stated_end >= (started or 0):
+            self._latest = min(self._latest, self._stated_end + _CLOCK_SKEW_MS)
+        stated = [started, *(self._valid(entry.get("time")) for entry in timeline)]
+        self.start = min((ms for ms in stated if ms is not None), default=int(time.time() * 1000))
         self._last = self.start
 
     def _valid(self, value: Any) -> Optional[int]:
@@ -104,7 +111,7 @@ class _Clock:
             except (ValueError, OverflowError, OSError):
                 return None
         milliseconds = as_number(value)
-        if milliseconds is None or not _EARLIEST_MS <= milliseconds <= self._latest:
+        if milliseconds is None or not self._earliest <= milliseconds <= self._latest:
             return None
         return int(milliseconds)
 
@@ -137,6 +144,7 @@ class _CallRecorder:
         self._report_id = uuid4().hex
         self._messages = 0
         self._users = 0
+        self._pending_latency: dict[str, Any] = {}
 
     def record(self) -> None:
         parent = self._tracer.start_span(
@@ -156,8 +164,11 @@ class _CallRecorder:
             # A transfer record has no time, so transfers come after what was said.
             for index, transfer in enumerate(extract_transfers(self._call.get("artifact"))):
                 self._child("vapi.transfer", _transfer_attributes(transfer, index, self._send_content))
-        finally:
             parent.set_status(StatusCode.OK)
+        except Exception as error:
+            parent.set_status(StatusCode.ERROR, type(error).__name__)
+            raise
+        finally:
             parent.end(end_time=self._clock.end())
 
     def _child(
@@ -170,7 +181,7 @@ class _CallRecorder:
     ) -> None:
         start_ns, end_ns = self._clock.next(start, end, following)
         span = self._tracer.start_span(
-            name, context=self._parent_context, kind=SpanKind.INTERNAL, start_time=start_ns
+            _encodable(name), context=self._parent_context, kind=SpanKind.INTERNAL, start_time=start_ns
         )
         _set_attributes(span, {**self._identity, **attributes})
         span.set_status(StatusCode.OK)
@@ -184,6 +195,7 @@ class _CallRecorder:
         if kind == "turn":
             if not entry["content"]:
                 # An assistant message that is only tool calls: they have spans of their own.
+                self._pending_latency = _latency_attributes(entry["turn"])
                 return
             turn = entry["turn"]
             name = f"vapi.turn.{turn['index']}"
@@ -202,6 +214,8 @@ class _CallRecorder:
                 f"{tool}.id": call.get("id"),
                 f"{tool}.name": call["name"],
             }
+            attributes.update(self._pending_latency)
+            self._pending_latency = {}
             if self._send_content:
                 attributes["tool.parameters"] = attributes[f"{tool}.arguments"] = call.get("parameters")
                 attributes["tool.result"] = call.get("result") or None
@@ -224,13 +238,15 @@ class _CallRecorder:
         self._child(name, attributes, entry.get("time"), entry.get("end_time"), following)
 
 
+def _encodable(text: str) -> str:
+    """The text without half emojis, which fail or empty the export they are in."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _set_attributes(span: Span, attributes: dict[str, Any]) -> None:
     for key, value in attributes.items():
-        if isinstance(value, str):
-            # Half an emoji cannot be encoded, and OpenTelemetry would drop the whole text.
-            value = value.encode("utf-8", "replace").decode("utf-8")
         if value is not None:
-            span.set_attribute(key, value)
+            span.set_attribute(key, _encodable(value) if isinstance(value, str) else value)
 
 
 def _set_call_attributes(span: Span, call: dict[str, Any], send_content: bool) -> None:

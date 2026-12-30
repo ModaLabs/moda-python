@@ -39,9 +39,12 @@ def as_list(value: Any) -> list[Any]:
 
 def as_number(value: Any) -> Optional[float]:
     """The value if it is a finite number, else None."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return value
-    return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:  # A whole number too large for a float
+        return None
 
 
 def as_identifier(value: Any) -> Optional[str]:
@@ -228,6 +231,7 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
         if message["role"] == "tool" and message["tool_call_id"]
     }
 
+    tool_names: dict[str, str] = {}
     timeline: list[TimelineEntry] = []
     turn_index = tool_index = reply_index = 0
     user_message: Any = None
@@ -244,13 +248,16 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
             turn: ExtractedTurn = {"index": turn_index, "assistantMessage": assistant_message}
             if user_message is not None:
                 turn["userMessage"] = user_message
-            timing = _find_latency(latencies, turn_index, None if user_message is None else reply_index)
+            # A message of only tool calls is not the reply yet: that is the next one with text.
+            is_reply = user_message is not None and bool(message["content"])
+            timing = _find_latency(latencies, turn_index, reply_index if is_reply else None)
             if timing is not None:
                 turn["timing"] = timing
             timeline.append({**times, "kind": "turn", "content": message["content"], "turn": turn})
             turn_index += 1
-            reply_index += user_message is not None
-            user_message = None
+            if is_reply:
+                reply_index += 1
+                user_message = None
 
         elif role == "tool":
             name = as_identifier(message.get("name"))
@@ -262,6 +269,7 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
                 timeline.append({"time": times["time"], "kind": "tool_call", "content": "", "tool_call": call})
                 tool_index += 1
             result: TimelineEntry = {**times, "kind": "tool_result", "content": message["content"]}
+            name = name or tool_names.get(message["tool_call_id"])
             if name:
                 result["name"] = name
             if message["tool_call_id"]:
@@ -269,10 +277,13 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
             timeline.append(result)
 
         if role in ("assistant", "tool_calls"):
-            # An assistant message's own text is its turn, above.
+            # An assistant message's own text is its turn, above, and its calls come after it.
             text = message["content"] if role == "tool_calls" else ""
+            start = times["end_time"] if role == "assistant" and times["end_time"] else times["time"]
             for call in _extract_calls(message, results, tool_index):
-                timeline.append({"time": times["time"], "kind": "tool_call", "content": text, "tool_call": call})
+                if "id" in call:
+                    tool_names[call["id"]] = call["name"]
+                timeline.append({"time": start, "kind": "tool_call", "content": text, "tool_call": call})
                 tool_index += 1
                 text = ""
 

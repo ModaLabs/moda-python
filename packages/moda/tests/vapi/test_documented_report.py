@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -21,7 +22,7 @@ from traceloop.sdk.tracing.tracing import get_default_span_processor
 
 FIXTURE = json.loads((Path(__file__).parent / "end_of_call_report.json").read_text())
 EXPECTED = FIXTURE["expected"]
-JUNK = ["junk", 7, -1.5, True, [], {}, [None], ["junk"], [[]], {"junk": None}, float("nan")]
+JUNK = ["junk", 7, -1.5, True, [], {}, [None], ["junk"], [[]], {"junk": None}, float("nan"), 10**400]
 
 
 @pytest.fixture
@@ -220,8 +221,22 @@ class TestMalformedReports:
         assert texts(record(replaced(SAMPLE_PAYLOAD, path, None))) == texts(record(SAMPLE_PAYLOAD))
 
     def test_half_an_emoji_costs_one_character(self, record, payload):
-        payload["message"]["artifact"]["messages"][2]["message"] = "Hello \ud83d there"
-        assert "Hello ? there" in texts(record(payload))
+        found = payload["message"]["artifact"]["messages"]
+        found[2]["message"] = "Hello \ud83d there"
+        found[3]["toolCalls"][0]["function"]["name"] = "look\ud83dup"
+        spans = record(payload)
+        assert "Hello ? there" in texts(spans)
+        assert "vapi.tool.look?up" in [span.name for span in spans]
+        assert encode_spans(spans).SerializeToString()
+
+    def test_a_wrong_time_moves_no_other_message(self, record, payload):
+        for wrong in (946_684_800_000, 1_745_577_000_000):
+            spans = record(replaced(payload, ("message", "artifact", "messages", 6, "time"), wrong))
+            times = [span.start_time // 1_000_000 for span in messages(spans)]
+            stated = [message["time"] for message in EXPECTED["messages"]]
+            assert [i for i, (a, b) in enumerate(zip(times, stated)) if a != b] == [5]
+            call = next(span for span in spans if span.name == "vapi.call")
+            assert (call.end_time - call.start_time) // 1_000_000_000 == 32
 
     def test_not_a_report_at_all(self, record):
         for junk in [None, *JUNK, {"message": None}, {"message": "junk"}, {"type": "end-of-call-report", "call": None}]:
@@ -247,7 +262,8 @@ class TestMalformedReports:
         moda.process_vapi_end_of_call_report(payload)
 
         assert "RuntimeError" in caplog.text and "secret" not in caplog.text
-        assert "vapi.call" in [span.name for span in exporter.get_finished_spans()]
+        call = next(span for span in exporter.get_finished_spans() if span.name == "vapi.call")
+        assert (call.status.status_code, call.status.description) == (trace.StatusCode.ERROR, "RuntimeError")
 
 
 class TestShapes:
@@ -314,6 +330,35 @@ class TestShapes:
         named = {"messages": turns, "performanceMetrics": {"turnLatencies": [{"turnIndex": 0, "modelLatency": 5}]}}
         assert get_turn_timing(named, 0) == {"turnIndex": 0, "modelLatency": 5}
         assert get_turn_timing(named, 1) is None
+
+    def test_openai_style_tool_calls(self, record):
+        """An assistant message can hold calls next to, or in place of, its text. Results name only the call."""
+        start = 1736937000000
+
+        def report(first, latency):
+            messages = [
+                {"role": "user", "content": "Hi", "time": start},
+                {"role": "assistant", "time": start + 1000, **first,
+                 "tool_calls": [{"id": "1", "function": {"name": "lookup", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "1", "content": "found", "time": start + 5000},
+                {"role": "assistant", "content": "Found it", "time": start + 6000},
+            ]
+            artifact = {"messages": messages, "performanceMetrics": {"turnLatencies": [latency]}}
+            return {"type": "end-of-call-report", "call": {"id": "c", "artifact": artifact}}
+
+        def latencies(spans):
+            return {span.name: span.attributes.get("vapi.turn.model_latency_ms") for span in messages(spans)}
+
+        tool = {"vapi.user.0": None, "vapi.tool.lookup": None, "vapi.tool_result.lookup": None}
+        spans = record(report({"content": None}, {"modelLatency": 5}))
+        assert latencies(spans) == {**tool, "vapi.turn.1": 5}
+        spans = record(report({"content": None}, {"turnIndex": 0, "modelLatency": 5}))
+        assert latencies(spans) == {**tool, "vapi.tool.lookup": 5, "vapi.turn.1": None}
+
+        spans = record(report({"content": "Let me look", "endTime": start + 4000}, {"modelLatency": 5}))
+        assert latencies(spans) == {**tool, "vapi.turn.0": 5, "vapi.turn.1": None}
+        spoken = next(span for span in spans if span.name == "vapi.turn.0")
+        assert (spoken.end_time - spoken.start_time) // 1_000_000 == 2999
 
     def test_voicemail_detection_is_not_a_voice_cost(self):
         costs = [{"type": "voice", "cost": 1}, {"type": "voicemail-detection", "cost": 2}]
