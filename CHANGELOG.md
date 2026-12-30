@@ -2,6 +2,20 @@
 
 ### Fixed
 
+- **Vapi calls keep their transcript when the end-of-call report has the shape Vapi
+  documents**: `artifact`, `analysis`, `customer` and costs beside `call`, role
+  `bot`, text in `message`, and `toolCalls` and `toolCallId` on tool messages.
+  Only the call itself was recorded. The older shape still works.
+- `process_vapi_end_of_call_report` never raises. A null `customer` or
+  `performanceMetrics` used to fail the webhook it was called from.
+- Every message of a Vapi call is now in the call's conversation, in order.
+  Turns and tool calls used to be in a conversation of their own. That includes
+  tool results, the last thing a caller says, and words said more than once.
+- `TRACELOOP_TRACE_CONTENT=false` now applies to Vapi calls too.
+- Vapi latencies are no longer shifted by one when the assistant speaks first.
+- A Vapi report whose only messages are in `artifact.messagesOpenAIFormatted` keeps them.
+  If it has only the text in `artifact.transcript`, that is in `vapi.call.transcript`.
+- Vapi's charge for voicemail detection is no longer added to the voice cost.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.
@@ -13,6 +27,15 @@
   these libraries under the wrong package names, so it never turned them on.
   The watsonx instrumentation needs `ibm-watson-machine-learning` installed next to
   `ibm-watsonx-ai`.
+
+### Changed
+
+- **What a Vapi caller says is in a span of its own, `vapi.user.{index}`**, and no
+  longer in the `llm.prompts` attributes of the assistant's `vapi.turn.{index}`. A
+  tool result has a span too, `vapi.tool_result.{name}`.
+- Vapi spans have the times stated in the report, not the time it was processed.
+- A Vapi report without a call ID is recorded in a trace of its own, not in the
+  trace that is current in your webhook.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 

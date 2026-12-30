@@ -53,6 +53,35 @@ class TestExtractTurns:
         assert turns[0]["timing"]["modelLatency"] == 150
         assert turns[0]["timing"]["totalLatency"] == 350
 
+    def test_handles_null_performance_metrics(self):
+        """Should parse turns when performanceMetrics is explicitly null."""
+        artifact = {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi there"},
+            ],
+            "performanceMetrics": None,
+        }
+        turns = extract_turns(artifact)
+
+        assert len(turns) == 1
+        assert turns[0]["assistantMessage"]["content"] == "Hi there"
+        assert "timing" not in turns[0]
+
+    def test_handles_null_turn_latencies(self):
+        """Should parse turns when turnLatencies is explicitly null."""
+        artifact = {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi there"},
+            ],
+            "performanceMetrics": {"turnLatencies": None},
+        }
+        turns = extract_turns(artifact)
+
+        assert len(turns) == 1
+        assert "timing" not in turns[0]
+
 
 class TestExtractToolCalls:
     """Tests for extract_tool_calls function."""

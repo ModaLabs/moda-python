@@ -1,24 +1,89 @@
-"""Parsing functions for extracting data from Vapi end-of-call reports."""
+"""Parsing functions for extracting data from Vapi end-of-call reports.
 
+The report comes from the network, so nothing here trusts its shape: a field
+that is null, missing or of the wrong type is treated as absent.
+"""
+
+import json
+import math
 from typing import Any, Optional
 
 from moda.vapi.types import (
     VapiAnalysis,
     VapiCallArtifact,
-    VapiMessage,
     VapiCost,
     VapiTransfer,
     VapiTurnLatency,
     ExtractedTurn,
     ExtractedToolCall,
+    TimelineEntry,
 )
+
+# Vapi says "bot"; the OpenAI-style shape says "assistant".
+_ASSISTANT_ROLES = ("assistant", "bot")
+_TOOL_RESULT_ROLES = ("tool", "function", "tool_call_result")
+
+# Fields Vapi puts beside `call` that belong to the call.
+_CALL_FIELDS = ("startedAt", "endedAt", "endedReason", "cost", "costs")
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    """The value if it is a dict, else an empty one."""
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: Any) -> list[Any]:
+    """The value if it is a list, else an empty one."""
+    return value if isinstance(value, list) else []
+
+
+def as_number(value: Any) -> Optional[float]:
+    """The value if it is a finite number that OpenTelemetry can send, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if -(2**63) <= value < 2**63 else None
+    return value if isinstance(value, float) and math.isfinite(value) else None
+
+
+def as_identifier(value: Any) -> Optional[str]:
+    """A non-empty string, or a whole number written as one, else None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value if isinstance(value, str) and value else None
+
+
+def as_text(value: Any) -> str:
+    """The text of a message: a string, or a list of OpenAI-style text parts."""
+    if isinstance(value, str):
+        return value
+    parts = [part if isinstance(part, str) else as_dict(part).get("text") for part in as_list(value)]
+    return "".join(part for part in parts if isinstance(part, str))
+
+
+def as_json(value: Any) -> str:
+    """A string as it is, anything else as JSON, and nothing for None."""
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else json.dumps(value, default=str)
+
+
+def _with_defaults(first: Any, second: Any) -> dict[str, Any]:
+    """`first`, with the fields it lacks (or has empty) taken from `second`."""
+    merged = dict(as_dict(first))
+    for key, value in as_dict(second).items():
+        if merged.get(key) in (None, "", [], {}):
+            merged[key] = value
+    return merged
 
 
 def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a VAPI webhook payload to the format the existing parser expects.
+    """Normalize a Vapi webhook payload to one shape: `type`, and a `call` holding everything.
 
-    Handles both the real VAPI format (wrapped in a `message` object) and the
-    legacy format (top-level `type` and `call`). This ensures backward compatibility.
+    Accepts Vapi's documented report (a `message` object with `artifact`,
+    `analysis`, `customer` and costs beside `call`) and the older shape with all
+    of them inside `call`. A field inside `call` wins over the one beside it.
+    The payload itself is not changed.
 
     Args:
         payload: The raw webhook payload (either format).
@@ -26,62 +91,52 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
     Returns:
         A normalized payload with top-level `type` and `call` keys.
     """
-    # Check if the payload is wrapped in a `message` object
-    message = payload.get("message")
-    if isinstance(message, dict) and message.get("type"):
-        unwrapped = message
-    else:
-        # Already in the expected format (or unknown format)
-        unwrapped = payload
+    payload = as_dict(payload)
+    message = as_dict(payload.get("message"))
+    # Wrapped in a `message` object, or already in the expected format (or unknown).
+    report = message if message.get("type") else payload
 
-    call: dict[str, Any] = unwrapped.get("call") or {}
+    call = _with_defaults(report.get("call"), {key: report.get(key) for key in _CALL_FIELDS})
+    customer = _with_defaults(call.get("customer"), report.get("customer"))
+    artifact = _with_defaults(call.get("artifact"), report.get("artifact"))
+    analysis = _with_defaults(call.get("analysis"), report.get("analysis"))
+    analysis = _with_defaults(analysis, {key: report.get(key) for key in ("summary", "structuredData")})
 
-    # Ensure artifact exists on the call
-    artifact = call.get("artifact") or {}
+    # If the artifact has no messages, use its copy of them without times, or else
+    # a transcript of {role, message} entries.
+    if not as_list(artifact.get("messages")) and as_list(artifact.get("messagesOpenAIFormatted")):
+        artifact["messages"] = artifact["messagesOpenAIFormatted"]
+    if not as_list(artifact.get("messages")):
+        transcript = [entry for entry in as_list(report.get("transcript")) if as_dict(entry).get("role")]
+        if transcript:
+            artifact["messages"] = [
+                {**entry, "content": entry["message"] if "message" in entry else entry.get("content")}
+                for entry in transcript
+            ]
 
-    # If artifact has no messages, try to convert transcript entries
-    if not artifact.get("messages"):
-        transcript = unwrapped.get("transcript")
-        if isinstance(transcript, list):
-            # Convert {role, message} entries to {role, content} format
-            converted_messages: list[dict[str, Any]] = []
-            for entry in transcript:
-                if isinstance(entry, dict) and entry.get("role"):
-                    converted: dict[str, Any] = {"role": entry["role"]}
-                    # Real VAPI format uses "message", convert to "content"
-                    if "message" in entry:
-                        converted["content"] = entry["message"]
-                    elif "content" in entry:
-                        converted["content"] = entry["content"]
-                    converted_messages.append(converted)
-            if converted_messages:
-                artifact["messages"] = converted_messages
-                call["artifact"] = artifact
+    # The report names where the call went even when it has no transfer records.
+    destination = as_dict(report.get("destination")) or as_dict(call.get("destination"))
+    if destination and not as_list(artifact.get("transfers")):
+        artifact["transfers"] = [{"destination": destination}]
 
-    # Merge analysis from call.analysis or from message-level fields
-    if not call.get("analysis"):
-        analysis: dict[str, Any] = {}
-        # Check message-level summary/structuredData
-        if unwrapped.get("summary"):
-            analysis["summary"] = unwrapped["summary"]
-        if unwrapped.get("structuredData"):
-            analysis["structuredData"] = unwrapped["structuredData"]
-        if analysis:
-            call["analysis"] = analysis
+    for key, value in (("customer", customer), ("artifact", artifact), ("analysis", analysis)):
+        value = {name: item for name, item in value.items() if item is not None}
+        if value:
+            call[key] = value
+        else:
+            call.pop(key, None)
 
-    # Merge timing fields from message level to call level
-    if not call.get("startedAt") and unwrapped.get("startedAt"):
-        call["startedAt"] = unwrapped["startedAt"]
-    if not call.get("endedAt") and unwrapped.get("endedAt"):
-        call["endedAt"] = unwrapped["endedAt"]
-
-    # Build normalized payload
-    normalized: dict[str, Any] = {
-        "type": unwrapped.get("type", payload.get("type")),
-        "call": call,
+    return {
+        "type": report.get("type", payload.get("type")),
+        "call": {key: value for key, value in call.items() if value is not None},
     }
 
-    return normalized
+
+def extract_plain_transcript(artifact: Any) -> Optional[str]:
+    """The transcript as one text, if the artifact has no messages."""
+    if as_list(as_dict(artifact).get("messages")):
+        return None
+    return as_text(as_dict(artifact).get("transcript")) or None
 
 
 def extract_analysis(call: dict[str, Any]) -> Optional[VapiAnalysis]:
@@ -93,10 +148,184 @@ def extract_analysis(call: dict[str, Any]) -> Optional[VapiAnalysis]:
     Returns:
         Analysis data if present, None otherwise.
     """
-    analysis = call.get("analysis")
-    if not analysis:
-        return None
-    return analysis
+    analysis: Any = as_dict(as_dict(call).get("analysis"))
+    return analysis or None
+
+
+def _normalize_message(raw: dict[str, Any]) -> dict[str, Any]:
+    """One message with the field names of the OpenAI-style shape, whichever shape it came in."""
+    message = dict(raw)
+    role = (as_identifier(raw.get("role")) or "").lower()
+    tool_calls = as_list(raw.get("tool_calls")) or as_list(raw.get("toolCalls"))
+    tool_call_id = as_identifier(raw.get("tool_call_id")) or as_identifier(raw.get("toolCallId"))
+    text = as_text(raw.get("content")) or as_text(raw.get("message"))
+    is_empty_result = False
+
+    if role in _ASSISTANT_ROLES:
+        role = "assistant"
+    elif role in ("user", "system"):
+        pass
+    elif tool_calls:
+        role = "tool_calls"
+    elif role in _TOOL_RESULT_ROLES or tool_call_id:
+        role = "tool"
+        text = as_json(raw.get("result")) or text or as_json(raw.get("content"))
+        is_empty_result = not text and "" in (raw.get("result"), raw.get("content"))
+
+    message.update(
+        role=role, content=text, tool_calls=tool_calls, tool_call_id=tool_call_id, is_empty_result=is_empty_result
+    )
+    return message
+
+
+def _normalize_messages(artifact: Any) -> list[dict[str, Any]]:
+    messages = as_list(as_dict(artifact).get("messages"))
+    return [_normalize_message(message) for message in messages if isinstance(message, dict)]
+
+
+class _Latencies:
+    """Finds the latency of each assistant turn.
+
+    An entry can name its turn. Vapi's documented entries do not: there is one
+    for each reply to the caller, so an opening greeting has none. They have a
+    `turnLatency`. Without it they are the older shape, one for each assistant turn.
+
+    What the assistant says after a tool result can have an entry too. Nothing
+    the caller said led to it, so Vapi lists its endpointing as `unmeasured`.
+    """
+
+    def __init__(self, artifact: Any) -> None:
+        entries = as_dict(as_dict(artifact).get("performanceMetrics")).get("turnLatencies")
+        self._entries: list[Any] = [as_dict(entry) for entry in as_list(entries)]
+        self._by_turn: dict[float, VapiTurnLatency] = {}
+        for entry in self._entries:
+            named_turn = as_number(entry.get("turnIndex"))
+            if named_turn is not None:
+                self._by_turn.setdefault(named_turn, entry)
+        documented = any(as_number(entry.get("turnLatency")) is not None for entry in self._entries)
+        self._one_per_turn = bool(self._by_turn) or not documented
+
+    def is_after_tool(self, reply_index: int) -> bool:
+        """Whether the entry at this position is for a reply to a tool result."""
+        if reply_index >= len(self._entries):
+            return False
+        return "endpointing" in as_list(self._entries[reply_index].get("unmeasured"))
+
+    def find(self, turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
+        if turn_index in self._by_turn:
+            return self._by_turn[turn_index]
+        position = turn_index if self._one_per_turn else reply_index
+        if position is None or not 0 <= position < len(self._entries):
+            return None
+        return self._entries[position] or None
+
+
+def _extract_calls(message: dict[str, Any], results: dict[str, str], first_index: int) -> list[ExtractedToolCall]:
+    calls: list[ExtractedToolCall] = []
+    for tool_call in message["tool_calls"]:
+        if not isinstance(tool_call, dict):
+            continue
+        function = as_dict(tool_call.get("function"))
+        extracted: ExtractedToolCall = {
+            "name": as_identifier(function.get("name")) or "unknown",
+            "index": first_index + len(calls),
+        }
+        tool_call_id = as_identifier(tool_call.get("id"))
+        if tool_call_id:
+            extracted["id"] = tool_call_id
+            if tool_call_id in results:
+                extracted["result"] = results[tool_call_id]
+        arguments = as_json(function.get("arguments"))
+        if arguments:
+            extracted["parameters"] = arguments
+        calls.append(extracted)
+    return calls
+
+
+def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry]:
+    """Everything that was said or done in the call, in order.
+
+    Args:
+        artifact: The call artifact containing messages and metrics.
+
+    Returns:
+        One entry for each caller message, assistant turn, tool call and tool
+        result. System messages are left out.
+    """
+    messages = _normalize_messages(artifact)
+    latencies = _Latencies(artifact)
+    results: dict[str, str] = {
+        message["tool_call_id"]: message["content"]
+        for message in messages
+        if message["role"] == "tool" and message["tool_call_id"]
+    }
+
+    tool_names: dict[str, str] = {}
+    timeline: list[TimelineEntry] = []
+    turn_index = tool_index = reply_index = 0
+    user_message: Any = None
+    has_new_result = False
+
+    for message in messages:
+        role = message["role"]
+        times: TimelineEntry = {"time": message.get("time"), "end_time": message.get("endTime")}
+        if role == "user":
+            user_message = message
+            timeline.append({**times, "kind": "user", "content": message["content"]})
+
+        elif role == "assistant":
+            assistant_message: Any = message
+            turn: ExtractedTurn = {"index": turn_index, "assistantMessage": assistant_message}
+            if user_message is not None:
+                turn["userMessage"] = user_message
+            # A message of only tool calls is not the reply yet: that is the next one with text.
+            is_reply = bool(message["content"]) and (
+                user_message is not None or (has_new_result and latencies.is_after_tool(reply_index))
+            )
+            timing = latencies.find(turn_index, reply_index if is_reply else None)
+            if timing is not None:
+                turn["timing"] = timing
+            timeline.append({**times, "kind": "turn", "content": message["content"], "turn": turn})
+            turn_index += 1
+            if is_reply:
+                reply_index += 1
+                user_message = None
+            if message["content"]:
+                has_new_result = False
+
+        elif role == "tool":
+            has_new_result = True
+            name = as_identifier(message.get("name"))
+            if name and not message["tool_call_id"]:
+                # A result that names no call: the call it belongs to is only known from here.
+                call: ExtractedToolCall = {"name": name, "index": tool_index}
+                if message["content"]:
+                    call["result"] = message["content"]
+                timeline.append({"time": times["time"], "kind": "tool_call", "content": "", "tool_call": call})
+                tool_index += 1
+            result: TimelineEntry = {**times, "kind": "tool_result", "content": message["content"]}
+            name = name or tool_names.get(message["tool_call_id"])
+            if name:
+                result["name"] = name
+            if message["tool_call_id"]:
+                result["tool_call_id"] = message["tool_call_id"]
+                if message["is_empty_result"]:
+                    # Moda stores no message without content, and the call would look unanswered.
+                    result["content"] = '""'
+            timeline.append(result)
+
+        if role in ("assistant", "tool_calls"):
+            # An assistant message's own text is its turn, above, and its calls come after it.
+            text = message["content"] if role == "tool_calls" else ""
+            start = times["end_time"] if role == "assistant" and times["end_time"] else times["time"]
+            for call in _extract_calls(message, results, tool_index):
+                if "id" in call:
+                    tool_names[call["id"]] = call["name"]
+                timeline.append({"time": start, "kind": "tool_call", "content": text, "tool_call": call})
+                tool_index += 1
+                text = ""
+
+    return timeline
 
 
 def extract_turns(artifact: Optional[VapiCallArtifact]) -> list[ExtractedTurn]:
@@ -110,62 +339,11 @@ def extract_turns(artifact: Optional[VapiCallArtifact]) -> list[ExtractedTurn]:
     Returns:
         List of extracted turns with user/assistant messages and timing data.
     """
-    if artifact is None:
-        return []
-
-    messages = artifact.get("messages")
-    if not messages:
-        return []
-
-    turns: list[ExtractedTurn] = []
-    turn_latencies = (
-        artifact.get("performanceMetrics", {}).get("turnLatencies") or []
-    )
-    turn_index = 0
-
-    for i, message in enumerate(messages):
-        # Look for assistant messages (these represent LLM turns)
-        if message.get("role") == "assistant":
-            # Find the preceding user message if any
-            user_message: Optional[VapiMessage] = None
-            for j in range(i - 1, -1, -1):
-                if messages[j].get("role") == "user":
-                    user_message = messages[j]
-                    break
-                # Stop if we hit another assistant message
-                if messages[j].get("role") == "assistant":
-                    break
-
-            # Find timing data for this turn
-            timing: Optional[VapiTurnLatency] = None
-            # Try to find by turnIndex field first
-            for t in turn_latencies:
-                if t.get("turnIndex") == turn_index:
-                    timing = t
-                    break
-            # Fall back to array position
-            if timing is None and turn_index < len(turn_latencies):
-                timing = turn_latencies[turn_index]
-
-            turn: ExtractedTurn = {
-                "index": turn_index,
-                "assistantMessage": message,
-            }
-            if user_message is not None:
-                turn["userMessage"] = user_message
-            if timing is not None:
-                turn["timing"] = timing
-
-            turns.append(turn)
-            turn_index += 1
-
-    return turns
+    return [entry["turn"] for entry in extract_timeline(artifact) if entry["kind"] == "turn"]
 
 
 def extract_tool_calls(artifact: Optional[VapiCallArtifact]) -> list[ExtractedToolCall]:
-    """Extract tool calls from the message history.
-
-    Looks for tool_calls in assistant messages and corresponding tool result messages.
+    """Extract tool calls from the message history, each with its result if there is one.
 
     Args:
         artifact: The call artifact containing messages.
@@ -173,64 +351,11 @@ def extract_tool_calls(artifact: Optional[VapiCallArtifact]) -> list[ExtractedTo
     Returns:
         List of extracted tool calls with parameters and results.
     """
-    if artifact is None:
-        return []
-
-    messages = artifact.get("messages")
-    if not messages:
-        return []
-
-    tool_calls: list[ExtractedToolCall] = []
-    tool_index = 0
-
-    # Build a map of tool call ID to result
-    tool_results: dict[str, str] = {}
-    for message in messages:
-        role = message.get("role")
-        if role in ("tool", "function") and message.get("tool_call_id"):
-            tool_results[message["tool_call_id"]] = message.get("content", "")
-
-    # Extract tool calls from assistant messages
-    for message in messages:
-        if message.get("role") == "assistant" and message.get("tool_calls"):
-            for tool_call in message["tool_calls"]:
-                extracted: ExtractedToolCall = {
-                    "name": tool_call["function"]["name"],
-                    "index": tool_index,
-                }
-                if tool_call.get("id"):
-                    extracted["id"] = tool_call["id"]
-                    if tool_call["id"] in tool_results:
-                        extracted["result"] = tool_results[tool_call["id"]]
-                if tool_call["function"].get("arguments"):
-                    extracted["parameters"] = tool_call["function"]["arguments"]
-
-                tool_calls.append(extracted)
-                tool_index += 1
-
-    # Also look for standalone tool role messages that might not have corresponding tool_calls
-    for message in messages:
-        if (
-            message.get("role") == "tool"
-            and message.get("name")
-            and not message.get("tool_call_id")
-        ):
-            # This is a tool result without a corresponding tool_call - still track it
-            extracted = ExtractedToolCall(
-                name=message["name"],
-                index=tool_index,
-            )
-            if message.get("content"):
-                extracted["result"] = message["content"]
-
-            tool_calls.append(extracted)
-            tool_index += 1
-
-    return tool_calls
+    return [entry["tool_call"] for entry in extract_timeline(artifact) if entry["kind"] == "tool_call"]
 
 
 def extract_transfers(artifact: Optional[VapiCallArtifact]) -> list[VapiTransfer]:
-    """Extract squad transfer records from the artifact.
+    """Extract transfer records from the artifact.
 
     Args:
         artifact: The call artifact containing transfer records.
@@ -238,14 +363,8 @@ def extract_transfers(artifact: Optional[VapiCallArtifact]) -> list[VapiTransfer
     Returns:
         List of transfer records.
     """
-    if artifact is None:
-        return []
-
-    transfers = artifact.get("transfers")
-    if not transfers:
-        return []
-
-    return transfers
+    transfers: list[Any] = [as_dict(transfer) for transfer in as_list(as_dict(artifact).get("transfers"))]
+    return [transfer for transfer in transfers if transfer]
 
 
 def extract_costs(costs: Optional[list[VapiCost]]) -> dict[str, float]:
@@ -259,16 +378,14 @@ def extract_costs(costs: Optional[list[VapiCost]]) -> dict[str, float]:
     """
     cost_map: dict[str, float] = {}
 
-    if not costs:
-        return cost_map
-
-    for cost in costs:
-        # Normalize cost type names
-        normalized_type = _normalize_cost_type(cost["type"])
-
+    for cost in as_list(costs):
+        cost_type = as_identifier(as_dict(cost).get("type"))
+        amount = as_number(as_dict(cost).get("cost"))
+        if cost_type is None or amount is None:
+            continue
         # Accumulate costs of the same type
-        existing = cost_map.get(normalized_type, 0)
-        cost_map[normalized_type] = existing + cost["cost"]
+        normalized_type = _normalize_cost_type(cost_type)
+        cost_map[normalized_type] = cost_map.get(normalized_type, 0) + amount
 
     return cost_map
 
@@ -283,6 +400,10 @@ def _normalize_cost_type(cost_type: str) -> str:
         Normalized cost type key.
     """
     lower = cost_type.lower()
+
+    # Not the voice: Vapi's charge for detecting an answering machine
+    if "voicemail" in lower:
+        return lower
 
     # Map various names to standard types
     if any(term in lower for term in ("model", "llm", "chat")):
@@ -307,24 +428,7 @@ def get_turn_timing(
     Returns:
         Timing data for the turn, or None if not available.
     """
-    if artifact is None:
-        return None
-
-    performance_metrics = artifact.get("performanceMetrics")
-    if not performance_metrics:
-        return None
-
-    latencies = performance_metrics.get("turnLatencies")
-    if not latencies:
-        return None
-
-    # Try to find by turnIndex field first
-    for t in latencies:
-        if t.get("turnIndex") == turn_index:
-            return t
-
-    # Fall back to array position
-    if turn_index < len(latencies):
-        return latencies[turn_index]
-
-    return None
+    turns = extract_turns(artifact)
+    if 0 <= turn_index < len(turns):
+        return turns[turn_index].get("timing")
+    return _Latencies(artifact).find(turn_index, turn_index)
