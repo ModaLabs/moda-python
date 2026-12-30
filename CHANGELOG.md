@@ -8,8 +8,9 @@
   - `REQUESTS`, `URLLIB3`
   - `PYMYSQL` (SQLAlchemy), `REDIS`
   - `CHROMA`, `LANCEDB`, `MARQO`, `MILVUS`, `PINECONE`, `QDRANT`, `WEAVIATE`
-  - Embedding calls and their metrics, with the new `EMBEDDINGS`. This one also applies if you
-    already pass `instruments`: `{Instruments.OPENAI}` no longer includes them.
+  - Embedding calls and their metrics, with the new `EMBEDDINGS`. This one also
+    applies if you already pass `instruments`: `{Instruments.OPENAI}` no longer
+    includes them.
 
   To turn some back on, add them to the new `moda.DEFAULT_INSTRUMENTS`. A set
   without it still replaces the defaults:
@@ -24,6 +25,20 @@
 - With `REQUESTS` and `URLLIB3` off, Moda no longer adds a `traceparent` header to
   those requests. If another service continues your traces from it, turn them back
   on or use OpenTelemetry's own instrumentation.
+
+### Fixed
+
+- **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
+  without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
+  install that package.
+- A provider's library without its optional instrumentation package is no longer
+  logged as an error, as SageMaker was in every app with `boto3`. It is a debug
+  message of the `traceloop.sdk.tracing.tracing` logger.
+- Haystack, Weaviate, Aleph Alpha and watsonx are turned on when an instrumentation
+  package that supports your version of the library is installed. Moda looked for
+  these libraries under the wrong package names, so it never turned them on.
+  The watsonx instrumentation needs `ibm-watson-machine-learning` installed next to
+  `ibm-watsonx-ai`.
 
 ### Security
 

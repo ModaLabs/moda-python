@@ -88,7 +88,8 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
 ```
 
 - **`REQUESTS` and `URLLIB3` leave out query strings, fragments and `user:pass@`**,
-  also in error messages and recorded headers. The rest of the address is sent, so a secret in the path is too.
+  also in error messages. A recorded header ends at its first `?` or `#`. The rest of
+  the address is sent, so a secret in the path is too.
 - **They also add a `traceparent` header to the requests they record.** Without them,
   a service you call through `requests` or `urllib3` does not continue the trace,
   unless you use OpenTelemetry's own instrumentation. Chat calls of the OpenAI SDK

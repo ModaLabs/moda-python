@@ -1829,8 +1829,10 @@ test = [
     { name = "langchain-openai" },
     { name = "llama-index", version = "0.14.25", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "llama-index", version = "0.14.26", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "ollama" },
     { name = "openai" },
     { name = "opentelemetry-instrumentation-llamaindex" },
+    { name = "opentelemetry-instrumentation-ollama" },
     { name = "pandas" },
     { name = "pydantic" },
     { name = "pytest-asyncio" },
@@ -1888,8 +1890,10 @@ test = [
     { name = "anthropic", specifier = ">=0.25.2,<0.26.0" },
     { name = "langchain-openai", specifier = ">=0.1.0" },
     { name = "llama-index", specifier = ">=0.12" },
+    { name = "ollama", specifier = ">=0.4" },
     { name = "openai", specifier = ">=1.31.1,<2" },
     { name = "opentelemetry-instrumentation-llamaindex", specifier = ">=0.52.1" },
+    { name = "opentelemetry-instrumentation-ollama", specifier = ">=0.52.1" },
     { name = "pandas", specifier = ">=1.0.0" },
     { name = "pydantic", specifier = "<3" },
     { name = "pytest-asyncio", specifier = ">=0.23.7,<0.24.0" },
@@ -2268,6 +2272,19 @@ wheels = [
 ]
 
 [[package]]
+name = "ollama"
+version = "0.6.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2b/27/5be700d820dc5e429519777bb97102576042e1168ccd138c61774b7eb6d2/ollama-0.6.5.tar.gz", hash = "sha256:0d1eb35e5ed7ab98c87a08b2f9012abb491ce96cedfcc06ee3985f384d5284cd", size = 59995, upload-time = "2026-12-03T22:42:47.785Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/8a/5566abb4bd6c283be2c1bf10f9d2a82cca1634bb4a98461f7abef0b4e5b6/ollama-0.6.5-py3-none-any.whl", hash = "sha256:0f728db8cfe36eb84e7b0cecdc320033dd6a9ccd4444fd0fdb82fd06c07fca8c", size = 16955, upload-time = "2026-12-03T22:42:46.76Z" },
+]
+
+[[package]]
 name = "openai"
 version = "1.109.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2406,6 +2423,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/60/a6/4515895b383113677fd2ad21813df5e56108a2df14ebb7916c962c9a0234/opentelemetry_instrumentation_logging-0.60b1.tar.gz", hash = "sha256:98f4b9c7aeb9314a30feee7c002c7ea9abea07c90df5f97fb058b850bc45b89a", size = 9968, upload-time = "2025-12-11T13:37:03.974Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f1/f9/8a4ce3901bc52277794e4b18c4ac43dc5929806eff01d22812364132f45f/opentelemetry_instrumentation_logging-0.60b1-py3-none-any.whl", hash = "sha256:f2e18cbc7e1dd3628c80e30d243897fdc93c5b7e0c8ae60abd2b9b6a99f82343", size = 12577, upload-time = "2025-12-11T13:36:08.123Z" },
+]
+
+[[package]]
+name = "opentelemetry-instrumentation-ollama"
+version = "0.53.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-instrumentation" },
+    { name = "opentelemetry-semantic-conventions" },
+    { name = "opentelemetry-semantic-conventions-ai" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/24/25/9f1902e47fbac88f76d9fc3f5347c9e157f320c0f827bc14d5e20620c02b/opentelemetry_instrumentation_ollama-0.53.3.tar.gz", hash = "sha256:097ee802a4d962acf0a4e6e3e49e3f8e420e1c24f24605cc4024c836716733c3", size = 171929, upload-time = "2026-03-19T16:48:25.868Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/91/f3/9d2493e28104e13dd90e30c01369fe2468b2abbfa405a16daba9832aaeb1/opentelemetry_instrumentation_ollama-0.53.3-py3-none-any.whl", hash = "sha256:db73146f5489f16313afca4966495da58b01279968e030891709c260c7ff8343", size = 11220, upload-time = "2026-03-19T16:47:45.178Z" },
 ]
 
 [[package]]

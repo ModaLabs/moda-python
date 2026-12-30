@@ -4,11 +4,13 @@ Each run is a process of its own, because instrumentation is global. It exports 
 MODA_TEST_PYTHON runs them with another interpreter, such as one with the built wheel installed.
 """
 
+import gc
 import json
 import os
 import subprocess
 import sys
 import threading
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -17,6 +19,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import set_span_in_context
 
 from traceloop.sdk.instruments import DEFAULT_INSTRUMENTS, Instruments
 from traceloop.sdk.tracing.capture import limit_capture
@@ -69,6 +72,34 @@ def bedrock():
             except client.exceptions.ValidationException: pass
 def bedrock_chat():
     bedrock_client().invoke_model(modelId="amazon.titan-text-lite-v1", body='{"inputText": "Hi"}')
+def own_provider(instrumentor):
+    """The app takes an instrumentation over from Moda, and counts the spans it gets."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    provider, exporter = TracerProvider(), InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    instrumentor.uninstrument()
+    instrumentor.instrument(tracer_provider=provider)
+    return exporter
+def bedrock_handover():
+    from opentelemetry.instrumentation.bedrock import BedrockInstrumentor
+    exporter = own_provider(BedrockInstrumentor())
+    bedrock()
+    print("OWN SPANS", len(exporter.get_finished_spans()))
+def ollama():
+    import ollama
+    ollama.Client(host=BASE).embeddings(model="embed-test", prompt="S3CRET")
+    asyncio.run(ollama.AsyncClient(host=BASE).embeddings(model="embed-test", prompt="S3CRET"))
+def ollama_chat():
+    import ollama
+    ollama.Client(host=BASE).generate(model="llama-test", prompt="Hi")
+    asyncio.run(ollama.AsyncClient(host=BASE).generate(model="llama-test", prompt="Hi"))
+def ollama_handover():
+    from opentelemetry.instrumentation.ollama import OllamaInstrumentor
+    exporter = own_provider(OllamaInstrumentor())
+    ollama()
+    print("OWN SPANS", len(exporter.get_finished_spans()))
 def llama_index():
     from llama_index.core import MockEmbedding
     from llama_index.core.llms import MockLLM
@@ -106,7 +137,7 @@ for kind in "CALLS".split():
     globals()[kind]()
 moda.flush()
 '''
-EVERYTHING = "openai_chat anthropic_chat langchain embeddings bedrock http_requests http_urllib3 sql redis"
+EVERYTHING = "openai_chat anthropic_chat langchain embeddings bedrock ollama http_requests http_urllib3 sql redis"
 
 
 @pytest.fixture
@@ -126,7 +157,9 @@ def run_app():
                 metrics.append(body)
             else:
                 traceparents[path] = self.headers.get("traceparent")
-            answer = {"/chat/completions": CHAT, "/v1/messages": MESSAGE, "/embeddings": EMBEDDING}.get(path, {})
+            answer = {"/chat/completions": CHAT, "/v1/messages": MESSAGE, "/embeddings": EMBEDDING,
+                      "/api/embeddings": {"embedding": [0.1]},
+                      "/api/generate": {"model": "llama-test", "response": "Hello"}}.get(path, {})
             invalid = "embed-invalid" in path
             if invalid:
                 answer = {"message": "Malformed input: S3CRET"}
@@ -137,6 +170,7 @@ def run_app():
             if path == "/redirect":
                 self.send_header("location", f"//user:S3CRET@{self.headers['host']}/landed?token=S3CRET")
             self.send_header("content-type", "application/json")
+            self.send_header("content-location", "/ok?token=two S3CRET")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -201,7 +235,7 @@ def test_each_instrument_needs_a_decision():
     ("URLLIB3", "http_urllib3", ["/down", "/down", "/landed", "/ok", "/redirect"])])
 def test_http_calls_are_sent_without_queries_or_credentials(run_app, semconv, url_keys, instrument, call, paths):
     app = run_app(call, "instruments={Instruments.%s}" % instrument, OTEL_SEMCONV_STABILITY_OPT_IN=semconv,
-                  OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_RESPONSE="location")
+                  OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_RESPONSE="location,content-location")
     assert b"S3CRET" not in app.sent and b"token" not in app.sent and b"user:" not in app.sent
     for key in {"http.url", "url.full"}:
         found = sorted("/" + span.attributes[key].split("/", 3)[3] for span in app.spans if key in span.attributes)
@@ -232,7 +266,7 @@ def test_embeddings_need_their_own_name(run_app):
 
 
 def test_embedding_metrics_follow_the_same_switch(run_app):
-    default = run_app("openai_chat embeddings bedrock", TRACELOOP_METRICS_ENABLED="true").metrics
+    default = run_app("openai_chat embeddings bedrock ollama", TRACELOOP_METRICS_ENABLED="true").metrics
     assert b"gpt-test" in default
     assert b"embed" not in default
     chosen = run_app("embeddings", "instruments={Instruments.OPENAI, Instruments.EMBEDDINGS}",
@@ -258,6 +292,17 @@ def test_bedrock_embeddings_leave_no_span_and_keep_the_trace(run_app):
 def test_bedrock_embeddings_can_be_recorded(run_app):
     app = run_app("bedrock", "instruments={Instruments.BEDROCK, Instruments.EMBEDDINGS}")
     assert [name for name, _ in bedrock_as_one_name(app)] == ["app", "bedrock", "bedrock"]
+
+
+def test_ollama_embeddings_are_left_out(run_app):
+    assert run_app("ollama ollama_chat", "instruments={Instruments.OLLAMA}").names == ["ollama.completion"] * 2
+
+
+@pytest.mark.parametrize("instrument", ["bedrock", "ollama"])
+def test_an_app_that_takes_over_an_instrumentation_gets_embeddings(run_app, instrument):
+    app = run_app(instrument + "_handover", "instruments={Instruments.%s}" % instrument.upper())
+    assert "OWN SPANS 2" in app.output
+    assert b"S3CRET" not in app.sent
 
 
 @pytest.mark.parametrize("extra,recorded", [("", False), (", Instruments.EMBEDDINGS", True)])
@@ -328,6 +373,36 @@ def test_spans_inside_an_embedding_call_move_to_its_parent():
     parents = {span.name: span.parent for span in moda.get_finished_spans()}
     assert parents == {"http": workflow.get_span_context(), "workflow": None, "root": None}
     assert own.get_finished_spans()[0].parent == embedding.get_span_context()
+
+
+def test_a_span_that_outlives_the_embedding_call_still_moves():
+    provider, moda, own = pipeline()
+    embedding = provider.get_tracer("opentelemetry.instrumentation.openai.v1").start_span(
+        "openai.embeddings", attributes={"llm.request.type": "embedding"})
+    child = provider.get_tracer("app").start_span("http", context=set_span_in_context(embedding))
+    embedding.end()
+    gone = weakref.ref(embedding)
+    del embedding
+    gc.collect()
+    assert gone() is None
+    child.end()
+    assert [span.parent for span in moda.get_finished_spans()] == [None]
+
+
+@pytest.mark.parametrize("key,recorded,sent", [
+    ("http.url", "http://h/projects//team@example/items", "http://h/projects//team@example/items"),
+    ("http.url", "http://user:pass@h/a//b@c?q=a b#c", "http://h/a//b@c"),
+    ("http.target", "//team@example/items?q=1", "//team@example/items"),
+    ("http.response.header.content-location", ("/example?q=two WORD",), ("/example",)),
+    ("http.response.header.content_location", ("example?q=two WORD",), ("example",)),
+    ("http.response.header.location", ("//user:pass@h/a//b@c",), ("//h/a//b@c",)),
+    ("http.response.header.link", ("<https://user:pass@h/x>; rel=next",), ("<https://h/x>; rel=next",)),
+    ("http.request.method", "GET", "GET"),
+])
+def test_only_the_secret_parts_of_a_url_are_removed(key, recorded, sent):
+    provider, moda, _ = pipeline()
+    provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={key: recorded}).end()
+    assert dict(moda.get_finished_spans()[0].attributes) == {key: sent}
 
 
 def test_the_app_still_exports_the_whole_url():
