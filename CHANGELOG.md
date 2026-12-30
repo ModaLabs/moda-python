@@ -2,6 +2,42 @@
 
 ### Fixed
 
+- **OpenAI Responses API calls no longer raise errors from Moda in the app.** After
+  a background `responses.create()` without tools, `responses.retrieve()` raised a
+  `TypeError`. So did retrieving a response that another process created, and a
+  request without `input`. `with_streaming_response`, and `with_raw_response` with
+  `stream=True`, raised an `AttributeError`. These two now have a span with the
+  prompt, and no output or tokens, because the app reads the response itself.
+- **Every response has one span, however it ends.** Failed, incomplete and cancelled
+  responses had none, or one marked as successful if they were streamed. The span
+  now says how the response ended, with the error if it failed.
+- **A background response is recorded when the app sees it end,** through
+  `retrieve()`, `cancel()` or a stream, with its prompt, output and tokens. Polling,
+  and reading a finished response again, record nothing more. Neither does
+  retrieving a response that another process created.
+- A function call in a response is recorded with its `call_id`, which its result
+  refers to, instead of the ID of its item. Function calls and results in the
+  input are still not recorded.
+- The input of a response that failed, was cancelled or is incomplete is recorded
+  only if the response was streamed, as before.
+- **Finished responses are no longer kept in memory.** At most 1,000 background
+  responses are kept while they are pending. Past that, the oldest is recorded
+  with what is known so far.
+- A stream that breaks or that the app stops reading early keeps its prompt and the
+  text received so far.
+- A stream that the server stops before the response ends is recorded as an error,
+  `stream_interrupted`.
+- When content tracing is off for a request, a failed Responses API call records only
+  the type of the error, because its message can repeat the prompt.
+- An `exception_logger` that raises no longer affects the app's OpenAI calls.
+- **Moda no longer records request headers on OpenAI spans.** The `llm.headers`
+  attribute is gone.
+- The base URL on OpenAI spans and metrics no longer includes a login or a query.
+- **A long conversation no longer loses its IDs, model or tokens.** OpenTelemetry
+  keeps 128 attributes on a span and drops the oldest. From about 57 messages, OpenAI
+  and Anthropic calls lost the provider and the model of the request, and Responses
+  calls also the conversation ID, user ID and tokens. The oldest messages are dropped
+  instead, each of them whole. The app's own spans are not changed.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.

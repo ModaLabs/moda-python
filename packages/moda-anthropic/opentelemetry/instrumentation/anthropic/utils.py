@@ -28,6 +28,15 @@ def set_span_attribute(span, name, value):
     return
 
 
+def keep_newest(span):
+    """Have a long conversation drop its oldest messages when the span is full."""
+    try:
+        from traceloop.sdk.tracing.keep_newest import keep_newest as keep
+    except ImportError:  # Moda SDK not installed, or an older one
+        return
+    keep(span)
+
+
 # Named differently, or missing, across versions of opentelemetry-semantic-conventions-ai.
 CACHE_READ_INPUT_TOKENS = "gen_ai.usage.cache_read_input_tokens"
 CACHE_CREATION_INPUT_TOKENS = "gen_ai.usage.cache_creation_input_tokens"

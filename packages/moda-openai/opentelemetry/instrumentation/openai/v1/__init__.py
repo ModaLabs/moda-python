@@ -28,10 +28,10 @@ from opentelemetry.instrumentation.openai.v1.assistant_wrappers import (
 )
 
 from opentelemetry.instrumentation.openai.v1.responses_wrappers import (
-    async_responses_cancel_wrapper,
-    async_responses_get_or_create_wrapper,
-    responses_cancel_wrapper,
-    responses_get_or_create_wrapper,
+    async_responses_collect_wrapper,
+    async_responses_create_wrapper,
+    responses_collect_wrapper,
+    responses_create_wrapper,
 )
 from opentelemetry.instrumentation.openai.v1.realtime_wrappers import (
     realtime_connect_wrapper,
@@ -305,32 +305,32 @@ class OpenAIV1Instrumentor(BaseInstrumentor):
         self._try_wrap(
             "openai.resources.responses",
             "Responses.create",
-            responses_get_or_create_wrapper(tracer),
+            responses_create_wrapper(tracer),
         )
         self._try_wrap(
             "openai.resources.responses",
             "Responses.retrieve",
-            responses_get_or_create_wrapper(tracer),
+            responses_collect_wrapper(tracer),
         )
         self._try_wrap(
             "openai.resources.responses",
             "Responses.cancel",
-            responses_cancel_wrapper(tracer),
+            responses_collect_wrapper(tracer),
         )
         self._try_wrap(
             "openai.resources.responses",
             "AsyncResponses.create",
-            async_responses_get_or_create_wrapper(tracer),
+            async_responses_create_wrapper(tracer),
         )
         self._try_wrap(
             "openai.resources.responses",
             "AsyncResponses.retrieve",
-            async_responses_get_or_create_wrapper(tracer),
+            async_responses_collect_wrapper(tracer),
         )
         self._try_wrap(
             "openai.resources.responses",
             "AsyncResponses.cancel",
-            async_responses_cancel_wrapper(tracer),
+            async_responses_collect_wrapper(tracer),
         )
         # Realtime API (beta, WebSocket-based)
         self._try_wrap(

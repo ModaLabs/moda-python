@@ -32,6 +32,7 @@ from opentelemetry.instrumentation.anthropic.utils import (
     count_prompt_tokens_from_request,
     dont_throw,
     error_metrics_attributes,
+    keep_newest,
     run_async,
     set_compaction_attributes,
     set_span_attribute,
@@ -592,6 +593,7 @@ def _wrap(
             SpanAttributes.LLM_REQUEST_TYPE: LLMRequestTypeValues.COMPLETION.value,
         },
     )
+    keep_newest(span)
 
     _handle_input(span, event_logger, kwargs)
 
@@ -723,6 +725,7 @@ async def _awrap(
             SpanAttributes.LLM_REQUEST_TYPE: LLMRequestTypeValues.COMPLETION.value,
         },
     )
+    keep_newest(span)
     await _ahandle_input(span, event_logger, kwargs)
 
     start_time = time.time()

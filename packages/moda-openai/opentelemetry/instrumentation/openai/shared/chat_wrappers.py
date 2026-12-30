@@ -19,6 +19,7 @@ from opentelemetry.instrumentation.openai.shared import (
     _set_span_stream_usage,
     _token_type,
     is_streaming_response,
+    keep_newest,
     metric_shared_attributes,
     model_as_dict,
     propagate_trace_context,
@@ -94,6 +95,7 @@ def chat_wrapper(
         kind=SpanKind.CLIENT,
         attributes={SpanAttributes.LLM_REQUEST_TYPE: LLM_REQUEST_TYPE.value},
     )
+    keep_newest(span)
 
     # Use the span as current context to ensure events get proper trace context
     with trace.use_span(span, end_on_exit=False):
@@ -192,6 +194,7 @@ async def achat_wrapper(
         kind=SpanKind.CLIENT,
         attributes={SpanAttributes.LLM_REQUEST_TYPE: LLM_REQUEST_TYPE.value},
     )
+    keep_newest(span)
 
     # Use the span as current context to ensure events get proper trace context
     with trace.use_span(span, end_on_exit=False):
