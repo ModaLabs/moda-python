@@ -66,11 +66,28 @@ client.chat.completions.create(...)
 moda.user_id = None  # clear
 ```
 
+#### Threads
+
+The IDs belong to the current context, so concurrent requests never see each other's.
+asyncio tasks, `asyncio.to_thread` and LangChain's `batch()` carry them along. A new
+thread, a `ThreadPoolExecutor` and `loop.run_in_executor` start without them. Wrap the
+function you hand over, in each request:
+
+```python
+threading.Thread(target=moda.propagate_context(work)).start()
+
+with ThreadPoolExecutor() as pool:
+    pool.map(moda.propagate_context(work), items)
+```
+
 ### Automatic Fallback
 
-If you don't set a conversation ID, the SDK automatically computes a stable one from:
+If you don't set a conversation ID, the SDK computes a stable one for OpenAI and Anthropic calls from:
 - The first user message
 - The system prompt (if present)
+
+With other providers, each call without an ID is its own conversation. So is each LangChain run, with
+everything inside it.
 
 This works for simple use cases but explicit IDs are recommended for production.
 
@@ -338,6 +355,14 @@ Context manager to set scoped user ID.
 ```python
 with moda.set_user_id("user-456"):
     # LLM calls here are attributed to "user-456"
+```
+
+### `moda.propagate_context(function)`
+
+Wraps a function so that it runs with the current conversation and user IDs in another thread.
+
+```python
+executor.submit(moda.propagate_context(work), item)
 ```
 
 ### `moda.flush()`

@@ -66,6 +66,8 @@ test = [
   "anthropic>=0.25.2,<0.26.0",
   "pandas>=1.0.0",
   "langchain-openai>=0.1.0",
+  "langchain>=1.0",
+  "opentelemetry-instrumentation-langchain>=0.53",
 ]
 
 [build-system]

@@ -59,6 +59,20 @@ client.chat.completions.create(...)
 moda.user_id = None  # clear
 ```
 
+### Threads
+
+The IDs belong to the current context, so concurrent requests never see each other's.
+asyncio tasks, `asyncio.to_thread` and LangChain's `batch()` carry them along. A new
+thread, a `ThreadPoolExecutor` and `loop.run_in_executor` start without them. Wrap the
+function you hand over, in each request:
+
+```python
+threading.Thread(target=moda.propagate_context(work)).start()
+
+with ThreadPoolExecutor() as pool:
+    pool.map(moda.propagate_context(work), items)
+```
+
 ## Experiments
 
 Run an A/B test, a rollout or remote config on anything about your agent: a
