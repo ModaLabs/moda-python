@@ -155,7 +155,10 @@ def dont_throw(func):
             traceback.format_exc(),
         )
         if Config.exception_logger:
-            Config.exception_logger(e)
+            try:
+                Config.exception_logger(e)
+            except Exception:
+                logger.debug("The exception logger failed", exc_info=True)
 
     return async_wrapper if asyncio.iscoroutinefunction(func) else sync_wrapper
 
