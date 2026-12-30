@@ -30,7 +30,9 @@ def test_newer_captures_do_not_hold_up_files(background):
     for name in ("capture-1", "capture-2", "capture-3"):
         background.submit(lambda name=name: order.append(name), 0, urgent=True)
     release.set()
-    assert background.flush(10)
+    deadline = time.monotonic() + 10
+    while len(order) < 5 and time.monotonic() < deadline:  # a flush would change the order
+        time.sleep(0.001)
     assert order == ["capture-1", "file-1", "capture-2", "file-2", "capture-3"]
 
 
@@ -50,3 +52,24 @@ def test_a_flush_does_not_wait_for_a_newer_capture(background):
     finally:
         capture.set()
         assert background.flush(10)
+
+
+def test_a_flush_goes_before_newer_files_for_a_file_its_capture_adds(background):
+    started, release, order = threading.Event(), threading.Event(), []
+
+    def capture():
+        started.set()
+        release.wait(10)
+        background.submit(lambda: order.append("its file"), 0)
+
+    background.submit(capture, 0, urgent=True)
+    assert started.wait(10)
+    waiting = threading.Thread(target=background.flush, args=(10,))
+    waiting.start()
+    while not background._flush_to:
+        time.sleep(0.001)
+    background.submit(lambda: order.append("newer file"), 0)
+    release.set()
+    waiting.join(5)
+    assert order[:1] == ["its file"]
+    assert background.flush(10)

@@ -313,6 +313,13 @@ def test_another_endpoint_does_not_get_the_credentials_of_the_traces(
     assert snapshots.flush() and len(errors) == 1 and len(ingest.snapshots) == 1
 
 
+def test_of_header_names_that_differ_in_case_the_last_counts(make, ingest, errors, init):
+    init({"Authorization": "Bearer old-key", "authorization": "Bearer test-key"})
+    snapshots = make(api_key=None, endpoint=None)
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
+
+
 @pytest.mark.parametrize("given", [{}, {"api_key": "test-key"}, {"endpoint": "ingest"}])
 def test_a_custom_trace_exporter_needs_an_explicit_key_and_endpoint(make, ingest, errors, init, monkeypatch, given):
     monkeypatch.setenv("MODA_API_KEY", "secret-key")
@@ -538,6 +545,18 @@ TRACES_AND_SNAPSHOTS = ["/v1/traces", "/v1/turn-snapshots"]
             id="custom-processor",
         ),
         pytest.param(
+            CUSTOM
+            + """
+        class Empty(SimpleSpanProcessor):
+            def __len__(self):
+                return 0
+        moda.init("first-key", endpoint="{second}", processor=Empty(custom))
+        """,
+            {"/v1/traces": "Bearer custom-key"},
+            {},
+            id="custom-processor-that-is-falsy",
+        ),
+        pytest.param(
             """
         moda.init("first-key", endpoint="{first}", enabled=False)
         moda.init("second-key", endpoint="{second}")
@@ -556,6 +575,17 @@ TRACES_AND_SNAPSHOTS = ["/v1/traces", "/v1/turn-snapshots"]
             id="enabled-then-disabled",
         ),
         pytest.param('moda.init("first-key", endpoint="{first}", enabled=False)', {}, {}, id="disabled"),
+        # An init that stops for want of a key turns nothing back on.
+        pytest.param(
+            """
+        moda.init("first-key", endpoint="{first}")
+        moda.init("first-key", endpoint="{first}", enabled=False)
+        moda.init()
+        """,
+            {"/v1/traces": "Bearer first-key"},
+            {},
+            id="disabled-then-an-init-without-a-key",
+        ),
     ],
 )
 def test_where_traces_and_snapshots_go(ingest, inits, first_gets, second_gets):
@@ -574,6 +604,30 @@ def test_where_traces_and_snapshots_go(ingest, inits, first_gets, second_gets):
         assert (credentials(ingest), credentials(second)) == (first_gets, second_gets)
     finally:
         second.close()
+
+
+def test_decorators_and_snapshots_come_back_together(ingest):
+    result = run(
+        ingest,
+        """
+        import moda
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from traceloop.sdk.decorators import task
+        spans = InMemorySpanExporter()
+        moda.init(enabled=False)
+        moda.init(exporter=spans, disable_batch=True)
+
+        @task(name="turn")
+        def turn():
+            moda.TurnSnapshots("script", api_key="test-key").capture("t", conversation_id="c")
+
+        turn()
+        moda.flush()
+        assert [span.name for span in spans.get_finished_spans()] == ["turn.task"]
+        """,
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(ingest.snapshots) == 1
 
 
 @pytest.mark.parametrize("variable", ["OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS"])

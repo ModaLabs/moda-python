@@ -74,8 +74,6 @@ class TracerWrapper(object):
     #: above, a later init does not change them, because the exporter is kept. The
     #: endpoint is "" for a custom exporter or processor: where it sends is unknown.
     exports_to: Optional[Tuple[str, Dict[str, str]]] = None
-    #: Whether the latest init had enabled=False. `__disabled` stays set after a later init.
-    turned_off: bool = False
     __tracer_provider: TracerProvider = None
     __image_uploader: ImageUploader = None
     __disabled: bool = False
@@ -194,6 +192,7 @@ class TracerWrapper(object):
         TracerWrapper.enable_content_tracing = enable_content_tracing
         TracerWrapper.endpoint = endpoint
         TracerWrapper.headers = headers
+        TracerWrapper.__disabled = False  # an earlier init may have had enabled=False
 
     @classmethod
     def verify_initialized(cls) -> bool:

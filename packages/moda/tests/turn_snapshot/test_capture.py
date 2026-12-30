@@ -300,7 +300,7 @@ def test_nothing_is_sent_when_moda_is_disabled(make, ingest, errors, monkeypatch
     else:
         from traceloop.sdk.tracing.tracing import TracerWrapper
 
-        monkeypatch.setattr(TracerWrapper, "turned_off", True)
+        monkeypatch.setattr(TracerWrapper, "_TracerWrapper__disabled", True)
     snapshots = make()
     snapshots.capture("t", conversation_id="c")
     assert snapshots.upload_media(b"x", "image/png") is None

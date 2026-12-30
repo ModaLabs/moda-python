@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- `moda.init()` after `moda.init(enabled=False)` turns `@workflow`, `@task` and the
+  other decorators back on. Before, only automatic instrumentation came back.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.

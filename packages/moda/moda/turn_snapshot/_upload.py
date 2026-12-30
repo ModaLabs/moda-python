@@ -77,8 +77,8 @@ class Background:
     `flush` waits for everything handed over before it was called, and not for
     what other threads keep adding.
 
-    Urgent jobs go first, but cannot hold up the others: those get every other
-    turn, and what a flush waits for goes before urgent jobs newer than it.
+    What a flush waits for goes first. Then urgent jobs go before the others, but
+    cannot hold them up: those get every other turn.
     """
 
     def __init__(self) -> None:
@@ -93,7 +93,8 @@ class Background:
         self._bytes = 0
         self._shared: Dict[Shared, int] = {}  # -> jobs that refer to it
         self._last_ticket = 0
-        self._flush_to = 0  # the last ticket a flush has waited for
+        self._flushes = 0  # waiting now
+        self._flush_to = 0  # the last ticket they wait for
         self._took_urgent = False
         self._open: Dict[int, int] = {}  # ticket -> jobs not finished
         self._current = threading.local()
@@ -136,7 +137,11 @@ class Background:
             return False  # called from an error callback on a worker: it would wait for itself
         with self._changed:
             last = self._flush_to = self._last_ticket
-            return self._changed.wait_for(lambda: all(ticket > last for ticket in self._open), max(0.0, timeout))
+            self._flushes += 1
+            try:
+                return self._changed.wait_for(lambda: all(ticket > last for ticket in self._open), max(0.0, timeout))
+            finally:
+                self._flushes -= 1
 
     def _work(self) -> None:
         with _suppress_instrumentation():
@@ -160,10 +165,12 @@ class Background:
                     del job
 
     def _next(self) -> _Job:
-        urgent = bool(self._urgent)
-        if self._urgent and self._ordinary:
-            flushed_first = self._ordinary[0].ticket <= self._flush_to < self._urgent[0].ticket
-            urgent = not (self._took_urgent or flushed_first)
+        for queue in (self._urgent, self._ordinary) if self._flushes else ():
+            for index, job in enumerate(queue):  # not in ticket order: a job may have been added by an older one
+                if job.ticket <= self._flush_to:
+                    del queue[index]
+                    return job
+        urgent = bool(self._urgent) and not (self._ordinary and self._took_urgent)
         self._took_urgent = urgent
         return (self._urgent if urgent else self._ordinary).popleft()
 

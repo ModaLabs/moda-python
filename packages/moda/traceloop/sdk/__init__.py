@@ -151,7 +151,6 @@ class Moda:
         Returns:
             Client instance if using Moda cloud, None otherwise.
         """
-        TracerWrapper.turned_off = not enabled
         if not enabled:
             TracerWrapper.set_disabled(True)
             print(
@@ -231,7 +230,7 @@ class Moda:
             resource_attributes, enable_content_tracing, api_endpoint, headers
         )
         if not hasattr(TracerWrapper, "instance"):  # else the exporter exists, and stays
-            custom = exporter or processor
+            custom = exporter or processor is not None  # as TracerWrapper decides it
             TracerWrapper.exports_to = ("", {}) if custom else (api_endpoint, dict(headers or otlp_env_headers()))
         Moda.__tracer_wrapper = TracerWrapper(
             disable_batch=disable_batch,

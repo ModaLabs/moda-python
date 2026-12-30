@@ -634,7 +634,8 @@ def _parse_headers(text: str) -> Mapping[str, str]:
 
 
 def _checked(headers: Mapping[str, str]) -> Dict[str, str]:
-    checked = {str(name).strip(): str(value).strip() for name, value in headers.items()}
+    # Of names that differ only in case the last counts, as for the trace exporter.
+    checked = {str(name).strip().lower(): str(value).strip() for name, value in headers.items()}
     if not all(text.isascii() and text.isprintable() for field in checked.items() for text in field):
         raise ValueError("Moda turn snapshots cannot use the headers of moda.init: they have characters not allowed")
     return checked
@@ -654,8 +655,8 @@ def _default_endpoint() -> str:
 
 
 def _disabled() -> bool:
-    """Whether tracing is turned off, by the latest `moda.init(enabled=False)` or TRACELOOP_TRACING_ENABLED."""
+    """Whether tracing is turned off, by `moda.init(enabled=False)` or TRACELOOP_TRACING_ENABLED."""
     from traceloop.sdk.config import is_tracing_enabled
     from traceloop.sdk.tracing.tracing import TracerWrapper
 
-    return TracerWrapper.turned_off or not is_tracing_enabled()
+    return bool(getattr(TracerWrapper, "_TracerWrapper__disabled", False)) or not is_tracing_enabled()
