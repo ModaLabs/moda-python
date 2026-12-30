@@ -1,5 +1,6 @@
 """OpenTelemetry Anthropic instrumentation"""
 
+import inspect
 import logging
 import os
 import time
@@ -12,6 +13,7 @@ from opentelemetry.instrumentation.anthropic.event_emitter import (
     emit_input_events,
     emit_response_events,
 )
+from opentelemetry.instrumentation.anthropic.recorded_call import recorded_call, unrecorded_call
 from opentelemetry.instrumentation.anthropic.span_utils import (
     aset_input_attributes,
     set_response_attributes,
@@ -19,18 +21,23 @@ from opentelemetry.instrumentation.anthropic.span_utils import (
 from opentelemetry.instrumentation.anthropic.streaming import (
     AnthropicAsyncStream,
     AnthropicStream,
+    UnrecordedStreamManager,
     WrappedAsyncMessageStreamManager,
     WrappedMessageStreamManager,
 )
 from opentelemetry.instrumentation.anthropic.utils import (
+    CACHE_CREATION_INPUT_TOKENS,
+    CACHE_READ_INPUT_TOKENS,
     acount_prompt_tokens_from_request,
     count_prompt_tokens_from_request,
     dont_throw,
     error_metrics_attributes,
     run_async,
+    set_compaction_attributes,
     set_span_attribute,
     shared_metrics_attributes,
     should_emit_events,
+    usage_totals,
 )
 from opentelemetry.instrumentation.anthropic.version import __version__
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
@@ -75,11 +82,23 @@ WRAPPED_METHODS = [
         "method": "stream",
         "span_name": "anthropic.chat",
     },
-    # This method is on an async resource, but is meant to be called as
+    # These methods are on async resources, but are meant to be called as
     # an async context manager (async with), which we don't need to await;
-    # thus, we wrap it with a sync wrapper
+    # thus, we wrap them with a sync wrapper
     {
         "package": "anthropic.resources.messages",
+        "object": "AsyncMessages",
+        "method": "stream",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.resources.beta.messages.messages",
+        "object": "AsyncMessages",
+        "method": "stream",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.lib.bedrock._beta_messages",
         "object": "AsyncMessages",
         "method": "stream",
         "span_name": "anthropic.chat",
@@ -110,6 +129,18 @@ WRAPPED_METHODS = [
         "method": "stream",
         "span_name": "anthropic.chat",
     },
+    {
+        "package": "anthropic.resources.messages",
+        "object": "Messages",
+        "method": "parse",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.resources.beta.messages.messages",
+        "object": "Messages",
+        "method": "parse",
+        "span_name": "anthropic.chat",
+    },
 ]
 
 WRAPPED_AMETHODS = [
@@ -132,12 +163,6 @@ WRAPPED_AMETHODS = [
         "method": "create",
         "span_name": "anthropic.chat",
     },
-    {
-        "package": "anthropic.resources.beta.messages.messages",
-        "object": "AsyncMessages",
-        "method": "stream",
-        "span_name": "anthropic.chat",
-    },
     # Beta API async methods (Bedrock SDK)
     {
         "package": "anthropic.lib.bedrock._beta_messages",
@@ -146,9 +171,15 @@ WRAPPED_AMETHODS = [
         "span_name": "anthropic.chat",
     },
     {
-        "package": "anthropic.lib.bedrock._beta_messages",
+        "package": "anthropic.resources.messages",
         "object": "AsyncMessages",
-        "method": "stream",
+        "method": "parse",
+        "span_name": "anthropic.chat",
+    },
+    {
+        "package": "anthropic.resources.beta.messages.messages",
+        "object": "AsyncMessages",
+        "method": "parse",
         "span_name": "anthropic.chat",
     },
 ]
@@ -158,21 +189,37 @@ def is_streaming_response(response):
     return isinstance(response, Stream) or isinstance(response, AsyncStream)
 
 
-def is_stream_manager(response):
-    """Check if response is a MessageStreamManager or AsyncMessageStreamManager"""
-    try:
-        from anthropic.lib.streaming._messages import (
-            MessageStreamManager,
-            AsyncMessageStreamManager,
-        )
+async def _parsed(response):
+    """The message in an async raw response that has been read, whose `parse()` can be a coroutine"""
+    if inspect.iscoroutinefunction(getattr(response, "parse", None)):
+        try:
+            return await response.parse()
+        except Exception as e:
+            logger.debug("Failed to parse a response, error: %s", e)
+    return response
 
-        return isinstance(response, (MessageStreamManager, AsyncMessageStreamManager))
-    except ImportError:
-        # Check by class name as fallback
-        return (
-            response.__class__.__name__ == "MessageStreamManager"
-            or response.__class__.__name__ == "AsyncMessageStreamManager"
-        )
+
+def is_unread(response, kwargs):
+    """Check if response is a raw one that the caller has yet to read, as by `parse()`"""
+    http_response = getattr(response, "http_response", None)
+    if http_response is None or not hasattr(response, "parse"):
+        return False
+    return bool(kwargs.get("stream")) or not http_response.is_closed
+
+
+def is_stream_manager(response):
+    """Check if response is what `messages.stream()` or `beta.messages.stream()` returns"""
+    return response.__class__.__name__ in (
+        "MessageStreamManager",
+        "BetaMessageStreamManager",
+    ) or is_async_stream_manager(response)
+
+
+def is_async_stream_manager(response):
+    return response.__class__.__name__ in (
+        "AsyncMessageStreamManager",
+        "BetaAsyncMessageStreamManager",
+    )
 
 
 @dont_throw
@@ -211,9 +258,11 @@ async def _aset_token_usage(
     usage = getattr(response, "usage", None) if response else None
 
     if usage:
-        prompt_tokens = getattr(usage, "input_tokens", 0)
-        cache_read_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cache_creation_tokens = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        totals = usage_totals(usage)
+        prompt_tokens = totals["input_tokens"]
+        cache_read_tokens = totals["cache_read_input_tokens"]
+        cache_creation_tokens = totals["cache_creation_input_tokens"]
+        set_compaction_attributes(span, totals)
     else:
         prompt_tokens = await acount_prompt_tokens_from_request(anthropic, request)
         cache_read_tokens = 0
@@ -231,7 +280,7 @@ async def _aset_token_usage(
         )
 
     if usage:
-        completion_tokens = getattr(usage, "output_tokens", 0)
+        completion_tokens = totals["output_tokens"]
     else:
         completion_tokens = 0
         if hasattr(anthropic, "count_tokens"):
@@ -283,11 +332,11 @@ async def _aset_token_usage(
     set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
 
     set_span_attribute(
-        span, SpanAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read_tokens
+        span, CACHE_READ_INPUT_TOKENS, cache_read_tokens
     )
     set_span_attribute(
         span,
-        SpanAttributes.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+        CACHE_CREATION_INPUT_TOKENS,
         cache_creation_tokens,
     )
 
@@ -325,9 +374,11 @@ def _set_token_usage(
     usage = getattr(response, "usage", None) if response else None
 
     if usage:
-        prompt_tokens = getattr(usage, "input_tokens", 0)
-        cache_read_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cache_creation_tokens = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        totals = usage_totals(usage)
+        prompt_tokens = totals["input_tokens"]
+        cache_read_tokens = totals["cache_read_input_tokens"]
+        cache_creation_tokens = totals["cache_creation_input_tokens"]
+        set_compaction_attributes(span, totals)
     else:
         prompt_tokens = count_prompt_tokens_from_request(anthropic, request)
         cache_read_tokens = 0
@@ -345,7 +396,7 @@ def _set_token_usage(
         )
 
     if usage:
-        completion_tokens = getattr(usage, "output_tokens", 0)
+        completion_tokens = totals["output_tokens"]
     else:
         completion_tokens = 0
         if hasattr(anthropic, "count_tokens"):
@@ -397,11 +448,11 @@ def _set_token_usage(
     set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
 
     set_span_attribute(
-        span, SpanAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read_tokens
+        span, CACHE_READ_INPUT_TOKENS, cache_read_tokens
     )
     set_span_attribute(
         span,
-        SpanAttributes.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+        CACHE_CREATION_INPUT_TOKENS,
         cache_creation_tokens,
     )
 
@@ -528,7 +579,9 @@ def _wrap(
     if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) or context_api.get_value(
         SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
     ):
-        return wrapped(*args, **kwargs)
+        with unrecorded_call():
+            response = wrapped(*args, **kwargs)
+        return UnrecordedStreamManager(response) if is_stream_manager(response) else response
 
     name = to_wrap.get("span_name")
     span = tracer.start_span(
@@ -544,7 +597,8 @@ def _wrap(
 
     start_time = time.time()
     try:
-        response = wrapped(*args, **kwargs)
+        with recorded_call(span):
+            response = wrapped(*args, **kwargs)
     except Exception as e:  # pylint: disable=broad-except
         end_time = time.time()
         attributes = error_metrics_attributes(e)
@@ -573,8 +627,12 @@ def _wrap(
             event_logger,
             kwargs,
         )
+    elif is_unread(response, kwargs):
+        # Reading it is up to the caller, so its output and tokens are not recorded.
+        if span.is_recording():
+            span.set_status(Status(StatusCode.OK))
     elif is_stream_manager(response):
-        if response.__class__.__name__ == "AsyncMessageStreamManager":
+        if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
                 response,
                 span,
@@ -652,7 +710,9 @@ async def _awrap(
     if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) or context_api.get_value(
         SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
     ):
-        return await wrapped(*args, **kwargs)
+        with unrecorded_call():
+            response = await wrapped(*args, **kwargs)
+        return response
 
     name = to_wrap.get("span_name")
     span = tracer.start_span(
@@ -667,7 +727,8 @@ async def _awrap(
 
     start_time = time.time()
     try:
-        response = await wrapped(*args, **kwargs)
+        with recorded_call(span):
+            response = await wrapped(*args, **kwargs)
     except Exception as e:  # pylint: disable=broad-except
         end_time = time.time()
         attributes = error_metrics_attributes(e)
@@ -694,8 +755,12 @@ async def _awrap(
             event_logger,
             kwargs,
         )
+    elif is_unread(response, kwargs):
+        # Reading it is up to the caller, so its output and tokens are not recorded.
+        if span.is_recording():
+            span.set_status(Status(StatusCode.OK))
     elif is_stream_manager(response):
-        if response.__class__.__name__ == "AsyncMessageStreamManager":
+        if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
                 response,
                 span,
@@ -726,7 +791,8 @@ async def _awrap(
             ashared_metrics_attributes,
         )
 
-        metric_attributes = await ashared_metrics_attributes(response)
+        message = await _parsed(response)
+        metric_attributes = await ashared_metrics_attributes(message)
 
         if duration_histogram:
             duration = time.time() - start_time
@@ -735,14 +801,14 @@ async def _awrap(
                 attributes=metric_attributes,
             )
 
-        await _ahandle_response(span, event_logger, response)
+        await _ahandle_response(span, event_logger, message)
 
         if span.is_recording():
             await _aset_token_usage(
                 span,
                 instance._client,
                 kwargs,
-                response,
+                message,
                 metric_attributes,
                 token_histogram,
                 choice_counter,

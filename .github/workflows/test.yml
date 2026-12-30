@@ -54,6 +54,25 @@ jobs:
         run: uv run pytest tests/ -v
         continue-on-error: true
 
+  anthropic-versions:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The last version without its own tracing, the last 1.x, and the newest.
+        anthropic: ['1.13.0', '1.17.0', '2.25.0']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh && echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Test Anthropic capture
+        working-directory: packages/moda
+        run: >
+          uv run --python 3.12 --all-groups --with anthropic==${{ matrix.anthropic }}
+          pytest tests/test_anthropic_native_spans.py -v
+
   lint:
     runs-on: ubuntu-latest
     steps:

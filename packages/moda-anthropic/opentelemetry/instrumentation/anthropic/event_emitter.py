@@ -124,6 +124,15 @@ def emit_response_events(event_logger: Optional[Logger], response):
             )
 
 
+def _streamed_tool_function(message: dict) -> dict:
+    function = {"name": message.get("name")}
+    try:
+        function["arguments"] = json.loads(message.get("input") or "{}")
+    except ValueError:
+        pass  # the stream stopped in the middle of the arguments
+    return function
+
+
 def emit_streaming_response_events(
     event_logger: Optional[Logger], complete_response: dict
 ):
@@ -133,10 +142,7 @@ def emit_streaming_response_events(
             tool_calls = [
                 ToolCall(
                     id=message.get("id"),
-                    function={
-                        "name": message.get("name"),
-                        "arguments": json.loads(message.get("input", '{}')),
-                    },
+                    function=_streamed_tool_function(message),
                     type="function",
                 )
             ]

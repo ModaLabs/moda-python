@@ -33,6 +33,7 @@ from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
+from traceloop.sdk.tracing.native_spans import NativeDuplicates
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
 from typing import Callable, Dict, List, Optional, Set, Union
@@ -129,22 +130,11 @@ class TracerWrapper(object):
             # Handle default processor case
             else:
                 obj.__spans_processor = get_default_span_processor(
-                    disable_batch=disable_batch, exporter=exporter
+                    disable_batch=disable_batch,
+                    exporter=exporter,
+                    on_start=obj._span_processor_on_start,
+                    before_end=span_postprocess_callback,
                 )
-
-                if span_postprocess_callback:
-                    # Create a wrapper that calls both the custom and original methods
-                    original_on_end = obj.__spans_processor.on_end
-
-                    def wrapped_on_end(span):
-                        # Call the custom on_end first
-                        span_postprocess_callback(span)
-                        # Then call the original to ensure normal processing
-                        original_on_end(span)
-
-                    obj.__spans_processor.on_end = wrapped_on_end
-
-                obj.__spans_processor.on_start = obj._span_processor_on_start
                 obj.__tracer_provider.add_span_processor(obj.__spans_processor)
 
             if propagator:
@@ -415,6 +405,8 @@ def get_default_span_processor(
     api_endpoint: Optional[str] = None,
     headers: Optional[Dict[str, str]] = None,
     exporter: Optional[SpanExporter] = None,
+    on_start: Callable[[Span, Optional[Context]], None] = default_span_processor_on_start,
+    before_end: Optional[Callable[[ReadableSpan], None]] = None,
 ) -> SpanProcessor:
     """
     Creates and returns the default Traceloop span processor.
@@ -424,6 +416,8 @@ def get_default_span_processor(
         api_endpoint: The endpoint URL for the exporter (uses TracerWrapper.endpoint if None)
         headers: Headers for the exporter (uses TracerWrapper.headers if None)
         exporter: Custom exporter to use (creates default if None)
+        on_start: Called with each span that starts
+        before_end: Called with each span Moda exports, before it is exported
 
     Returns:
         SpanProcessor: The default Traceloop span processor
@@ -439,7 +433,16 @@ def get_default_span_processor(
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
-    processor.on_start = default_span_processor_on_start
+    export = processor.on_end
+
+    def on_end(span: ReadableSpan) -> None:
+        if before_end:
+            before_end(span)
+        export(span)
+
+    native_duplicates = NativeDuplicates()
+    processor.on_start = native_duplicates.watch(on_start)
+    processor.on_end = native_duplicates.skip(on_end)
     return processor
 
 

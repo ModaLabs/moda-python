@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from typing import Optional
@@ -7,16 +8,27 @@ from opentelemetry.instrumentation.anthropic.config import Config
 from opentelemetry.instrumentation.anthropic.event_emitter import (
     emit_streaming_response_events,
 )
+from opentelemetry.instrumentation.anthropic.recorded_call import (
+    end_with_error,
+    recorded_call,
+    unrecorded_call,
+)
 from opentelemetry.instrumentation.anthropic.span_utils import (
     set_streaming_response_attributes,
 )
 from opentelemetry.instrumentation.anthropic.utils import (
+    CACHE_CREATION_INPUT_TOKENS,
+    CACHE_READ_INPUT_TOKENS,
+    content_override,
     count_prompt_tokens_from_request,
     dont_throw,
     error_metrics_attributes,
+    set_compaction_attributes,
     set_span_attribute,
     shared_metrics_attributes,
     should_emit_events,
+    usage_totals,
+    with_content_override,
 )
 from opentelemetry.metrics import Counter, Histogram
 from opentelemetry.semconv._incubating.attributes import (
@@ -57,16 +69,11 @@ def _process_response_item(item, complete_response):
         for event in complete_response.get("events", []):
             event["finish_reason"] = item.delta.stop_reason
         if item.usage:
-            if "usage" in complete_response:
-                item_output_tokens = dict(item.usage).get("output_tokens", 0)
-                existing_output_tokens = complete_response["usage"].get(
-                    "output_tokens", 0
-                )
-                complete_response["usage"]["output_tokens"] = (
-                    item_output_tokens + existing_output_tokens
-                )
-            else:
-                complete_response["usage"] = dict(item.usage)
+            # Totals so far, which replace those in message_start. One that is left out has not changed.
+            totals = {name: value for name, value in dict(item.usage).items() if value is not None}
+            complete_response["usage"] = {**complete_response.get("usage", {}), **totals}
+    elif item.type == "message_stop":
+        complete_response["finished"] = True
 
 
 def _set_token_usage(
@@ -78,12 +85,9 @@ def _set_token_usage(
     token_histogram: Histogram = None,
     choice_counter: Counter = None,
 ):
-    cache_read_tokens = (
-        complete_response.get("usage", {}).get("cache_read_input_tokens", 0) or 0
-    )
-    cache_creation_tokens = (
-        complete_response.get("usage", {}).get("cache_creation_input_tokens", 0) or 0
-    )
+    totals = usage_totals(complete_response.get("usage", {}))
+    cache_read_tokens = totals["cache_read_input_tokens"]
+    cache_creation_tokens = totals["cache_creation_input_tokens"]
 
     input_tokens = prompt_tokens + cache_read_tokens + cache_creation_tokens
     total_tokens = input_tokens + completion_tokens
@@ -93,6 +97,9 @@ def _set_token_usage(
         span, GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, completion_tokens
     )
     set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
+    set_span_attribute(span, CACHE_READ_INPUT_TOKENS, cache_read_tokens)
+    set_span_attribute(span, CACHE_CREATION_INPUT_TOKENS, cache_creation_tokens)
+    set_compaction_attributes(span, totals)
 
     set_span_attribute(
         span, GenAIAttributes.GEN_AI_RESPONSE_MODEL, complete_response.get("model")
@@ -138,7 +145,94 @@ def _handle_streaming_response(span, event_logger, complete_response):
         set_streaming_response_attributes(span, complete_response.get("events"))
 
 
-class AnthropicStream(ObjectProxy):
+class _RecordedStream(ObjectProxy):
+    """Ends the span of a streamed call once, however the caller stops reading"""
+
+    def _complete_instrumentation(self, error=None, exhausted=False):
+        """Ends the span with what was read from the stream. Never raises."""
+        if self._instrumentation_completed:
+            return
+        self._instrumentation_completed = True
+        with with_content_override(self._content_override):
+            self._end_span(error, exhausted)
+
+    def _end_span(self, error, exhausted):
+        try:
+            self._record_response()
+        except Exception as e:
+            logger.debug("Failed to record a streamed response, error: %s", e)
+
+        if error is not None:
+            if self._exception_counter:
+                self._exception_counter.add(1, attributes=error_metrics_attributes(error))
+            end_with_error(self._span, error)
+        elif self._span.is_recording():
+            # The connection can close early, which the SDK does not raise. Text completions have no last event.
+            cut_off = exhausted and "messages" in self._kwargs and not self._complete_response.get("finished")
+            self._span.set_status(
+                Status(StatusCode.ERROR, "The stream ended before message_stop") if cut_off else Status(StatusCode.OK)
+            )
+            self._span.end()
+
+    def _record_response(self):
+        metric_attributes = shared_metrics_attributes(self._complete_response)
+        set_span_attribute(self._span, GenAIAttributes.GEN_AI_RESPONSE_ID, self._complete_response.get("id"))
+
+        if self._duration_histogram:
+            duration = time.time() - self._start_time
+            self._duration_histogram.record(
+                duration,
+                attributes=metric_attributes,
+            )
+
+        # What the API reported is always recorded. Only counting tokens here is optional.
+        if self._complete_response.get("usage") or Config.enrich_token_usage:
+            try:
+                if usage := self._complete_response.get("usage"):
+                    prompt_tokens = usage_totals(usage)["input_tokens"]
+                else:
+                    prompt_tokens = count_prompt_tokens_from_request(self._instance, self._kwargs)
+
+                if usage := self._complete_response.get("usage"):
+                    completion_tokens = usage_totals(usage)["output_tokens"]
+                else:
+                    completion_content = ""
+                    if self._complete_response.get("events"):
+                        model_name = self._complete_response.get("model") or None
+                        for event in self._complete_response.get("events"):
+                            if event.get("text"):
+                                completion_content += event.get("text")
+
+                        if model_name and hasattr(self._instance, "count_tokens"):
+                            completion_tokens = self._instance.count_tokens(completion_content)
+
+                _set_token_usage(
+                    self._span,
+                    self._complete_response,
+                    prompt_tokens,
+                    completion_tokens,
+                    metric_attributes,
+                    self._token_histogram,
+                    self._choice_counter,
+                )
+            except Exception as e:
+                logger.warning("Failed to set token usage, error: %s", str(e))
+
+        _handle_streaming_response(self._span, self._event_logger, self._complete_response)
+
+    def _left(self, error):
+        """The caller leaves the stream's `with` block, maybe before the last event"""
+        # An error of the caller's own code says nothing about the model call.
+        self._complete_instrumentation(error if isinstance(error, asyncio.CancelledError) else None)
+
+    def __del__(self):
+        try:
+            self._complete_instrumentation()
+        except Exception:
+            pass  # not fully constructed
+
+
+class AnthropicStream(_RecordedStream):
     """Wrapper for Anthropic streaming responses that handles instrumentation while preserving helper methods"""
 
     def __init__(
@@ -167,12 +261,18 @@ class AnthropicStream(ObjectProxy):
         self._kwargs = kwargs
 
         self._complete_response = {"events": [], "model": "", "usage": {}, "id": ""}
+        self._content_override = content_override()
         self._instrumentation_completed = False
 
     def __getattr__(self, name):
         """Override helper methods to ensure they go through our instrumented iteration"""
-        if name == 'get_final_message':
+        if name in ('get_final_message', 'get_final_text') and not hasattr(self.__wrapped__, name):
+            # A raw stream has neither. Fail before anything is read from it.
+            return super().__getattr__(name)
+        elif name == 'get_final_message':
             return self._instrumented_get_final_message
+        elif name == 'get_final_text':
+            return self._instrumented_get_final_text
         elif name == 'text_stream':
             return self._instrumented_text_stream
         elif name == 'until_done':
@@ -186,6 +286,12 @@ class AnthropicStream(ObjectProxy):
             pass
         original_get_final_message = getattr(self.__wrapped__, 'get_final_message')
         return original_get_final_message()
+
+    def _instrumented_get_final_text(self):
+        """Instrumented version of get_final_text that goes through our proxy"""
+        for _ in self:
+            pass
+        return self.__wrapped__.get_final_text()
 
     @property
     def _instrumented_text_stream(self):
@@ -204,6 +310,18 @@ class AnthropicStream(ObjectProxy):
         for _ in self:
             pass
 
+    def __enter__(self):
+        self.__wrapped__.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._left(exc_val)
+        return self.__wrapped__.__exit__(exc_type, exc_val, exc_tb)
+
+    def close(self):
+        self._complete_instrumentation()
+        return self.__wrapped__.close()
+
     def __iter__(self):
         return self
 
@@ -212,88 +330,16 @@ class AnthropicStream(ObjectProxy):
             item = self.__wrapped__.__next__()
         except StopIteration:
             # Stream is complete - handle instrumentation
-            if not self._instrumentation_completed:
-                self._complete_instrumentation()
+            self._complete_instrumentation(exhausted=True)
             raise
-        except Exception as e:
-            attributes = error_metrics_attributes(e)
-            if self._exception_counter:
-                self._exception_counter.add(1, attributes=attributes)
-            raise e
+        except BaseException as e:  # a cancelled read is a failed one too
+            self._complete_instrumentation(error=e)
+            raise
         _process_response_item(item, self._complete_response)
         return item
 
-    def _handle_completion(self):
-        """Handle completion logic"""
-        metric_attributes = shared_metrics_attributes(self._complete_response)
-        set_span_attribute(self._span, GenAIAttributes.GEN_AI_RESPONSE_ID, self._complete_response.get("id"))
-        if self._duration_histogram:
-            duration = time.time() - self._start_time
-            self._duration_histogram.record(
-                duration,
-                attributes=metric_attributes,
-            )
 
-            # This mirrors the logic from build_from_streaming_response
-            metric_attributes = shared_metrics_attributes(self._complete_response)
-            set_span_attribute(self._span, GenAIAttributes.GEN_AI_RESPONSE_ID, self._complete_response.get("id"))
-
-            if self._duration_histogram:
-                duration = time.time() - self._start_time
-                self._duration_histogram.record(
-                    duration,
-                    attributes=metric_attributes,
-                )
-
-            # Calculate token usage
-            if Config.enrich_token_usage:
-                try:
-                    if usage := self._complete_response.get("usage"):
-                        prompt_tokens = usage.get("input_tokens", 0) or 0
-                    else:
-                        prompt_tokens = count_prompt_tokens_from_request(self._instance, self._kwargs)
-
-                    if usage := self._complete_response.get("usage"):
-                        completion_tokens = usage.get("output_tokens", 0) or 0
-                    else:
-                        completion_content = ""
-                        if self._complete_response.get("events"):
-                            model_name = self._complete_response.get("model") or None
-                            for event in self._complete_response.get("events"):
-                                if event.get("text"):
-                                    completion_content += event.get("text")
-
-                            if model_name and hasattr(self._instance, "count_tokens"):
-                                completion_tokens = self._instance.count_tokens(completion_content)
-
-                    _set_token_usage(
-                        self._span,
-                        self._complete_response,
-                        prompt_tokens,
-                        completion_tokens,
-                        metric_attributes,
-                        self._token_histogram,
-                        self._choice_counter,
-                    )
-                except Exception as e:
-                    logger.warning("Failed to set token usage, error: %s", e)
-
-            _handle_streaming_response(self._span, self._event_logger, self._complete_response)
-
-            if self._span.is_recording():
-                self._span.set_status(Status(StatusCode.OK))
-                self._span.end()
-
-            self._instrumentation_completed = True
-
-    def _complete_instrumentation(self):
-        """Complete the instrumentation when stream is fully consumed"""
-        if self._instrumentation_completed:
-            return
-        self._handle_completion()
-
-
-class AnthropicAsyncStream(ObjectProxy):
+class AnthropicAsyncStream(_RecordedStream):
     """Wrapper for Anthropic async streaming responses that handles instrumentation while preserving helper methods"""
 
     def __init__(
@@ -322,12 +368,18 @@ class AnthropicAsyncStream(ObjectProxy):
         self._kwargs = kwargs
 
         self._complete_response = {"events": [], "model": "", "usage": {}, "id": ""}
+        self._content_override = content_override()
         self._instrumentation_completed = False
 
     def __getattr__(self, name):
         """Override helper methods to ensure they go through our instrumented iteration"""
-        if name == 'get_final_message':
+        if name in ('get_final_message', 'get_final_text') and not hasattr(self.__wrapped__, name):
+            # A raw stream has neither. Fail before anything is read from it.
+            return super().__getattr__(name)
+        elif name == 'get_final_message':
             return self._instrumented_get_final_message
+        elif name == 'get_final_text':
+            return self._instrumented_get_final_text
         elif name == 'text_stream':
             return self._instrumented_text_stream
         elif name == 'until_done':
@@ -344,6 +396,12 @@ class AnthropicAsyncStream(ObjectProxy):
         # We need to access the original method directly
         original_get_final_message = getattr(self.__wrapped__, 'get_final_message')
         return await original_get_final_message()
+
+    async def _instrumented_get_final_text(self):
+        """Instrumented version of get_final_text that goes through our proxy"""
+        async for _ in self:
+            pass
+        return await self.__wrapped__.get_final_text()
 
     @property
     def _instrumented_text_stream(self):
@@ -362,6 +420,18 @@ class AnthropicAsyncStream(ObjectProxy):
         async for _ in self:
             pass
 
+    async def __aenter__(self):
+        await self.__wrapped__.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self._left(exc_val)
+        return await self.__wrapped__.__aexit__(exc_type, exc_val, exc_tb)
+
+    async def close(self):
+        self._complete_instrumentation()
+        return await self.__wrapped__.close()
+
     def __aiter__(self):
         return self
 
@@ -370,81 +440,31 @@ class AnthropicAsyncStream(ObjectProxy):
             item = await self.__wrapped__.__anext__()
         except StopAsyncIteration:
             # Stream is complete - handle instrumentation
-            if not self._instrumentation_completed:
-                self._complete_instrumentation()
+            self._complete_instrumentation(exhausted=True)
             raise
-        except Exception as e:
-            # Handle errors during streaming
-            if not self._instrumentation_completed:
-                attributes = error_metrics_attributes(e)
-                if self._exception_counter:
-                    self._exception_counter.add(1, attributes=attributes)
-                if self._span and self._span.is_recording():
-                    self._span.set_status(Status(StatusCode.ERROR, str(e)))
-                self._span.end()
-                self._instrumentation_completed = True
+        except BaseException as e:  # a cancelled read is a failed one too
+            self._complete_instrumentation(error=e)
             raise
-        else:
-            # Process the item for instrumentation
-            _process_response_item(item, self._complete_response)
-            return item
+        _process_response_item(item, self._complete_response)
+        return item
 
-    def _complete_instrumentation(self):
-        """Complete the instrumentation when stream is fully consumed"""
-        if self._instrumentation_completed:
-            return
 
-        # This mirrors the logic from abuild_from_streaming_response
-        metric_attributes = shared_metrics_attributes(self._complete_response)
-        set_span_attribute(self._span, GenAIAttributes.GEN_AI_RESPONSE_ID, self._complete_response.get("id"))
+class UnrecordedStreamManager(ObjectProxy):
+    """What `messages.stream()` returns when Moda is told not to record it: it sends the request when entered"""
 
-        if self._duration_histogram:
-            duration = time.time() - self._start_time
-            self._duration_histogram.record(
-                duration,
-                attributes=metric_attributes,
-            )
+    def __enter__(self):
+        with unrecorded_call():
+            return self.__wrapped__.__enter__()
 
-        # Calculate token usage
-        if Config.enrich_token_usage:
-            try:
-                if usage := self._complete_response.get("usage"):
-                    prompt_tokens = usage.get("input_tokens", 0)
-                else:
-                    prompt_tokens = count_prompt_tokens_from_request(self._instance, self._kwargs)
+    async def __aenter__(self):
+        with unrecorded_call():
+            return await self.__wrapped__.__aenter__()
 
-                if usage := self._complete_response.get("usage"):
-                    completion_tokens = usage.get("output_tokens", 0)
-                else:
-                    completion_content = ""
-                    if self._complete_response.get("events"):
-                        model_name = self._complete_response.get("model") or None
-                        for event in self._complete_response.get("events"):
-                            if event.get("text"):
-                                completion_content += event.get("text")
+    def __exit__(self, *exc_info):
+        return self.__wrapped__.__exit__(*exc_info)
 
-                        if model_name and hasattr(self._instance, "count_tokens"):
-                            completion_tokens = self._instance.count_tokens(completion_content)
-
-                _set_token_usage(
-                    self._span,
-                    self._complete_response,
-                    prompt_tokens,
-                    completion_tokens,
-                    metric_attributes,
-                    self._token_histogram,
-                    self._choice_counter,
-                )
-            except Exception as e:
-                logger.warning("Failed to set token usage, error: %s", str(e))
-
-        _handle_streaming_response(self._span, self._event_logger, self._complete_response)
-
-        if self._span.is_recording():
-            self._span.set_status(Status(StatusCode.OK))
-            self._span.end()
-
-        self._instrumentation_completed = True
+    async def __aexit__(self, *exc_info):
+        return await self.__wrapped__.__aexit__(*exc_info)
 
 
 class WrappedMessageStreamManager:
@@ -473,12 +493,15 @@ class WrappedMessageStreamManager:
         self._exception_counter = exception_counter
         self._event_logger = event_logger
         self._kwargs = kwargs
+        self._content_override = content_override()
+        self._stream = None
 
     def __enter__(self):
         # Call the original stream manager's __enter__ to get the actual stream
-        stream = self._stream_manager.__enter__()
+        with with_content_override(self._content_override), recorded_call(self._span):
+            stream = self._stream_manager.__enter__()
         # Return the proxy that preserves helper methods
-        return AnthropicStream(
+        self._stream = AnthropicStream(
             self._span,
             stream,
             self._instance,
@@ -490,8 +513,12 @@ class WrappedMessageStreamManager:
             self._event_logger,
             self._kwargs,
         )
+        self._stream._content_override = self._content_override
+        return self._stream
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._stream is not None:
+            self._stream._left(exc_val)
         return self._stream_manager.__exit__(exc_type, exc_val, exc_tb)
 
     def __getattr__(self, name):
@@ -530,12 +557,15 @@ class WrappedAsyncMessageStreamManager:
         self._exception_counter = exception_counter
         self._event_logger = event_logger
         self._kwargs = kwargs
+        self._content_override = content_override()
+        self._stream = None
 
     async def __aenter__(self):
         # Call the original stream manager's __aenter__ to get the actual stream
-        stream = await self._stream_manager.__aenter__()
+        with with_content_override(self._content_override), recorded_call(self._span):
+            stream = await self._stream_manager.__aenter__()
         # Return the proxy that preserves helper methods
-        return AnthropicAsyncStream(
+        self._stream = AnthropicAsyncStream(
             self._span,
             stream,
             self._instance,
@@ -547,8 +577,12 @@ class WrappedAsyncMessageStreamManager:
             self._event_logger,
             self._kwargs,
         )
+        self._stream._content_override = self._content_override
+        return self._stream
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._stream is not None:
+            self._stream._left(exc_val)
         return await self._stream_manager.__aexit__(exc_type, exc_val, exc_tb)
 
     def __getattr__(self, name):

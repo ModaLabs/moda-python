@@ -781,10 +781,10 @@ def test_anthropic_prompt_caching_stream_legacy(
     assert cache_read_span.attributes["gen_ai.completion.0.role"] == "assistant"
 
     assert cache_creation_span.attributes["gen_ai.usage.input_tokens"] == 1169
-    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 202
+    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 201
 
     assert cache_read_span.attributes["gen_ai.usage.input_tokens"] == 1169
-    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 222
+    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 221
 
     # verify metrics
     metrics_data = reader.get_metrics_data()
@@ -853,10 +853,10 @@ def test_anthropic_prompt_caching_stream_with_events_with_content(
     cache_read_span = spans[1]
 
     assert cache_creation_span.attributes["gen_ai.usage.input_tokens"] == 1169
-    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 202
+    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 201
 
     assert cache_read_span.attributes["gen_ai.usage.input_tokens"] == 1169
-    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 222
+    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 221
 
     # verify metrics
     metrics_data = reader.get_metrics_data()
@@ -1030,10 +1030,10 @@ def test_anthropic_prompt_caching_stream_with_events_with_no_content(
     cache_read_span = spans[1]
 
     assert cache_creation_span.attributes["gen_ai.usage.input_tokens"] == 1169
-    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 202
+    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 201
 
     assert cache_read_span.attributes["gen_ai.usage.input_tokens"] == 1169
-    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 222
+    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 221
 
     # verify metrics
     metrics_data = reader.get_metrics_data()
@@ -1143,10 +1143,10 @@ async def test_anthropic_prompt_caching_async_stream_legacy(
     assert text == cache_read_span.attributes["gen_ai.prompt.1.content"]
 
     assert cache_creation_span.attributes["gen_ai.usage.input_tokens"] == 1171
-    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 290
+    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 289
 
     assert cache_read_span.attributes["gen_ai.usage.input_tokens"] == 1171
-    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 257
+    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 256
 
     # verify metrics
     metrics_data = reader.get_metrics_data()
@@ -1216,10 +1216,10 @@ async def test_anthropic_prompt_caching_async_stream_with_events_with_content(
     cache_read_span = spans[1]
 
     assert cache_creation_span.attributes["gen_ai.usage.input_tokens"] == 1171
-    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 290
+    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 289
 
     assert cache_read_span.attributes["gen_ai.usage.input_tokens"] == 1171
-    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 257
+    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 256
 
     # verify metrics
     metrics_data = reader.get_metrics_data()
@@ -1404,10 +1404,10 @@ async def test_anthropic_prompt_caching_async_stream_with_events_with_no_content
     cache_read_span = spans[1]
 
     assert cache_creation_span.attributes["gen_ai.usage.input_tokens"] == 1171
-    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 290
+    assert cache_creation_span.attributes["gen_ai.usage.output_tokens"] == 289
 
     assert cache_read_span.attributes["gen_ai.usage.input_tokens"] == 1171
-    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 257
+    assert cache_read_span.attributes["gen_ai.usage.output_tokens"] == 256
 
     # verify metrics
     metrics_data = reader.get_metrics_data()
