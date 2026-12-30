@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- **A batch of calls that is too large for one request is no longer lost.** Moda
+  refuses a request over 5 MB, and every call in it was lost. Moda now sends such
+  a batch in several requests. A single call over 5 MB still can't be sent: a
+  warning names its span and size, and the other calls in the batch arrive.
+  This applies to the default HTTP exporter, not to a gRPC endpoint or to your
+  own `exporter` or `processor`.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.
