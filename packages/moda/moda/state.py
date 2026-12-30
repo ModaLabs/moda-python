@@ -293,7 +293,12 @@ def _iso_time(at: Any) -> str:
     raise StateWriteError("Moda state write has an invalid `at`; dropped")
 
 
-def _fill_ids(ids: Dict[str, Any], shared: bool) -> None:
+def _first(*found: Any) -> Any:
+    """The first that is set. Ingest takes an empty ID for none; 0 and False are IDs that cannot be sent."""
+    return next((given for given in found if given is not None and given != ""), None)
+
+
+def _fill_ids(write: Dict[str, Any]) -> None:
     """Give a write the trace, user and conversation it was made in, where it names none.
 
     A write without a user is stored as state that all users share. So a user ID
@@ -301,17 +306,26 @@ def _fill_ids(ids: Dict[str, Any], shared: bool) -> None:
     """
     span = trace.get_current_span()
     context = span.get_span_context()
-    if ids["traceId"] is None and context.is_valid:
-        ids["traceId"] = trace.format_trace_id(context.trace_id)
     # The attributes of a span that has ended can still be read. A span that is not recorded has none.
     attributes = getattr(span, "attributes", None) or {}
-    if not shared:
-        ids["userId"] = ids["userId"] or attributes.get("moda.user_id") or get_user_id()
-    if not ids["conversationId"]:
-        # Only a link, so a bad one is left out. Ingest counts as JavaScript does, in UTF-16 units.
-        found = attributes.get("moda.conversation_id") or get_conversation_id()
-        usable = isinstance(found, str) and len(found.encode("utf-16-le", "surrogatepass")) <= 2 * _MAX_ID_LENGTH
-        ids["conversationId"] = found if usable else None
+    user = _first(attributes.get("moda.user_id"), get_user_id())
+    conversation = _first(attributes.get("moda.conversation_id"), get_conversation_id())
+    # Only a link, so a bad one is left out. Ingest counts as JavaScript does, in UTF-16 units.
+    if not isinstance(conversation, str) or len(conversation.encode("utf-16-le", "surrogatepass")) > 2 * _MAX_ID_LENGTH:
+        conversation = None
+    if context.is_valid:
+        named, current = write.get("trace_id"), trace.format_trace_id(context.trace_id)
+        if named is None:
+            write["trace_id"] = current
+        elif named != context.trace_id and str(named).lower() != current:
+            # Made in another turn, which can be another user's.
+            conversation = None
+            if not write.get("shared") and _first(write.get("user_id")) is None and user is not None:
+                message = "Moda state write names another trace, but no user: pass user_id or shared=True; dropped"
+                raise StateWriteError(message)
+    if not write.get("shared"):
+        write["user_id"] = _first(write.get("user_id"), user)
+    write["conversation_id"] = _first(write.get("conversation_id"), conversation)
 
 
 def _wire_write(write: Mapping[str, Any], drop_keys: Optional[Pattern[str]], max_value_bytes: int) -> Dict[str, Any]:
@@ -339,9 +353,8 @@ def _wire_write(write: Mapping[str, Any], drop_keys: Optional[Pattern[str]], max
     shared = write.get("shared")
     if shared is not None and not isinstance(shared, bool):
         raise StateWriteError("Moda state write has a `shared` that is not True or False; dropped")
-    if shared and ids["userId"]:
+    if shared and _first(ids["userId"]) is not None:
         raise StateWriteError("Moda state write is `shared` but names a user; dropped")
-    _fill_ids(ids, bool(shared))
     for name, given in ids.items():
         if given is not None and not isinstance(given, str):
             raise StateWriteError(f"Moda state write has a {name} that is not text; dropped")
@@ -386,7 +399,13 @@ def _use_init_settings(
     # a request carries the last.
     found = [value for name, value in (headers or {}).items() if name.lower() == "authorization"]
     authorization = found[-1] if found else None
-    _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled, authorization=authorization)
+    # Read from the environment now, as moda.init does: the key must never go to an endpoint that is set later.
+    _init_settings.update(
+        api_key=api_key or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY"),
+        endpoint=os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL") or endpoint or DEFAULT_ENDPOINT,
+        enabled=enabled,
+        authorization=authorization,
+    )
 
 
 def _state_writes_url(endpoint: str) -> str:
@@ -486,13 +505,13 @@ class StateWriter:
         self._authorization = ""
         # A writer with no key of its own is off whenever moda.init is.
         self._follows_init = not api_key
-        # What the writer is given wins. The rest is as moda.init resolves it: MODA_BASE_URL wins over its endpoint.
+        # What the writer is given wins, then what moda.init uses, then the environment.
         key = api_key or _init_settings.get("api_key") or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY")
         target = (
             endpoint
+            or _init_settings.get("endpoint")
             or os.getenv("MODA_BASE_URL")
             or os.getenv("TRACELOOP_BASE_URL")
-            or _init_settings.get("endpoint")
             or DEFAULT_ENDPOINT
         )
         if self._is_off():
@@ -536,6 +555,7 @@ class StateWriter:
     def _record(self, write: Dict[str, Any]) -> None:
         if self._stores is not None and write.get("store") not in self._stores:
             return
+        _fill_ids(write)
         if self._redact is not None:
             # The hook gets a copy, so it can change the write without changing the app's own data.
             try:
@@ -547,7 +567,11 @@ class StateWriter:
                 return
             if not isinstance(redacted, Mapping):
                 raise StateWriteError("Moda state write redact hook did not return a write; dropped")
-            write = dict(redacted)
+            had_user, write = _first(write.get("user_id")) is not None, dict(redacted)
+            if had_user and _first(write.get("user_id")) is None and not write.get("shared"):
+                raise StateWriteError("Moda state write lost its user in the redact hook: set shared=True; dropped")
+            if self._stores is not None and write.get("store") not in self._stores:
+                return
         self._enqueue(_wire_write(write, self._drop_keys, self._max_value_bytes))
 
     def _enqueue(self, wire: Dict[str, Any]) -> None:

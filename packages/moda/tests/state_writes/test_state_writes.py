@@ -616,6 +616,59 @@ def test_ids_on_the_write_come_first(ingest, make_writer, in_span):
     assert [ingest.writes[0][name] for name in ("userId", "conversationId", "traceId")] == ["own"] * 3
 
 
+def test_a_write_of_another_turn_does_not_take_the_current_user(ingest, make_writer, errors, in_span):
+    writer = make_writer()
+    other = {**ROW, "value": 1, "trace_id": "ab" * 16}
+    with in_span(SPAN):
+        writer.record_state_write(other)
+        writer.record_state_write(other, user_id="u1")
+        writer.record_state_write(other, shared=True)
+    with in_span():
+        writer.record_state_write(other)
+        moda.user_id = "ambient user"
+        writer.record_state_write(other)
+    writer.record_state_write(other)
+    assert writer.flush(10)
+    assert errors == ["Moda state write names another trace, but no user: pass user_id or shared=True; dropped"] * 2
+    # Without a current trace, `moda.user_id` is not another turn's.
+    assert [write.get("userId") for write in ingest.writes] == ["u1", None, None, "ambient user"]
+    assert not any("conversationId" in write for write in ingest.writes)
+
+
+@pytest.mark.parametrize("spell", [int, str, str.upper])
+def test_a_write_may_name_the_current_trace(ingest, make_writer, in_span, spell):
+    writer = make_writer()
+    with in_span(SPAN) as span:
+        trace_id = span.get_span_context().trace_id
+        named = trace_id if spell is int else spell(trace.format_trace_id(trace_id))
+        writer.record_state_write(**ROW, value=1, trace_id=named)
+    assert writer.flush(10)
+    assert ingest.writes[0]["userId"] == "span user"
+
+
+def test_the_redact_hook_sees_the_ids_that_moda_fills_in(ingest, make_writer, errors, in_span):
+    def redact(write):
+        assert write["user_id"] == "span user" and write["conversation_id"] == "span conversation"
+        user = {"hash": "hashed", "remove": None, "share": None}[write["key"]]
+        return {**write, "user_id": user, "conversation_id": None, "shared": write["key"] == "share"}
+
+    writer = make_writer(redact=redact)
+    with in_span(SPAN):
+        for key in ("hash", "remove", "share"):
+            writer.record_state_write(store="memories", op="upsert", key=key, value=1)
+    assert writer.flush(10)
+    assert [(write["key"], write.get("userId")) for write in ingest.writes] == [("hash", "hashed"), ("share", None)]
+    assert not any("conversationId" in write for write in ingest.writes)
+    assert errors == ["Moda state write lost its user in the redact hook: set shared=True; dropped"]
+
+
+def test_a_store_that_the_hook_sets_must_be_allowed_too(ingest, make_writer):
+    writer = make_writer(stores=["memories"], redact=lambda write: {**write, "store": "excluded"})
+    writer.record_state_write(**ROW, value=1)
+    assert writer.flush(10)
+    assert not ingest.requests
+
+
 def test_a_shared_write_takes_no_user_and_keeps_the_rest(ingest, make_writer, in_span):
     moda.user_id = "ambient user"
     writer = make_writer()
@@ -636,6 +689,8 @@ def test_a_shared_write_takes_no_user_and_keeps_the_rest(ingest, make_writer, in
         ({"shared": True, "user_id": "u1"}, "Moda state write is `shared` but names a user; dropped"),
         ({"shared": "no"}, "Moda state write has a `shared` that is not True or False; dropped"),
         ({"user_id": 42}, "Moda state write has a userId that is not text; dropped"),
+        ({"user_id": 0}, "Moda state write has a userId that is not text; dropped"),
+        ({"user_id": False}, "Moda state write has a userId that is not text; dropped"),
     ],
 )
 def test_a_write_with_an_unclear_owner_is_dropped(ingest, make_writer, errors, ids, error):
@@ -645,11 +700,12 @@ def test_a_write_with_an_unclear_owner_is_dropped(ingest, make_writer, errors, i
     assert errors == [error] and not ingest.requests
 
 
+@pytest.mark.parametrize("user", [42, 0])
 @pytest.mark.parametrize("on_span", [True, False])
-def test_a_user_that_cannot_be_sent_never_makes_a_write_shared(ingest, make_writer, errors, in_span, on_span):
+def test_a_user_that_cannot_be_sent_never_makes_a_write_shared(ingest, make_writer, errors, in_span, on_span, user):
     writer = make_writer()
-    moda.user_id = None if on_span else 42
-    with in_span({"moda.user_id": 42} if on_span else {}):
+    moda.user_id = "ambient user" if on_span else user
+    with in_span({"moda.user_id": user} if on_span else {}):
         writer.record_state_write(**ROW, value=1)
         writer.record_state_write(**ROW, value=1, shared=True)
     assert writer.flush(10)
@@ -719,8 +775,15 @@ def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
     assert resolved() == ("init-key", "https://proxy.example/moda/v1/state-writes")
     assert resolved(api_key=" own ", endpoint="https://own.example") == ("own", "https://own.example/v1/state-writes")
     monkeypatch.setenv("MODA_BASE_URL", "https://env.example/")
+    monkeypatch.setenv("MODA_API_KEY", "later-key")
+    # Traces still go where they went at init, so the key does too.
+    assert resolved() == ("init-key", "https://proxy.example/moda/v1/state-writes")
+    state._use_init_settings(None, "https://proxy.example", True)
+    assert resolved() == ("later-key", "https://env.example/v1/state-writes")
+    state._use_init_settings("init-key", None, True)
     assert resolved() == ("init-key", "https://env.example/v1/state-writes")
     monkeypatch.setenv("MODA_BASE_URL", "grpcs://trace.example")
+    state._use_init_settings("init-key", None, True)
     assert resolved(endpoint="https://own.example") == ("init-key", "https://own.example/v1/state-writes")
     monkeypatch.delenv("MODA_BASE_URL")
     state._use_init_settings("init-key", None, False)

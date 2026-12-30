@@ -283,7 +283,7 @@ they are refused with a 404, which is logged.
 | `shared` | `True` for state that all your users share. |
 | `conversation_id`, `trace_id` | Links to the turn. They default to the current ones. |
 | `at` | When the write landed: a `datetime`, ISO 8601 text or a Unix time. Defaults to now. |
-| `write_id` | Identifies the write; generated. To report a write again, use the same `write_id` and `at`, and it is stored once. |
+| `write_id` | Identifies the write; generated. To report a write again, use the same `write_id`, `at` and `user_id` or `shared=True`, and it is stored once. |
 
 - **It returns at once and never raises**, from any thread or asyncio task. A
   background thread sends writes in batches and tries each batch three times.
@@ -293,6 +293,9 @@ they are refused with a 404, which is logged.
   your users share the row. For state that they do share, pass `shared=True`,
   which ignores the span and `moda.user_id`. A write with both `shared=True` and
   a `user_id` is dropped and reported, and so is one whose user ID is not text.
+  - To report a write of another turn, pass its `trace_id` and also `user_id` or
+    `shared=True`. The current user may not be the right one, so without them
+    the write is dropped and reported.
   - Set the user before you report the write. One that you add to the span
     afterwards does not count.
   - `moda.user_id` does not reach threads that you start yourself, and a span
@@ -309,7 +312,8 @@ they are refused with a 404, which is logged.
   `moda.state.flush_state_writes_async()` waits only for state writes, not for
   spans. A normal interpreter exit flushes too, waiting about 10 seconds at most
   for state writes, or longer if the server answers very slowly. `os._exit`, a
-  `multiprocessing` worker that ends and a killed sandbox do not flush.
+  `multiprocessing` worker that ends and a killed sandbox do not flush. A flush
+  does not mean that every write was stored: failures go to `on_error`.
 - **Fields named like credentials are never sent.** A field is removed, at any
   depth, if its name contains `token`, `secret`, `password`, `passwd`, `api_key`,
   `authorization`, `cookie`, `refresh`, `access_key`, `private_key`,
@@ -317,8 +321,9 @@ they are refused with a 404, which is logged.
   or nothing between the words. Other names, such as `pin` or `jwt`, and text
   that holds a secret are sent. Set your own pattern with `drop_keys`.
 - **`redact` has the last look.** It gets a copy of each write and returns it,
-  changed or not, or `None` to drop it. If it raises, the write is not sent. IDs
-  that Moda fills in are added after it:
+  changed or not, or `None` to drop it. If it raises, the write is not sent. It
+  sees the IDs that Moda filled in, so it can hash them. If it removes the user,
+  it must set `shared` to `True`:
 
   ```python
   def redact(write):
