@@ -486,3 +486,5 @@ def set_streaming_response_attributes(span, complete_response_events):
         elif event.get("text"):
             text += event.get("text")
             set_span_attribute(span, f"{prefix}.content", text)
+    if tool_call_index > 1:
+        set_span_attribute(span, f"{prefix}.content", text)  # again, as a full span drops its oldest attributes

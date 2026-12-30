@@ -275,6 +275,15 @@ def test_a_stream_the_app_stops_reading_in_its_second_tool_call(exporter, option
     assert completion(span) == {f"0.{name}": value for name, value in expected.items()}
 
 
+def test_many_streamed_tool_calls_do_not_push_the_text_out(exporter, options, monkeypatch):
+    """A span has room for 128 attributes, and drops the oldest."""
+    monkeypatch.setitem(REPLIES, "many tools", [text("Looking."), *(tool_use(n, "Paris") for n in range(60))])
+    list(new_client(options).messages.create(
+        model="many tools", max_tokens=5000, messages=[QUESTION], stream=True))
+    (span,) = exporter.get_finished_spans()
+    assert completion(span)["0.content"] == "Looking."
+
+
 def test_a_streamed_tool_call_without_arguments_has_none_of_another(exporter, options, monkeypatch):
     monkeypatch.setitem(REPLIES, "no arguments", [tool_use(1, "Paris"), {**tool_use(2, ""), "input": {}}])
     real_events = events
