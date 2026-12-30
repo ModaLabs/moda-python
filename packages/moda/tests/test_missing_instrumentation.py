@@ -37,15 +37,17 @@ def import_instrumentation(monkeypatch):
     return replacement
 
 
+def is_library(name):
+    return not name.startswith(("opentelemetry-instrumentation-", "moda-"))
+
+
 def init(instrument):
     return tracing.init_instrumentations(False, None, instruments={instrument})
 
 
 @pytest.mark.parametrize("instrument", Instruments)
 def test_missing_instrumentation_is_skipped(instrument, import_instrumentation, monkeypatch, caplog):
-    monkeypatch.setattr(
-        tracing, "is_package_installed", lambda name: not name.startswith("opentelemetry-instrumentation-")
-    )
+    monkeypatch.setattr(tracing, "is_package_installed", is_library)
 
     def not_installed(name):
         raise ModuleNotFoundError(f"No module named '{name}'", name=name)
@@ -65,12 +67,18 @@ def test_missing_instrumentation_is_skipped(instrument, import_instrumentation, 
         assert record.name == tracing.__name__
 
 
-def test_installed_instrumentation_without_its_module_is_reported(import_instrumentation, monkeypatch, caplog):
-    monkeypatch.setattr(package_check, "installed_packages", {"boto3", "opentelemetry-instrumentation-bedrock"})
-    name = "opentelemetry.instrumentation.bedrock"
+@pytest.mark.parametrize("instrument,library,package,module", [
+    (Instruments.BEDROCK, "boto3", "opentelemetry-instrumentation-bedrock", "bedrock"),
+    (Instruments.CLAUDE_AGENT_SDK, "claude-agent-sdk", "moda-claude-agent-sdk", "claude_agent_sdk"),
+])
+def test_installed_instrumentation_without_its_module_is_reported(
+    instrument, library, package, module, import_instrumentation, monkeypatch, caplog
+):
+    monkeypatch.setattr(package_check, "installed_packages", {library, package})
+    name = f"opentelemetry.instrumentation.{module}"
     import_instrumentation.side_effect = ModuleNotFoundError(f"No module named '{name}'", name=name)
 
-    assert init(Instruments.BEDROCK) is False
+    assert init(instrument) is False
 
     [record] = caplog.records
     assert record.levelno == logging.ERROR
@@ -90,9 +98,7 @@ def test_installed_instrumentation_without_its_module_is_reported(import_instrum
 ], ids=["dependency", "submodule", "base", "name", "other"])
 @pytest.mark.parametrize("instrument", Instruments)
 def test_broken_instrumentation_is_reported(instrument, error, import_instrumentation, monkeypatch, caplog):
-    monkeypatch.setattr(
-        tracing, "is_package_installed", lambda name: not name.startswith("opentelemetry-instrumentation-")
-    )
+    monkeypatch.setattr(tracing, "is_package_installed", is_library)
     import_instrumentation.side_effect = error
 
     assert init(instrument) is False

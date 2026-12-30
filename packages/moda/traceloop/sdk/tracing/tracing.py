@@ -617,17 +617,20 @@ def init_instrumentations(
     return instrument_set
 
 
-def _log_init_failure(provider: str, module: str, error: Exception, level: int = logging.ERROR) -> None:
+def _log_init_failure(
+    provider: str, module: str, error: Exception, level: int = logging.ERROR, package: Optional[str] = None
+) -> None:
     """Log why a provider with an optional instrumentation package is not instrumented.
 
     Having the provider's library without that package is normal (most apps with boto3
     never call Bedrock), so it is only a debug message. Any other failure is logged at
     `level`, including an installed instrumentation that cannot be imported.
+    `package` is only needed when it is not `opentelemetry-instrumentation-<module>`.
     """
     if (
         isinstance(error, ModuleNotFoundError)
         and error.name == f"opentelemetry.instrumentation.{module}"
-        and not is_package_installed(f"opentelemetry-instrumentation-{module}")
+        and not is_package_installed(package or f"opentelemetry-instrumentation-{module}")
     ):
         # logging.debug() would add a handler to the app's root logger.
         logger.debug(f"{provider} is not instrumented: {error.name} is not installed")
@@ -1167,7 +1170,7 @@ def init_claude_agent_sdk_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Claude Agent SDK", "claude_agent_sdk", e)
+        _log_init_failure("Claude Agent SDK", "claude_agent_sdk", e, package="moda-claude-agent-sdk")
     return False
 
 
