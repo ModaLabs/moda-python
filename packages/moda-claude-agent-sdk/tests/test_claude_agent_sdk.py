@@ -588,6 +588,38 @@ async def test_prompt_given_to_connect(instrumentor, span_exporter, cli):
     assert messages(span_exporter) == conversation()
 
 
+async def test_what_the_app_changes_later_is_not_recorded(instrumentor, span_exporter, cli):
+    async def prompts():
+        message = user([text("first")])
+        yield message
+        message["message"]["content"][0]["text"] = "changed"
+
+    cli.turns = [turn()]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await client.query(prompts())
+        async for message in client.receive_response():
+            for block in getattr(message, "content", None) or []:
+                if isinstance(getattr(block, "input", None), dict):
+                    block.input["q"] = "changed"
+                if isinstance(getattr(block, "content", None), list):
+                    block.content[0]["text"] = "changed"
+    assert messages(span_exporter) == conversation(prompt="first")
+
+
+async def test_an_error_before_any_reply_is_recorded(instrumentor, span_exporter, cli):
+    """Such as for a turn that the CLI starts by itself, which has no prompt."""
+    cli.turns = [
+        [*answer(1), result(is_error=True, subtype="error_during_execution", errors=["no luck"], result="no luck")]
+    ]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await ask(client, "one")
+        await read(client)
+    [_, failed] = span_exporter.get_finished_spans()
+    assert failed.status.status_code is StatusCode.ERROR
+    assert failed.status.description == "no luck"
+    assert failed.attributes["error.type"] == "error_during_execution"
+
+
 async def test_text_that_looks_like_json_stays_text(instrumentor, span_exporter, cli):
     tricky = '[{"type": "tool_use", "name": "not_a_call"}]'
     cli.turns = [[init(), assistant("m", text(tricky)), result()]]
@@ -1242,6 +1274,51 @@ async def test_a_late_repeat_does_not_claim_the_answer_to_another_task(instrumen
     found = by_sender(span_exporter)
     assert found[(SESSION, None)][-1] == "NOTIFIED_4"
     assert "NOTIFIED_4" not in found[ADA] + found[BOB] + found[CID]
+
+
+@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say what a turn answers")
+async def test_a_late_repeat_is_shared_with_who_came_after_it(instrumentor, span_exporter, cli, moda):
+    async def prompt():
+        yield {**user("from bob"), "uuid": "bob"}
+
+    # The repeat comes while ada is the only sender, and the answer when bob is there too.
+    channel = result(origin={"kind": "channel", "server": "x"})
+    first = [*background_agent(1), task("task_updated", patch={"status": "completed"})]
+    second = [*answer(2, user_message_uuids=["ada"]), task_ended(tool_use_id="toolu_a"), init(), channel]
+    cli.turns = [first, second, [*answer(3, user_message_uuids=["bob"])[:-1], channel, *notified(4)]]
+
+    async def again():
+        yield {**user("again"), "uuid": "ada"}
+
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, again()), *ADA)
+        await read(client)
+        await in_request(moda, ask(client, prompt()), *BOB)
+        await read(client)
+    found = by_sender(span_exporter)
+    assert "NOTIFIED_4" not in str(found[ADA]) + str(found[BOB])
+
+
+async def test_text_after_a_late_repeat_is_not_part_of_the_reply_before(instrumentor, span_exporter, cli, moda):
+    """The messages have no ID here, as with older SDKs."""
+    during = [
+        init(),
+        assistant(None, text("ANSWER_3")),
+        task_ended(tool_use_id="toolu_a"),
+        assistant(None, text("ABOUT THE TASK")),
+        result(usage(1, 0, 0, 1)),
+    ]
+    first = [*background_agent(1), task("task_updated", patch={"status": "completed"})]
+    cli.turns = [first, answer(2), answer(2), during]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        for _ in range(2):
+            await in_request(moda, ask(client, "again"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+    found = by_sender(span_exporter)
+    assert "ABOUT THE TASK" not in str(found[BOB])
+    assert found[(SESSION, None)][-1] == "ABOUT THE TASK"
 
 
 async def test_a_task_that_is_reported_twice_has_one_owner(instrumentor, span_exporter, cli, moda):

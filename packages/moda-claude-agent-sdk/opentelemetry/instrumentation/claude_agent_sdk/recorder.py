@@ -12,6 +12,7 @@ The package README describes the attributes and the reasons for this shape.
 """
 
 import contextvars
+import copy
 import json
 import logging
 import threading
@@ -207,7 +208,8 @@ class Recorder:
         self._tasks: dict[str, Optional[str]] = {}  # running ones, with their tool call ID
         self._ended_tasks: OrderedDict[str, Optional[str]] = OrderedDict()
         # Background tasks that ended, and that the CLI may not have told the model yet.
-        self._notices: dict[str, _Place] = {}
+        # None if it can be about any sender's.
+        self._notices: dict[str, Optional[_Place]] = {}
         self._heard: set[str] = set()  # those that a reply of this turn can be about
 
         self._last_event: dict[Optional[str], int] = {}
@@ -236,7 +238,9 @@ class Recorder:
                 if previous_user in (None, user):
                     conversation = previous
             owner = _Owner(contextvars.copy_context(), conversation, user, self._may_send())
-            prompt = _Prompt(content, uuid if isinstance(uuid, str) and uuid else None, owner, current, sent=False)
+            prompt = _Prompt(
+                _copy(content), uuid if isinstance(uuid, str) and uuid else None, owner, current, sent=False
+            )
             self._last_event[None] = self._tick()
             self._pending.append(prompt)
             self._unanswered.append(prompt)
@@ -404,16 +408,15 @@ class Recorder:
         if call is not None:
             if is_repeated and not call.in_background:
                 return
-            if is_repeated and task not in self._notices:
-                # A turn since can have been about it, and what comes now about another one.
-                self._notices[task] = _Place(None, self._anyone)
-                return
             call.in_background = True
         # The CLI tells the model, in the turn that is going on or in one of its own. In the
         # first case some versions tell the app only with a `task_updated`.
         if None in self._open:
             self._open[None].before_notice = True
-        self._notices[task] = call.place if call else _Place(None, self._anyone)
+        # If it is reported again after a turn that can have been about it, what comes now can
+        # be about another one.
+        is_known = call is not None and (not is_repeated or task in self._notices)
+        self._notices[task] = call.place if is_known else None
         if tool_use_id in self._calls:
             self._end_call(tool_use_id)
 
@@ -492,7 +495,7 @@ class Recorder:
             "claude_agent.num_turns": getattr(message, "num_turns", None),
             "claude_agent.tool_call_count": self._tool_calls,
         }
-        if None not in self._open and not self._answered and (self._pending or result):
+        if None not in self._open and not self._answered and (self._pending or result or failure):
             # No model message at all, as for a slash command that the CLI answers itself.
             reply = _Reply(blocks=[{"type": "text", "text": result}] if result and not failure else [])
             self._begin(None, reply)
@@ -590,7 +593,8 @@ class Recorder:
 
     def _notified(self) -> list[_Owner]:
         """Whose background tasks a reply of this turn can be about."""
-        owners = [self._notices[notice].owner for notice in self._heard if notice in self._notices]
+        places = [self._notices[notice] for notice in self._heard if notice in self._notices]
+        owners = [place.owner if place else self._anyone for place in places]
         # Without an owner yet it is this turn's own.
         owners = [owner for owner in owners if owner is not None]
         # The sender of the last turn still has the app's context.
@@ -919,17 +923,25 @@ def _blocks(message: Any) -> list[dict]:
         elif kind == "thinking" and block.thinking:
             blocks.append({"type": "thinking", "thinking": block.thinking})
         elif kind == "tool_use":
-            blocks.append({"type": "tool_use", "id": block.id, "name": block.name, "input": block.input})
+            blocks.append({"type": "tool_use", "id": block.id, "name": block.name, "input": _copy(block.input)})
         elif kind == "tool_result":
             blocks.append(
                 {
                     "type": "tool_result",
                     "tool_use_id": block.tool_use_id,
-                    "content": block.content,
+                    "content": _copy(block.content),
                     "is_error": bool(getattr(block, "is_error", False)),
                 }
             )
     return blocks
+
+
+def _copy(content: Any) -> Any:
+    """As it is now. The app can change it before the span is written."""
+    try:
+        return copy.deepcopy(content)
+    except Exception:
+        return content
 
 
 def _contents(contents: list) -> list[str]:
