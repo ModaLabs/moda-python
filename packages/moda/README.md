@@ -307,8 +307,9 @@ are ignored without a warning, even though the trace itself arrives.
   Moda. Every exporter of the span then gets them, and a span that fills up with
   later events can lose them.
 - **A write that names no user or conversation gets those of the current span**,
-  if it has them. To report shared state from a span that has a user, use a
-  writer with `span_events=False`.
+  if it has them, unless you pass the `trace_id` of another trace. To report
+  shared state from a span that has a user, use a writer with
+  `span_events=False`.
 - **Fields named like credentials are never sent.** A field is removed, at any
   depth, if its name contains `token`, `secret`, `password`, `passwd`, `api_key`,
   `authorization`, `cookie`, `refresh`, `access_key`, `private_key`,

@@ -9,7 +9,7 @@ from collections import deque
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import SpanLimits, SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace import Event, SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
@@ -389,13 +389,18 @@ def test_a_span_that_is_too_large_leaves_its_writes_to_http(ingest, make_writer)
     processor.shutdown()
 
 
+def made_anew(event):
+    return Event(event.name, dict(event.attributes), event.timestamp)
+
+
+@pytest.mark.parametrize("copied", [copy.copy, made_anew])
 @pytest.mark.parametrize("own_first", [True, False])
-def test_each_writer_sends_its_own_writes_of_a_span_that_is_too_large(ingest, monkeypatch, own_first):
+def test_each_writer_sends_its_own_writes_of_a_span_that_is_too_large(ingest, monkeypatch, own_first, copied):
     state._use_init_settings("test-key", ingest.url, True)
     follows, own = state.StateWriter(), state.StateWriter(api_key="test-key")
 
     def copies(span):
-        span._events = [copy.copy(event) for event in span.events]
+        span._events = [copied(event) for event in span.events]
 
     processor = tracing.get_default_span_processor(
         api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}, before_end=copies
@@ -420,10 +425,22 @@ def test_a_write_has_the_owner_of_its_span_wherever_the_span_goes(turn, ingest, 
     with turn(processors=[custom_exporter()], attributes={"moda.user_id": "u1"}) as span:
         writer.record_state_write(**ROW, key="inside", value=1)
         writer.record_state_write(**ROW, key="named", value=1, user_id="u2")
+        trace_id = trace.format_trace_id(span.get_span_context().trace_id)
+        writer.record_state_write(**ROW, key="same trace", value=1, trace_id=trace_id)
+        writer.record_state_write(**ROW, key="another trace", value=1, trace_id="other")
         span.end()
         writer.record_state_write(**ROW, key="ended", value=1)
     assert writer.flush(10)
-    assert [write.get("userId") for write in ingest.writes] == [owner, "u2", owner]
+    assert [write.get("userId") for write in ingest.writes] == [owner, "u2", owner, None, owner]
+
+
+@pytest.mark.parametrize("user,sent", [("😀" * 256, True), ("😀" * 257, False), ("", False)])
+def test_an_owner_that_ingest_ignores_on_a_span_is_not_sent(turn, ingest, make_writer, user, sent):
+    writer = make_writer()
+    with turn(processors=[custom_exporter()], attributes={"moda.user_id": user}):
+        writer.record_state_write(**ROW, key="k", value=1)
+    assert writer.flush(10)
+    assert ingest.writes[0].get("userId") == (user if sent else None)
 
 
 def test_a_write_taken_back_while_its_span_ends_does_not_raise(ingest):
@@ -489,7 +506,7 @@ def test_a_write_that_comes_as_the_span_ends_does_not_remove_earlier_ones(turn, 
             # What a thread does that saw the span still recording a moment ago.
             assert events_.add(live, state.STATE_WRITE_EVENT, state.STATE_WRITE_ATTRIBUTE, "{}", route) is False
 
-    route = Route(lambda: True, lambda event, span: None)
+    route = Route("w", lambda: True, lambda event, span: None)
     processor = moda_processor(ingest.url)
     with turn(processors=[LateWrite(), processor]) as live:
         writer.record_state_write(**ROW, key="earlier", value=1)

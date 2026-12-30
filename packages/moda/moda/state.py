@@ -443,6 +443,10 @@ def _would_be_stored(wire: Mapping[str, Any]) -> bool:
     )
 
 
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _give_owner(wire: Dict[str, Any], span: Any) -> None:
     """Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner.
 
@@ -451,7 +455,8 @@ def _give_owner(wire: Dict[str, Any], span: Any) -> None:
     attributes = getattr(span, "attributes", None) or {}
     for name, attribute in (("userId", "moda.user_id"), ("conversationId", "moda.conversation_id")):
         inherited = attributes.get(attribute)
-        if not wire.get(name) and isinstance(inherited, str) and 0 < len(inherited) <= 512:
+        # Ingest ignores a longer one on a span. It counts as JavaScript does, in UTF-16 units.
+        if not wire.get(name) and isinstance(inherited, str) and _utf16_length(inherited) <= 512 and inherited:
             wire[name] = inherited
 
 
@@ -607,15 +612,15 @@ class StateWriter:
             write = dict(redacted)
         wire = _wire_write(write, self._drop_keys, self._max_value_bytes)
 
-        if "traceId" not in wire:
-            span = trace.get_current_span()
-            context = span.get_span_context()
-            if context.is_valid:
-                if span.is_recording() and self._add_event(span, wire):
-                    return
-                if self._span_events is not False:
-                    _give_owner(wire, span)
-                wire["traceId"] = trace.format_trace_id(context.trace_id)
+        span = trace.get_current_span()
+        context = span.get_span_context()
+        current, named = trace.format_trace_id(context.trace_id), wire.get("traceId")
+        if context.is_valid and (named is None or named.lower() == current):
+            if named is None and span.is_recording() and self._add_event(span, wire):
+                return
+            if self._span_events is not False:
+                _give_owner(wire, span)
+            wire["traceId"] = current
         self._enqueue(wire)
 
     def _moda_events(self, span: Span) -> Optional[SpanStateEvents]:
@@ -646,7 +651,7 @@ class StateWriter:
             with self._changed:
                 text = self._stamp(_dumps(wire))
             if moda_events is not None:
-                route = Route(functools.partial(_still_on, self._follows_init), self._send_instead)
+                route = Route(wire["writeId"], functools.partial(_still_on, self._follows_init), self._send_instead)
                 if moda_events.add(span, STATE_WRITE_EVENT, STATE_WRITE_ATTRIBUTE, text, route):  # type: ignore[arg-type]
                     return True
             elif _has_room(span, len(text.encode())):
@@ -833,7 +838,10 @@ class StateWriter:
             result = json.loads(answer)
             rejected = result.get("rejected") or []
             reasons = sorted({str(item.get("reason")) for item in rejected})
-            missing = count - int(result["accepted"]) - len({item["index"] for item in rejected})
+            accepted, refused = result["accepted"], {item["index"] for item in rejected}
+            if type(accepted) is not int or accepted < 0 or not refused <= set(range(count)):
+                raise ValueError("not a count of these writes")
+            missing = count - accepted - len(refused)
         except Exception as error:
             raise StateWriteError("Moda state writes got an answer that is not Moda's", count) from error
         if missing:

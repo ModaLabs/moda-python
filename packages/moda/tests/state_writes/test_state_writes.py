@@ -122,7 +122,19 @@ def test_unreachable(make_writer, errors):
     assert errors == ["Moda state writes failed (ConnectionRefusedError)"]
 
 
-@pytest.mark.parametrize("answer", ["<html>sign in</html>", "", "{}", "[]"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "<html>sign in</html>",
+        "",
+        "{}",
+        "[]",
+        '{"accepted": 1.9}',
+        '{"accepted": "1"}',
+        '{"accepted": -1}',
+        '{"accepted": 0, "rejected": [{"index": 4, "reason": "r"}]}',
+    ],
+)
 def test_an_answer_that_is_not_modas(ingest, make_writer, errors, answer):
     ingest.respond = lambda n: (200, answer)
     writer = make_writer()
