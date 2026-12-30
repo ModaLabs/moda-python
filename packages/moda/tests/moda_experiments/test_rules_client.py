@@ -984,7 +984,8 @@ def test_a_late_answer_cannot_change_a_replaced_entry(monkeypatch, answer):
     assert client._max_age == 30
 
 
-def test_the_entry_check_and_install_are_atomic(monkeypatch):
+@pytest.mark.parametrize("replacement", ["manual", "refresh"])
+def test_the_entry_check_and_install_are_atomic(monkeypatch, replacement):
     from moda.experiments import _rules
 
     client = RulesClient("https://rules.example/v1/rules")
@@ -999,24 +1000,29 @@ def test_the_entry_check_and_install_are_atomic(monkeypatch):
 
     class Response:
         status = 200
-        headers = {"ETag": '"v11"', "Cache-Control": "max-age=300"}
+        def __init__(self, version):
+            self.version = version
+            self.headers = {"ETag": f'"v{version}"', "Cache-Control": "max-age=300"}
         def __enter__(self):
             return self
         def __exit__(self, *args):
             pass
         def read(self, limit):
-            return b'{"schemaVersion":1,"version":11,"experiments":{}}'
+            return json.dumps({"schemaVersion": 1, "version": self.version, "experiments": {}}).encode()
 
     class Opener:
         def open(self, *args, **kwargs):
-            return Response()
+            return Response(11 if threading.current_thread() is fetch else 12)
 
     monkeypatch.setattr(_rules, "Loaded", paused_loaded)
     monkeypatch.setattr(_rules, "_opener", Opener)
     fetch = threading.Thread(target=client.refresh)
     def replace():
         replacing.set()
-        client.set_document({"schemaVersion": 1, "version": 12, "experiments": {}})
+        if replacement == "manual":
+            client.set_document({"schemaVersion": 1, "version": 12, "experiments": {}})
+        else:
+            client.refresh()
     setter = threading.Thread(target=replace)
     fetch.start()
     try:
