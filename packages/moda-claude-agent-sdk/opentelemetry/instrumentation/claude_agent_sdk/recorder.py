@@ -847,7 +847,10 @@ def _origin(result: Any) -> Optional[str]:
     """What started this turn: "human", or what the CLI goes on by itself for, such as
     "task-notification" or "channel". None if it does not say."""
     origin = getattr(result, "origin", None)
-    return origin.get("kind") if isinstance(origin, dict) else None
+    if not isinstance(origin, dict):
+        return None
+    # Scheduled prompts are "task-notification" too, and only their subkind tells.
+    return origin.get("subkind") or origin.get("kind")
 
 
 def _model(message: Any) -> Optional[str]:

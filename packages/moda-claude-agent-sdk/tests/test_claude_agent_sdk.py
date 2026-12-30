@@ -1142,17 +1142,20 @@ async def test_text_after_a_task_is_not_part_of_the_reply_before(instrumentor, s
 
 
 @pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say who started a turn")
-async def test_another_turn_of_the_cli_is_not_about_the_task(instrumentor, span_exporter, cli, moda):
-    channel = [init(), assistant("msg_3", text("CHANNEL")), result(origin={"kind": "channel", "server": "x"})]
-    cli.turns = [background_agent(1), [*answer(2), task_ended(tool_use_id="toolu_a"), *channel, *notified(4)]]
+@pytest.mark.parametrize(
+    "origin", [{"kind": "channel", "server": "x"}, {"kind": "task-notification", "subkind": "scheduled-trigger"}]
+)
+async def test_another_turn_of_the_cli_is_not_about_the_task(instrumentor, span_exporter, cli, moda, origin):
+    other = [init(), assistant("msg_3", text("OTHER")), result(origin=origin)]
+    cli.turns = [background_agent(1), [*answer(2), task_ended(tool_use_id="toolu_a"), *other, *notified(4)]]
     async with ClaudeSDKClient(OPTIONS) as client:
         await in_request(moda, ask(client, "from ada"), *ADA)
         await in_request(moda, ask(client, "from bob"), *BOB)
         await read(client)
         await read(client)
     found = by_sender(span_exporter)
-    assert "CHANNEL" in found[(SESSION, None)]
-    assert "CHANNEL" not in found[ADA] + found[BOB]
+    assert "OTHER" in found[(SESSION, None)]
+    assert "OTHER" not in found[ADA] + found[BOB]
 
 
 async def test_a_task_that_is_reported_twice_has_one_owner(instrumentor, span_exporter, cli, moda):
