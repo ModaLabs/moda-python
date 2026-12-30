@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import time
+import weakref
 from typing import Optional
 
 from opentelemetry._logs import Logger
@@ -20,6 +21,7 @@ from opentelemetry.instrumentation.anthropic.span_utils import (
 from opentelemetry.instrumentation.anthropic.utils import (
     CACHE_CREATION_INPUT_TOKENS,
     CACHE_READ_INPUT_TOKENS,
+    content_override,
     count_prompt_tokens_from_request,
     dont_throw,
     error_metrics_attributes,
@@ -28,6 +30,7 @@ from opentelemetry.instrumentation.anthropic.utils import (
     shared_metrics_attributes,
     should_emit_events,
     usage_totals,
+    with_content_override,
 )
 from opentelemetry.metrics import Counter, Histogram
 from opentelemetry.semconv._incubating.attributes import (
@@ -72,8 +75,7 @@ def _process_response_item(item, complete_response):
         if item.usage:
             # Totals so far, which replace those in message_start. One that is left out has not changed.
             totals = {name: value for name, value in dict(item.usage).items() if value is not None}
-            # The iterations of message_start would not have the tokens sampled since.
-            complete_response["usage"] = {**complete_response.get("usage", {}), "iterations": None, **totals}
+            complete_response["usage"] = {**complete_response.get("usage", {}), **totals}
     elif item.type == "message_stop":
         complete_response["finished"] = True
 
@@ -155,7 +157,10 @@ class _RecordedStream(ObjectProxy):
         if self._instrumentation_completed:
             return
         self._instrumentation_completed = True
+        with with_content_override(self._content_override):
+            self._end_span(error, exhausted)
 
+    def _end_span(self, error, exhausted):
         try:
             self._record_response()
         except Exception as e:
@@ -260,6 +265,9 @@ class AnthropicStream(_RecordedStream):
         self._kwargs = kwargs
 
         self._complete_response = {"events": [], "model": "", "usage": {}, "id": ""}
+        self._content_override = content_override()
+        # A read is running, which ends the span itself if it is the last one.
+        self._reading = False
         self._instrumentation_completed = False
 
     def __getattr__(self, name):
@@ -324,6 +332,7 @@ class AnthropicStream(_RecordedStream):
         return self
 
     def __next__(self):
+        self._reading = True
         try:
             item = self.__wrapped__.__next__()
         except StopIteration:
@@ -333,6 +342,8 @@ class AnthropicStream(_RecordedStream):
         except BaseException as e:  # a cancelled read is a failed one too
             self._complete_instrumentation(error=e)
             raise
+        finally:
+            self._reading = False
         _process_response_item(item, self._complete_response)
         return item
 
@@ -366,6 +377,9 @@ class AnthropicAsyncStream(_RecordedStream):
         self._kwargs = kwargs
 
         self._complete_response = {"events": [], "model": "", "usage": {}, "id": ""}
+        self._content_override = content_override()
+        # A read is running, which ends the span itself if it is the last one.
+        self._reading = False
         self._instrumentation_completed = False
 
     def __getattr__(self, name):
@@ -433,6 +447,7 @@ class AnthropicAsyncStream(_RecordedStream):
         return self
 
     async def __anext__(self):
+        self._reading = True
         try:
             item = await self.__wrapped__.__anext__()
         except StopAsyncIteration:
@@ -442,10 +457,10 @@ class AnthropicAsyncStream(_RecordedStream):
         except BaseException as e:  # a cancelled read is a failed one too
             self._complete_instrumentation(error=e)
             raise
-        else:
-            # Process the item for instrumentation
-            _process_response_item(item, self._complete_response)
-            return item
+        finally:
+            self._reading = False
+        _process_response_item(item, self._complete_response)
+        return item
 
 
 class UnreadCall:
@@ -461,39 +476,69 @@ class UnreadCall:
         self._record = record
         self._response_type, self._headers = type(http_response), http_response.headers
         self._chunks = []
-        # Set when the caller parses a stream, which then ends the span.
-        self.parsed = False
+        self.content_override = content_override()
+        # The stream that the caller parsed, which then ends the span.
+        self._stream = None
         self.error = None
+        self._exhausted = False
         self._ended = False
         http_response.stream = _RecordedBody(http_response.stream, self)
+        if "content-encoding" in http_response.headers and hasattr(http_response, "_get_content_decoder"):
+            # Decompression fails outside the body, which is then only closed.
+            http_response._decoder = _RecordedDecoder(http_response._get_content_decoder(), self)
+
+    def parsed(self, stream):
+        stream._content_override = self.content_override
+        self._stream = weakref.ref(stream)
 
     def received(self, chunk):
-        if self._record is not None:
+        if self._record is not None and not self._ended and self._span.is_recording():
             self._chunks.append(chunk)
+
+    def exhausted(self):
+        self._exhausted = True
 
     def failed(self, error):
         self.error = error
         self.end()
 
     def end(self):
-        if self.parsed or self._ended:
+        if self._stream is not None:
+            stream = self._stream()
+            # The SDK closes the body during a read too, and what that read gives or raises comes after.
+            if stream is not None and not stream._reading:
+                stream._complete_instrumentation(self.error)
+            return
+        if self._ended:
             return
         self._ended = True
+        chunks, self._chunks = self._chunks, []
+        with with_content_override(self.content_override):
+            self._end_span(chunks)
+
+    def _end_span(self, chunks):
+        if chunks and self.error is None:
+            self._record_body(b"".join(chunks))
         if self.error is not None:
             if self._exception_counter:
                 self._exception_counter.add(1, attributes=error_metrics_attributes(self.error))
             end_with_error(self._span, self.error)
-            return
-        if self._chunks:
-            try:
-                # A response decompresses its content.
-                body = self._response_type(200, headers=self._headers, content=b"".join(self._chunks))
-                self._record(body.json())
-            except Exception as e:  # the caller can close it halfway
-                logger.debug("Failed to record a response body, error: %s", e)
-        if self._span.is_recording():
+        elif self._span.is_recording():
             self._span.set_status(Status(StatusCode.OK))
             self._span.end()
+
+    def _record_body(self, content):
+        try:
+            # A response decompresses its content.
+            body = self._response_type(200, headers=self._headers, content=content)
+        except Exception as e:
+            if self._exhausted:  # otherwise the caller closed it halfway
+                self.error = e
+            return
+        try:
+            self._record(body.json())
+        except Exception as e:
+            logger.debug("Failed to record a response body, error: %s", e)
 
     def __del__(self):
         try:
@@ -514,6 +559,7 @@ class _RecordedBody(ObjectProxy):
             for chunk in self.__wrapped__:
                 self._self_call.received(chunk)
                 yield chunk
+            self._self_call.exhausted()
         except GeneratorExit:  # the caller stops reading
             raise
         except BaseException as e:
@@ -526,6 +572,7 @@ class _RecordedBody(ObjectProxy):
             async for chunk in body:
                 self._self_call.received(chunk)
                 yield chunk
+            self._self_call.exhausted()
         except GeneratorExit:  # the caller stops reading
             raise
         except BaseException as e:  # a cancelled read is a failed one too
@@ -542,6 +589,36 @@ class _RecordedBody(ObjectProxy):
     async def aclose(self):
         self._self_call.end()
         return await self.__wrapped__.aclose()
+
+
+class _RecordedDecoder(ObjectProxy):
+    """Decompresses a response as the caller reads it"""
+
+    def __init__(self, decoder, call):
+        super().__init__(decoder)
+        self._self_call = call
+
+    def decode(self, data):
+        return self._watched(self.__wrapped__.decode, data)
+
+    def flush(self):
+        return self._watched(self.__wrapped__.flush)
+
+    def _watched(self, step, *args):
+        try:
+            decoded = step(*args)
+        except Exception as e:
+            self._self_call.failed(e)
+            raise
+        # httpx returns bytes, and httpx2 an iterator of them.
+        return decoded if isinstance(decoded, bytes) else self._watched_parts(decoded)
+
+    def _watched_parts(self, parts):
+        try:
+            yield from parts
+        except Exception as e:
+            self._self_call.failed(e)
+            raise
 
 
 class DeferredStreamResponse(ObjectProxy):
@@ -575,7 +652,7 @@ class DeferredStreamResponse(ObjectProxy):
             self._self_stream = AnthropicStream(self._self_span, parsed, *self._self_stream_args)
         else:
             return parsed
-        self._self_call.parsed = True
+        self._self_call.parsed(self._self_stream)
         return self._self_stream
 
     def __getattr__(self, name):
@@ -635,11 +712,12 @@ class WrappedMessageStreamManager:
         self._exception_counter = exception_counter
         self._event_logger = event_logger
         self._kwargs = kwargs
+        self._content_override = content_override()
         self._stream = None
 
     def __enter__(self):
         # Call the original stream manager's __enter__ to get the actual stream
-        with recorded_call(self._span):
+        with with_content_override(self._content_override), recorded_call(self._span):
             stream = self._stream_manager.__enter__()
         # Return the proxy that preserves helper methods
         self._stream = AnthropicStream(
@@ -654,6 +732,7 @@ class WrappedMessageStreamManager:
             self._event_logger,
             self._kwargs,
         )
+        self._stream._content_override = self._content_override
         return self._stream
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -697,11 +776,12 @@ class WrappedAsyncMessageStreamManager:
         self._exception_counter = exception_counter
         self._event_logger = event_logger
         self._kwargs = kwargs
+        self._content_override = content_override()
         self._stream = None
 
     async def __aenter__(self):
         # Call the original stream manager's __aenter__ to get the actual stream
-        with recorded_call(self._span):
+        with with_content_override(self._content_override), recorded_call(self._span):
             stream = await self._stream_manager.__aenter__()
         # Return the proxy that preserves helper methods
         self._stream = AnthropicAsyncStream(
@@ -716,6 +796,7 @@ class WrappedAsyncMessageStreamManager:
             self._event_logger,
             self._kwargs,
         )
+        self._stream._content_override = self._content_override
         return self._stream
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):

@@ -6,6 +6,7 @@ From 1.14.0 the Anthropic SDK also traces its own calls. The lockfile has an old
 
 import asyncio
 import gc
+import gzip
 import importlib
 import importlib.util
 import json
@@ -70,6 +71,10 @@ ITERATIONS_EVENTS = [
         **ITERATIONS_USAGE, "iterations": ITERATIONS_USAGE["iterations"][:1]}}},
     *EVENTS[1:4], {**EVENTS[4], "usage": ITERATIONS_USAGE}, EVENTS[5],
 ]
+# The final delta may leave the iterations out, and then those of message_start stand.
+START_ITERATIONS_EVENTS = [
+    {**EVENTS[0], "message": {**EVENTS[0]["message"], "usage": ITERATIONS_USAGE}}, *EVENTS[1:],
+]
 TOOL_EVENTS = [
     EVENTS[0],
     {"type": "content_block_start", "index": 0,
@@ -94,10 +99,16 @@ class FakeAnthropic(BaseHTTPRequestHandler):
         elif request.get("stream"):
             content_type = "text/event-stream"
             events = {"tool": TOOL_EVENTS, "usage": USAGE_EVENTS, "cut": CUT_EVENTS,
-                      "iterations": ITERATIONS_EVENTS}.get(request["model"], EVENTS)
+                      "iterations": ITERATIONS_EVENTS,
+                      "start iterations": START_ITERATIONS_EVENTS}.get(request["model"], EVENTS)
             body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+        body = body.encode()
+        if request["model"] in ("gzip", "bad gzip"):
+            body = gzip.compress(body) if request["model"] == "gzip" else b"not gzip"
         self.send_response(status)
         self.send_header("content-type", content_type)
+        if "gzip" in request["model"]:
+            self.send_header("content-encoding", "gzip")
         stalls = request["model"] == "stalls"
         # A body shorter than its content-length is a connection that broke.
         self.send_header("content-length", str(len(body) + (request["model"] == "breaks")))
@@ -105,7 +116,7 @@ class FakeAnthropic(BaseHTTPRequestHandler):
         if request["model"] == "slow":
             self.wfile.flush()
             time.sleep(0.5)
-        self.wfile.write(body.encode()[:body.index("event: message_delta") if stalls else None])
+        self.wfile.write(body[:body.index(b"event: message_delta") if stalls else None])
         if stalls:
             self.wfile.flush()
             time.sleep(1)
@@ -332,15 +343,96 @@ def test_failed_read_of_a_raw_response(exporter, client, async_client, stream):
     assert [span.status.status_code for span in spans] == [StatusCode.ERROR] * (3 if stream else 2)
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_response_that_cannot_be_decompressed(exporter, client, async_client, stream):
+    params = {**PARAMS, "model": "bad gzip", "stream": stream}
+    with pytest.raises(READ_ERRORS):
+        with client.messages.with_streaming_response.create(**params) as response:
+            response.read()
+
+    async def call():
+        async with async_client.messages.with_streaming_response.create(**params) as response:
+            await response.read()
+
+    with pytest.raises(READ_ERRORS):
+        asyncio.run(call())
+    if stream:
+        with pytest.raises(READ_ERRORS):
+            with client.messages.with_streaming_response.create(**params) as response:
+                list(response.parse())
+    spans = exporter.get_finished_spans()
+    assert [span.status.status_code for span in spans] == [StatusCode.ERROR] * (3 if stream else 2)
+    exporter.clear()
+
+    with client.messages.with_streaming_response.create(**{**params, "model": "gzip"}) as response:
+        response.read()
+    assert_one_complete_span(exporter, output=None if stream else "Hello")
+    assert exporter.get_finished_spans()[0].status.is_ok
+
+
+@pytest.mark.parametrize("path", ["messages.create", "messages.with_streaming_response.create", "messages.stream"])
+def test_content_permission_is_the_requests(exporter, client, monkeypatch, path):
+    """The caller can read the response in a context with another permission."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+
+    def allowing(allowed, step):
+        token = attach(set_value("override_enable_content_tracing", allowed))
+        try:
+            return step()
+        finally:
+            detach(token)
+
+    def read(opened):
+        with opened as stream:
+            list(stream)
+
+    for allowed in (True, False):
+        exporter.clear()
+        opened = allowing(allowed, lambda: resource(client, path)(
+            **PARAMS, **({"stream": True} if path == "messages.create" else {})))
+        # with_streaming_response sends its request when it is entered.
+        if path == "messages.with_streaming_response.create":
+            response = allowing(allowed, opened.__enter__)
+            allowing(not allowed, response.parse)
+            allowing(not allowed, lambda: opened.__exit__(None, None, None))
+        else:
+            allowing(not allowed, lambda: read(opened))
+        (span,) = exporter.get_finished_spans()
+        assert ("gen_ai.prompt.0.content" in span.attributes) == allowed
+        assert ("gen_ai.completion.0.content" in span.attributes) == allowed
+
+
+def test_closing_the_http_response_ends_a_parsed_stream(exporter, client):
+    response = client.messages.with_raw_response.create(**PARAMS, stream=True)
+    stream = response.parse()
+    for event in stream:
+        if event.type == "content_block_delta":
+            break
+    assert not exporter.get_finished_spans()
+    response.http_response.close()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.completion.0.content"] == "Hello"
+    stream.close()
+    assert len(exporter.get_finished_spans()) == 1
+
+
+def test_a_recorded_body_is_not_kept(exporter, client):
+    with client.messages.with_streaming_response.create(**PARAMS) as response:
+        response.read()
+        assert_one_complete_span(exporter)
+        assert response.http_response.stream._self_call._chunks == []
+
+
 def test_usage_of_a_beta_call_that_samples_more_than_once(exporter, client, async_client, monkeypatch):
     monkeypatch.setitem(MESSAGE, "usage", ITERATIONS_USAGE)
     params = {**PARAMS, "model": "iterations"}
     messages = resource(client, "beta.messages")
     messages.create(**params)
     list(messages.create(**params, stream=True))
+    list(messages.create(**{**params, "model": "start iterations"}, stream=True))
     asyncio.run(async_client.beta.messages.create(**params))
     spans = exporter.get_finished_spans()
-    assert len(spans) == 3
+    assert len(spans) == 4
     for span in spans:
         assert span.attributes["gen_ai.usage.input_tokens"] == 36
         assert span.attributes["gen_ai.usage.output_tokens"] == 8

@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 import traceback
+from contextlib import contextmanager
 from typing import Dict
 from importlib.metadata import version
 
@@ -17,6 +18,7 @@ GEN_AI_SYSTEM_ANTHROPIC = "anthropic"
 _PYDANTIC_VERSION = version("pydantic")
 
 TRACELOOP_TRACE_CONTENT = "TRACELOOP_TRACE_CONTENT"
+CONTENT_OVERRIDE_KEY = "override_enable_content_tracing"
 
 
 def set_span_attribute(span, name, value):
@@ -37,7 +39,22 @@ COMPACTION_OUTPUT_TOKENS = "anthropic.usage.compaction.output_tokens"
 def should_send_prompts():
     return (
         os.getenv(TRACELOOP_TRACE_CONTENT) or "true"
-    ).lower() == "true" or context_api.get_value("override_enable_content_tracing")
+    ).lower() == "true" or context_api.get_value(CONTENT_OVERRIDE_KEY)
+
+
+def content_override():
+    """The content permission of the current request, for `with_content_override` to use once the response is read"""
+    return context_api.get_value(CONTENT_OVERRIDE_KEY)
+
+
+@contextmanager
+def with_content_override(override):
+    """The caller can read a response in another context, but its content belongs to the request."""
+    token = context_api.attach(context_api.set_value(CONTENT_OVERRIDE_KEY, override))
+    try:
+        yield
+    finally:
+        context_api.detach(token)
 
 
 def dont_throw(func):
