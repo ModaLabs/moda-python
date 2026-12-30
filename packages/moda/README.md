@@ -310,13 +310,15 @@ snapshots.record_tool_list("mcp", "github", tools)
 snapshots.record_recall("user goals", ids=["mem_1"], scores=[0.82])
 ```
 
-A file that goes through a traced model call is captured already. For any other
-file, upload it and put the returned block in the message it belongs to:
+With content tracing on, files sent inline (as base64) in a traced OpenAI or
+Anthropic call are uploaded for you. To store any other file, upload it and add
+the returned block to the message you record in Moda. Don't send the block to
+the model provider, which doesn't accept it.
 
 ```python
 block = snapshots.upload_media(image_bytes, "image/png", file_name="chart.png")
 if block:
-    message["content"].append(block)
+    recorded_message["content"].append(block)  # the copy you record, not the provider request
 ```
 
 - **Your app is not affected.** Inputs are copied, never changed, and sent from
