@@ -7,6 +7,7 @@ then the default written in code.
 
 import asyncio
 import copy
+import io
 import json
 import logging
 import os
@@ -962,8 +963,8 @@ def test_a_late_answer_cannot_change_a_replaced_entry(monkeypatch, answer):
         def __exit__(self, *args):
             pass
 
-        def read(self, limit):
-            return b'{"schemaVersion":1,"version":11,"experiments":{}}'
+        def __init__(self):
+            self.read1 = io.BytesIO(b'{"schemaVersion":1,"version":11,"experiments":{}}').read1
 
     class Opener:
         def open(self, *args, **kwargs):
@@ -1000,14 +1001,14 @@ def test_the_entry_check_and_install_are_atomic(monkeypatch):
     class Response:
         status = 200
         def __init__(self, version):
-            self.version = version
+            self.read1 = io.BytesIO(
+                json.dumps({"schemaVersion": 1, "version": version, "experiments": {}}).encode()
+            ).read1
             self.headers = {"ETag": f'"v{version}"', "Cache-Control": "max-age=300"}
         def __enter__(self):
             return self
         def __exit__(self, *args):
             pass
-        def read(self, limit):
-            return json.dumps({"schemaVersion": 1, "version": self.version, "experiments": {}}).encode()
 
     class Opener:
         def open(self, *args, **kwargs):
@@ -1053,7 +1054,9 @@ def rules_transport(monkeypatch):
     class Response:
         def __init__(self, status, interval, version):
             self.status = status
-            self.version = version
+            self.read1 = io.BytesIO(
+                json.dumps({"schemaVersion": 1, "version": version, "experiments": {}}).encode()
+            ).read1
             self.headers = Message()
             self.headers["Cache-Control"] = f"max-age={interval}"
             self.headers["Retry-After"] = str(interval)
@@ -1067,8 +1070,6 @@ def rules_transport(monkeypatch):
             return self
         def __exit__(self, *args):
             pass
-        def read(self, limit):
-            return json.dumps({"schemaVersion": 1, "version": self.version, "experiments": {}}).encode()
 
     class Opener:
         def open(self, *args, **kwargs):
@@ -1166,6 +1167,67 @@ def test_refresh_joins_the_in_flight_poll(monkeypatch, rules_transport, status, 
     assert client.document["version"] == 12
 
 
+def test_a_progressing_response_body_expires_and_releases_the_request_slot(monkeypatch, rules_transport):
+    from moda.experiments import _rules
+
+    client, answers, sent, now, _, release = rules_transport
+    client._timeout = 3
+    answers.extend([(200, 30, 11), (200, 30, 12)])
+    release.set()
+    opener = _rules._opener()
+    open_response = opener.open
+
+    def drip_first_response(*args, **kwargs):
+        response = open_response(*args, **kwargs)
+        if len(sent) == 1:
+            def read_one_byte(limit):
+                now[0] += 1
+                return b" "
+
+            response.read1 = read_one_byte
+        return response
+
+    monkeypatch.setattr(opener, "open", drip_first_response)
+    monkeypatch.setattr(_rules, "_opener", lambda: opener)
+    assert not client.refresh()
+    assert now[0] == 103
+    assert client._attempted.is_set()
+    assert client.document is None
+    assert not client.refresh()
+    assert len(sent) == 1
+    now[0] += 30
+    assert client.refresh()
+    assert client.document["version"] == 12
+
+
+def test_poll_join_timeout_does_not_signal_the_first_attempt(monkeypatch, rules_transport):
+    client, answers, _, _, entered, release = rules_transport
+    client._timeout = 0.01
+    answers.append((200, 30, 11))
+    explicit = threading.Thread(target=client.refresh)
+    explicit.start()
+    poll_timed_out = threading.Event()
+
+    def after_poll(ok):
+        poll_timed_out.set()
+        return 30
+
+    monkeypatch.setattr(client, "_delay", after_poll)
+    try:
+        assert entered.wait(5)
+        client.start()
+        assert poll_timed_out.wait(5)
+        assert not client._attempted.is_set()
+        release.set()
+        assert client.wait(5)
+    finally:
+        release.set()
+        explicit.join(5)
+        client.stop()
+        if client._thread is not None:
+            client._thread.join(5)
+
+
 def test_a_logging_callback_can_refresh_without_blocking(rules_transport):
     from moda.experiments import _rules
 
@@ -1238,7 +1300,7 @@ def test_reconfiguration_does_not_join_the_old_clients_request(rules_transport):
     old = state._client
     try:
         assert entered.wait(5)
-        state.configure(**config)
+        state.configure(**config, environment="staging")
         assert state.wait(1)
         assert state.document()["version"] == 12
     finally:

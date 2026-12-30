@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
+from http.client import HTTPResponse
 from typing import Any, Dict, Mapping, Optional, Union
 
 from moda.experiments._contract import SCHEMA_VERSION
@@ -279,7 +280,6 @@ class RulesClient:
             with _suppress_instrumentation():
                 while not stop.is_set():
                     ok = self._fetch()
-                    self._attempted.set()
                     if ok and self._interval <= 0:
                         return  # fetch once: a script or a serverless function
                     if stop.wait(self._delay(ok)):
@@ -333,6 +333,7 @@ class RulesClient:
             with self._lock:
                 if self._in_flight is request:
                     self._in_flight = None
+                self._attempted.set()
                 request.done.set()
 
     def _download(self) -> bool:
@@ -351,11 +352,12 @@ class RulesClient:
                     loaded = self._loaded
                     if loaded.etag:
                         request.add_header("If-None-Match", loaded.etag)
+                deadline = time.monotonic() + self._timeout
                 with opener.open(request, timeout=self._timeout) as response:
                     status = response.status
                     etag = response.headers.get("ETag")
                     max_age = _max_age(response.headers.get("Cache-Control"))
-                    body = response.read(MAX_DOCUMENT_BYTES + 1)
+                    body = _read_document(response, deadline) if status == 200 else b""
             except urllib.error.HTTPError as error:
                 if error.code == 304:
                     max_age = _max_age(error.headers.get("Cache-Control")) if error.headers else None
@@ -420,6 +422,22 @@ class RulesClient:
         self._thread = None
         if self._closed:
             self._stop.set()
+
+
+def _read_document(response: HTTPResponse, deadline: float) -> bytearray:
+    # urllib's socket timeout limits inactivity. Read one buffer at a time so
+    # a body that keeps making progress also has a time limit.
+    body = bytearray()
+    while len(body) <= MAX_DOCUMENT_BYTES:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the rules download exceeded its time budget")
+        chunk = response.read1(min(64 * 1024, MAX_DOCUMENT_BYTES + 1 - len(body)))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the rules download exceeded its time budget")
+        if not chunk:
+            break
+        body.extend(chunk)
+    return body
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
