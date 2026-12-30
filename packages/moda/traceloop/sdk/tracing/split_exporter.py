@@ -3,7 +3,8 @@
 import logging
 import time
 from collections.abc import Mapping
-from typing import List, Optional, Sequence, Tuple
+from itertools import chain
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -49,7 +50,7 @@ class SplittingSpanExporter(OTLPSpanExporter):
             if oversized_bytes and not sent:
                 logger.warning(
                     "Moda could not send span %r (span ID %016x): it is %d bytes, and a request can have at most %d.",
-                    part[0].name,
+                    part[0].name[:100],
                     part[0].get_span_context().span_id,
                     oversized_bytes,
                     MAX_REQUEST_BYTES,
@@ -78,6 +79,7 @@ def _split(spans: Sequence[ReadableSpan]) -> Optional[List[Tuple[List[ReadableSp
     """
     Returns the spans of each request to send, or None to send them all in one.
 
+    A trace stays in one request if it fits in one.
     A span that is too large on its own is returned with its size. Those come last, because a
     server with a higher limit can still accept them and Moda's refusal must not delay the others.
     """
@@ -85,21 +87,30 @@ def _split(spans: Sequence[ReadableSpan]) -> Optional[List[Tuple[List[ReadableSp
         if _at_most(spans) <= MAX_REQUEST_BYTES or encode_spans(spans).ByteSize() <= MAX_REQUEST_BYTES:
             return None
 
-        parts: List[Tuple[List[ReadableSpan], int]] = []
+        # Moda reads some properties of a call from other spans of its trace in the same request.
+        traces: Dict[int, List[Tuple[ReadableSpan, int]]] = {}
         oversized: List[Tuple[List[ReadableSpan], int]] = []
-        part: List[ReadableSpan] = []
-        part_bytes = 0
         for span in spans:
             # Includes the resource, which spans in one request share, so a part is never above its sum.
             span_bytes = encode_spans([span]).ByteSize()
             if span_bytes > MAX_REQUEST_BYTES:
                 oversized.append(([span], span_bytes))
-                continue
-            if part and part_bytes + span_bytes > MAX_REQUEST_BYTES:
-                parts.append((part, 0))
-                part, part_bytes = [], 0
-            part.append(span)
-            part_bytes += span_bytes
+            else:
+                traces.setdefault(span.get_span_context().trace_id, []).append((span, span_bytes))
+
+        parts: List[Tuple[List[ReadableSpan], int]] = []
+        part: List[ReadableSpan] = []
+        part_bytes = 0
+        for trace in traces.values():
+            trace_bytes = sum(span_bytes for _, span_bytes in trace)
+            for index, (span, span_bytes) in enumerate(trace):
+                # Start a request with the trace if that keeps it whole, and otherwise when the next span doesn't fit.
+                whole = index == 0 and trace_bytes <= MAX_REQUEST_BYTES
+                if part and part_bytes + (trace_bytes if whole else span_bytes) > MAX_REQUEST_BYTES:
+                    parts.append((part, 0))
+                    part, part_bytes = [], 0
+                part.append(span)
+                part_bytes += span_bytes
         if part:
             parts.append((part, 0))
         return parts + oversized
@@ -114,15 +125,15 @@ def _at_most(spans: Sequence[ReadableSpan]) -> int:
     total = 0
     shared = {}
     for span in spans:
-        shared[id(span.resource)] = span.resource
-        shared[id(span.instrumentation_scope)] = span.instrumentation_scope
+        # Encoded once for each pair at most.
+        shared[id(span.resource), id(span.instrumentation_scope)] = (span.resource, span.instrumentation_scope)
         total += _SPAN_BYTES + _value_at_most(span.name) + _value_at_most(span.attributes)
         total += _value_at_most(span.status.description) + _value_at_most(span.get_span_context().trace_state)
         for event in span.events:
             total += _FIELD_BYTES + _value_at_most(event.name) + _value_at_most(event.attributes)
         for link in span.links:
             total += 2 * _FIELD_BYTES + _value_at_most(link.attributes)
-    for holder in shared.values():
+    for holder in chain.from_iterable(shared.values()):
         for field in ("name", "version", "schema_url", "attributes"):
             total += _FIELD_BYTES + _value_at_most(getattr(holder, field, None))
     return total

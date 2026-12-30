@@ -76,7 +76,7 @@ def exporter_with_custom_span_processor():
 
 
 @pytest.fixture(scope="function")
-def exporter_with_custom_span_postprocess_callback(exporter):
+def exporter_with_custom_span_postprocess_callback():
     if hasattr(TracerWrapper, "instance"):
         _trace_wrapper_instance = TracerWrapper.instance
         del TracerWrapper.instance
@@ -93,8 +93,11 @@ def exporter_with_custom_span_postprocess_callback(exporter):
                 ) and isinstance(value, str):
                     attributes[key] = "REDACTED"  # Modify the attributes directly
 
+    # Not the shared exporter: this processor outlives the test, and would export other tests' spans to it.
+    exporter = InMemorySpanExporter()
     Traceloop.init(
         exporter=exporter,
+        disable_batch=True,
         span_postprocess_callback=span_postprocess_callback,
     )
 

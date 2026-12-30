@@ -13,11 +13,13 @@ import pytest
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter as GRPCExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter as HTTPExporter
+from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from opentelemetry.trace import Link, Status, StatusCode
 
 from traceloop.sdk.tracing import split_exporter
@@ -90,6 +92,9 @@ def settings(monkeypatch):
     for name in ("COMPRESSION", "TRACES_COMPRESSION", "TIMEOUT", "TRACES_TIMEOUT"):
         monkeypatch.delenv(f"OTEL_EXPORTER_OTLP_{name}", raising=False)
     monkeypatch.setattr("random.uniform", lambda low, high: 0.05)  # the exporter's backoff
+    # As span processors do. Otherwise the requests instrumentation records these exports in other tests' spans.
+    with suppress_instrumentation():
+        yield
 
 
 def make_spans(*sizes, resource=None):
@@ -167,6 +172,46 @@ def test_each_span_of_a_large_batch_arrives_once_and_unchanged(server):
     assert received == sent
 
 
+def make_trace(tracer, name, *sizes):
+    with tracer.start_as_current_span(f"{name}-root", attributes={"content": "x" * sizes[0]}):
+        for index, size in enumerate(sizes[1:]):
+            tracer.start_span(f"{name}-{index}", attributes={"content": "x" * size}).end()
+
+
+def test_trace_that_fits_in_one_request_is_not_split(server):
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    tracer = provider.get_tracer("test")
+    make_trace(tracer, "a", 1_000_000, 2_000_000)
+    make_trace(tracer, "b", 10, 1_500_000, 1_500_000)
+    make_trace(tracer, "large", 10, 3_000_000, 3_000_000)
+    spans = list(memory.get_finished_spans())
+    mixed = spans[::2] + spans[1::2]  # traces that ran at the same time
+
+    assert init_spans_exporter(server.url, {}).export(mixed) is SpanExportResult.SUCCESS
+
+    assert sorted(server.arrived) == sorted(span.name for span in spans)
+    for trace, requests in (("a", 1), ("b", 1), ("large", 2)):
+        assert sum(any(name.startswith(trace) for name in request[3]) for request in server.requests) == requests
+
+
+def test_scope_shared_by_two_resources_is_counted_for_each():
+    scope = InstrumentationScope("s", attributes={"note": "x" * 1_000_000})
+    spans = [
+        ReadableSpan(
+            "call",
+            context=make_spans(1)[0].get_span_context(),
+            resource=Resource({"index": index}),
+            instrumentation_scope=scope,
+            start_time=1,
+            end_time=2,
+        )
+        for index in range(6)
+    ]
+    assert split_exporter._at_most(spans) >= encode_spans(spans).ByteSize()
+
+
 def test_oversized_span_does_not_take_down_the_others(server, caplog):
     spans = make_spans(100, 3_000_000, 6_000_000, 100, 3_000_000, 100)
 
@@ -180,6 +225,18 @@ def test_oversized_span_does_not_take_down_the_others(server, caplog):
     assert f"{spans[2].get_span_context().span_id:016x}" in warnings[0]
     assert str(len(encoded([spans[2]]))) in warnings[0]
     assert SECRET.strip() not in caplog.text
+
+
+def test_warning_shortens_a_long_span_name(server, caplog):
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    provider.get_tracer("test").start_span("n" * 6_000_000).end()
+
+    init_spans_exporter(server.url, {}).export(memory.get_finished_spans())
+
+    warning = next(record.getMessage() for record in caplog.records if record.name == LOGGER)
+    assert len(warning) < 300
 
 
 def test_oversized_span_still_reaches_a_server_with_a_higher_limit(server, caplog):
