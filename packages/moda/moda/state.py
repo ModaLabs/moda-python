@@ -66,7 +66,7 @@ from opentelemetry.trace import Span
 from moda.experiments._rules import USER_AGENT, _suppress_instrumentation
 from traceloop.sdk import DEFAULT_ENDPOINT
 from traceloop.sdk.config import is_tracing_enabled
-from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_CHARS, SpanStateEvents
+from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_CHARS, SpanStateEvents, authorization_of
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -356,8 +356,7 @@ def _use_init_settings(
     api_key: Optional[str], endpoint: Optional[str], enabled: bool, headers: Optional[Mapping[str, str]] = None
 ) -> None:
     # Headers given to moda.init replace the key for traces, so they do here too.
-    authorization = next((value for name, value in (headers or {}).items() if name.lower() == "authorization"), None)
-    _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled, authorization=authorization)
+    _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled, authorization=authorization_of(headers))
 
 
 def _moda_is_on() -> bool:
@@ -407,6 +406,11 @@ _STORE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", re.ASCII)
 _WRITE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 
 
+def _depth(value: Any) -> int:
+    children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return max((1 + _depth(child) for child in children), default=0)
+
+
 def _would_be_stored(wire: Mapping[str, Any]) -> bool:
     """Whether ingest is sure to accept the write. It says nothing about an event it refuses.
 
@@ -420,6 +424,8 @@ def _would_be_stored(wire: Mapping[str, Any]) -> bool:
     now = time.time()
     return (
         has_content
+        and isinstance(wire.get("fields", {}), dict)
+        and all(_depth(wire.get(name)) <= _MAX_DEPTH for name in ("value", "fields", "before"))
         and _STORE.fullmatch(wire["store"]) is not None
         and _WRITE_ID.fullmatch(wire["writeId"]) is not None
         and wire["key"] != "*"
@@ -460,7 +466,7 @@ class StateWriter:
 
     Args:
         api_key: Defaults to the key given to `moda.init`, or MODA_API_KEY.
-        endpoint: Any HTTPS endpoint `moda.init` accepts. Defaults to the one it was given.
+        endpoint: Any HTTPS endpoint `moda.init` accepts. Defaults to the one it uses.
         stores: Only these stores are sent. Writes to others are dropped silently.
         redact: Called with a copy of each write before it leaves. Return it,
             changed or not, or None to drop it. If the hook raises, the write is dropped.
@@ -473,7 +479,8 @@ class StateWriter:
             that Moda's exporter sends with this writer's key and endpoint; only Moda
             gets the event. False is none. True, or a function that returns true for
             a span, also adds events to other spans, where every exporter of the span
-            gets them. Writes that a span cannot carry go over HTTP.
+            gets them, and where later events can push them out of a span that
+            fills up. Writes that a span cannot carry go over HTTP.
         timeout: Seconds each request may take to connect, or to answer.
         on_error: Called with each `StateWriteError`, on the calling or the sending
             thread. By default the first of each kind is logged as a warning.
@@ -515,12 +522,12 @@ class StateWriter:
         self._authorization = ""
         # A writer with no key of its own is off whenever moda.init is.
         self._follows_init = not api_key
-        # The same order as moda.init: a key in code wins, and MODA_BASE_URL wins over an endpoint in code.
+        # What the writer is given wins. The rest is as moda.init resolves it: MODA_BASE_URL wins over its endpoint.
         key = api_key or _init_settings.get("api_key") or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY")
         target = (
-            os.getenv("MODA_BASE_URL")
+            endpoint
+            or os.getenv("MODA_BASE_URL")
             or os.getenv("TRACELOOP_BASE_URL")
-            or endpoint
             or _init_settings.get("endpoint")
             or DEFAULT_ENDPOINT
         )
@@ -674,8 +681,9 @@ class StateWriter:
     # ---------------------------------------------------------------- sending
 
     def flush(self, timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
-        """Wait until every write queued so far has been sent, or dropped and reported.
+        """Wait until every write queued for HTTP so far has been sent, or dropped and reported.
 
+        Writes on a span are not in this queue. `moda.flush` sends finished spans too.
         Never raises. False when `timeout` seconds pass first; sending goes on in the background.
         """
         deadline = None if timeout is None else time.monotonic() + _number(timeout, _FLUSH_TIMEOUT, 0, 86400)
@@ -697,7 +705,7 @@ class StateWriter:
         return self._finished >= target
 
     async def flush_async(self, timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
-        """`flush` for asyncio code: does not block the event loop."""
+        """`flush` for asyncio code: does not block the event loop. For spans too, `asyncio.to_thread(moda.flush)`."""
         return await asyncio.to_thread(self.flush, timeout)
 
     def _start_thread(self) -> bool:
@@ -746,6 +754,8 @@ class StateWriter:
         if not batch:
             return
         try:
+            if self._is_off():
+                return  # turned off since: what was waiting stays in the app too
             # One body for every attempt: a repeat carries the same IDs, times and sequences.
             body = _BODY_START + b",".join(batch) + _BODY_END
             for attempt in range(_ATTEMPTS):
@@ -795,12 +805,12 @@ class StateWriter:
             result = json.loads(answer)
             rejected = result.get("rejected") or []
             reasons = sorted({str(item.get("reason")) for item in rejected})
-            missing = count - int(result["accepted"]) - len(rejected)
+            missing = count - int(result["accepted"]) - len({item["index"] for item in rejected})
         except Exception as error:
             raise StateWriteError("Moda state writes got an answer that is not Moda's", count) from error
-        if missing > 0:
-            message = "Moda did not confirm every state write"
-            self._report(StateWriteError(message, missing), message)
+        if missing:
+            message = "Moda's answer does not account for every state write"
+            self._report(StateWriteError(message, max(0, missing)), message)
         if rejected:
             message = f"Moda rejected state writes: {', '.join(reasons)}"
             self._report(StateWriteError(message, len(rejected)), message)
@@ -844,8 +854,9 @@ def record_state_write(write: Optional[StateWrite] = None, /, **fields: Unpack[S
 
 
 def flush_state_writes(timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
-    """Wait until every writer has sent its queued writes. `moda.flush()` does this too.
+    """Wait until every writer has sent the writes it queued for HTTP.
 
+    Writes on a span are not in these queues. `moda.flush` does this and sends finished spans too.
     Never raises. False when `timeout` seconds pass first; sending goes on in the background.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -855,7 +866,10 @@ def flush_state_writes(timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
 
 
 async def flush_state_writes_async(timeout: Optional[float] = _FLUSH_TIMEOUT) -> bool:
-    """`flush_state_writes` for asyncio code: does not block the event loop."""
+    """`flush_state_writes` for asyncio code: does not block the event loop.
+
+    To send finished spans, and the writes they carry, too, use `await asyncio.to_thread(moda.flush)`.
+    """
     return await asyncio.to_thread(flush_state_writes, timeout)
 
 

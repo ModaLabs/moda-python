@@ -1,4 +1,7 @@
+import asyncio
 import contextvars
+import functools
+import gc
 import json
 import threading
 
@@ -11,6 +14,7 @@ from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 import traceloop.sdk.tracing.tracing as tracing
+import moda
 from moda import state
 
 ROW = {"store": "memories", "op": "upsert"}
@@ -184,9 +188,10 @@ def test_a_write_another_exporters_span_would_cut_goes_over_http(turn, ingest, m
     assert not span.events and ingest.writes[0]["value"] == "x" * 100
 
 
-def test_a_span_moda_skips_goes_over_http(turn, ingest, make_writer, monkeypatch):
+@pytest.mark.parametrize("choice", [None, True])
+def test_a_span_moda_skips_goes_over_http(turn, ingest, make_writer, monkeypatch, choice):
     monkeypatch.setattr(tracing.NativeDuplicates, "skips", lambda self, context: True)
-    writer = make_writer()
+    writer = make_writer(span_events=choice)
     with turn():
         writer.record_state_write(**ROW, key="k", value=1)
     assert writer.flush(10) and len(ingest.writes) == 1
@@ -198,6 +203,8 @@ def test_a_span_moda_skips_goes_over_http(turn, ingest, make_writer, monkeypatch
         {"op": "upsert"},
         {"op": "update"},
         {"op": "update", "value": "text"},
+        {"value": 1, "fields": "text"},
+        {"value": functools.reduce(lambda inner, _: {"child": inner}, range(33), 1)},
         {"value": 1, "store": "a b"},
         {"value": 1, "key": "*"},
         {"value": 1, "write_id": "has space"},
@@ -266,3 +273,80 @@ def test_a_span_that_will_not_be_exported_goes_over_http(turn, ingest, make_writ
     assert [write["value"] for write in ingest.writes] == [1, 2, 3, 4]
     assert ingest.writes[2]["traceId"] == "1234567890abcdef" * 2
     assert "traceId" not in ingest.writes[3]
+
+
+def test_writes_of_a_span_that_never_ends_are_freed(ingest, make_writer):
+    processor = moda_processor(ingest.url)
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    writer = make_writer()
+    span = provider.get_tracer("t").start_span("abandoned")
+    with trace.use_span(span):
+        writer.record_state_write(**ROW, key="k", value=1)
+    waiting = processor._moda_state_events._waiting
+    assert len(waiting) == 1
+    del span
+    gc.collect()
+    assert not waiting
+
+
+def test_moda_flush_sends_writes_on_finished_spans(turn, ingest, make_writer, monkeypatch):
+    """`flush_state_writes_async` waits for the HTTP queue only, so asyncio code needs `to_thread(moda.flush)`."""
+    processor = tracing.get_default_span_processor(
+        api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}
+    )
+
+    class Instance:
+        flush = staticmethod(processor.force_flush)
+
+    monkeypatch.setitem(moda.flush.__globals__, "_moda_instance", Instance)
+    writer = make_writer()
+
+    async def main():
+        with turn(processors=[processor]):
+            writer.record_state_write(**ROW, key="k", value=1)
+        assert await state.flush_state_writes_async()
+        assert not events(turn.exporter)
+        await asyncio.to_thread(moda.flush)
+
+    asyncio.run(main())
+    assert [write["key"] for write in events(turn.exporter)] == ["k"]
+
+
+def test_a_batch_with_much_state_is_sent_in_several_requests(ingest, make_writer):
+    """With the real exporter: ingest refuses a request over 5 MB, and its traces with it."""
+    processor = tracing.get_default_span_processor(
+        api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}
+    )
+    ingest.respond = lambda n: (200, "")
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    writer = make_writer()
+    for turn in range(24):
+        with provider.get_tracer("t").start_as_current_span("turn"):
+            for i in range(4):
+                writer.record_state_write(**ROW, key=f"{turn}/{i}", value="x" * 60_000)
+    processor.force_flush()
+    assert {path for path, _, _ in ingest.requests} == {"/v1/traces"}
+    sizes = [len(body) for _, _, body in ingest.requests]
+    assert max(sizes) < 1_300_000 and len(sizes) < 24
+    bodies = b"".join(body for _, _, body in ingest.requests)
+    assert all(f'"key":"{turn}/{i}"'.encode() in bodies for turn in range(24) for i in range(4))
+    processor.shutdown()
+
+
+def test_span_postprocess_callback_can_filter_the_writes(turn, ingest, make_writer):
+    seen = []
+
+    def scrub(span):
+        seen.extend(event.name for event in span.events)
+        span._events = []
+
+    processor = tracing.get_default_span_processor(
+        disable_batch=True, api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}, before_end=scrub
+    )
+    writer = make_writer()
+    with turn(processors=[processor]):
+        writer.record_state_write(**ROW, key="k", value="PRIVATE")
+    assert seen == [state.STATE_WRITE_EVENT]
+    assert len(turn.exporter.get_finished_spans()) == 1 and not events(turn.exporter)

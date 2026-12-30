@@ -287,17 +287,23 @@ they are refused with a 404, which is logged.
 - **It returns at once and never raises**, from any thread or asyncio task. A
   background thread sends writes in batches and tries each batch three times.
   Failures are logged by the `moda.state` logger, or go to `on_error`.
-- **`moda.flush()` waits for them**, up to 30 seconds, and so does a normal
-  interpreter exit, up to 10. In asyncio code, `await
-  moda.state.flush_state_writes_async()` does not block the event loop. Call
-  `moda.flush()` before `os._exit`, at the end of a `multiprocessing` worker,
-  and before a sandbox is killed: none of those run exit handlers.
+- **Before a process ends, end your spans and call `moda.flush()`.** It sends
+  finished spans, with the writes they carry, and waits up to 30 seconds for the
+  writes queued for HTTP. In asyncio code, use `await
+  asyncio.to_thread(moda.flush)`, which does not block the event loop.
+  `moda.state.flush_state_writes_async()` waits only for the HTTP queue, not for
+  spans. A normal interpreter exit flushes too, waiting up to 10 seconds for
+  queued writes; `os._exit`, a `multiprocessing` worker that ends and a killed
+  sandbox do not.
 - **Inside a span that Moda exports**, the write is sent with that span, when
   it ends, as a `moda.state_write` event. Only Moda gets the event: it is not on
   the span that your other exporters see. If the write names no user or
   conversation, it gets those of the span. To report shared state from a span
   that has a user, use a writer with `span_events=False`. Under any other span,
   or with a custom `exporter`, the write goes over HTTP with the span's trace ID.
+  `span_events=True` also puts writes on such spans: only use it if they reach
+  Moda. Every exporter of the span then gets them, and a span that fills up with
+  later events can lose them.
 - **Fields named like credentials are never sent.** A field is removed, at any
   depth, if its name contains `token`, `secret`, `password`, `passwd`, `api_key`,
   `authorization`, `cookie`, `refresh`, `access_key`, `private_key`,
@@ -315,9 +321,11 @@ they are refused with a 404, which is logged.
 
   moda.configure_state_writes(redact=redact)
   ```
-- **State writes do not follow the content tracing switch.**
-  `TRACELOOP_TRACE_CONTENT=false` does not stop them. `moda.init(enabled=False)`
-  and `TRACELOOP_TRACING_ENABLED=false` do, unless you pass `api_key` to the writer.
+- **Turning content tracing off does not stop state writes.** With
+  `TRACELOOP_TRACE_CONTENT=false`, Moda leaves prompts and output out of your
+  traces, but each write you report is still sent with its content, because your
+  code reports it explicitly. `moda.init(enabled=False)`
+  and `TRACELOOP_TRACING_ENABLED=false` do stop them, unless you pass `api_key` to the writer.
 - **Limits:** 64 KiB for `value`, `fields` and `before` together, and 32 levels
   of nesting. At most 5,000 writes or 64 MiB wait to be sent. What does not fit
   is dropped and reported.

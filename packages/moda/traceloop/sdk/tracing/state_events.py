@@ -7,20 +7,31 @@ get the agent's state, and OpenTelemetry silently drops events past its limits.
 import copy
 import weakref
 from collections import deque
-from typing import Deque, Dict, Mapping, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from opentelemetry.sdk.trace import Event, ReadableSpan, Span
+from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.sdk.util import BoundedList
 from opentelemetry.trace import SpanContext
 
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
 
-#: Ingest refuses a trace request over 5 MB, so one span carries only this much state.
+#: Ingest refuses a trace request over 5 MB, traces and all. So one span carries only
+#: this much state, and one request only this much, which leaves room for the traces.
 MAX_SPAN_STATE_CHARS = 256 * 1024
+MAX_REQUEST_STATE_CHARS = 1024 * 1024
+
+Export = Callable[[Sequence[ReadableSpan]], SpanExportResult]
 
 
 def _key(context: SpanContext) -> Tuple[int, int]:
     return context.trace_id, context.span_id
+
+
+def authorization_of(headers: Optional[Mapping[str, str]]) -> Optional[str]:
+    """The `Authorization` a request with these headers carries: of names that differ in case, the last."""
+    found = [value for name, value in (headers or {}).items() if name.lower() == "authorization"]
+    return found[-1] if found else None
 
 
 class SpanStateEvents:
@@ -33,9 +44,7 @@ class SpanStateEvents:
     def __init__(self, endpoint: str, headers: Mapping[str, str], duplicates: NativeDuplicates) -> None:
         #: Where the processor's spans go, for a writer to compare with its own destination.
         self.endpoint = endpoint
-        self.authorization: Optional[str] = next(
-            (value for name, value in (headers or {}).items() if name.lower() == "authorization"), None
-        )
+        self.authorization = authorization_of(headers)
         self._duplicates = duplicates
         self._waiting: Dict[Tuple[int, int], Deque[Event]] = {}
 
@@ -76,4 +85,28 @@ class SpanStateEvents:
         events.dropped = span.dropped_events
         carrying = copy.copy(span)
         carrying._events = events
+        carrying._moda_state_chars = sum(  # type: ignore[attr-defined]
+            len(str(value)) for event in added for value in (event.attributes or {}).values()
+        )
         return carrying
+
+    def split(self, export: Export) -> Export:
+        """`export`, in more than one request when a batch carries much state. Other batches are unchanged."""
+
+        def splitting(spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            requests: List[List[ReadableSpan]] = [[]]
+            carried = 0
+            for span in spans:
+                size = getattr(span, "_moda_state_chars", 0)
+                if size and carried and carried + size > MAX_REQUEST_STATE_CHARS:
+                    requests.append([])
+                    carried = 0
+                requests[-1].append(span)
+                carried += size
+            if len(requests) == 1:
+                return export(spans)
+            results = [export(request) for request in requests]
+            failed = any(result is not SpanExportResult.SUCCESS for result in results)
+            return SpanExportResult.FAILURE if failed else SpanExportResult.SUCCESS
+
+        return splitting

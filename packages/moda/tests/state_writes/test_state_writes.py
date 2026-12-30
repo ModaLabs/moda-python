@@ -132,12 +132,13 @@ def test_an_answer_that_is_not_modas(ingest, make_writer, errors, answer):
     assert errors == ["Moda state writes got an answer that is not Moda's"]
 
 
-def test_writes_the_answer_does_not_account_for_are_reported(ingest, make_writer, errors):
-    ingest.respond = lambda n: (202, '{"accepted":0,"rejected":[]}')
+@pytest.mark.parametrize("answer", ['{"accepted":0,"rejected":[]}', '{"accepted":2,"rejected":[]}'])
+def test_an_answer_that_does_not_account_for_every_write_is_reported(ingest, make_writer, errors, answer):
+    ingest.respond = lambda n: (202, answer)
     writer = make_writer()
     writer.record_state_write(**ROW, value=1)
     assert writer.flush(10)
-    assert errors == ["Moda did not confirm every state write"]
+    assert errors == ["Moda's answer does not account for every state write"]
 
 
 def test_flush_keeps_its_deadline_when_no_thread_can_start(ingest, make_writer, monkeypatch):
@@ -552,7 +553,10 @@ def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
     assert resolved() == ("init-key", "https://proxy.example/moda/v1/state-writes")
     assert resolved(api_key=" own ", endpoint="https://own.example") == ("own", "https://own.example/v1/state-writes")
     monkeypatch.setenv("MODA_BASE_URL", "https://env.example/")
-    assert resolved(endpoint="https://own.example") == ("init-key", "https://env.example/v1/state-writes")
+    assert resolved() == ("init-key", "https://env.example/v1/state-writes")
+    monkeypatch.setenv("MODA_BASE_URL", "grpcs://trace.example")
+    assert resolved(endpoint="https://own.example") == ("init-key", "https://own.example/v1/state-writes")
+    monkeypatch.delenv("MODA_BASE_URL")
     state._use_init_settings("init-key", None, False)
     assert resolved() == ("", None)
     assert resolved(api_key="own")[0] == "own"
@@ -560,7 +564,8 @@ def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
 
 
 def test_headers_given_to_init_replace_its_key(ingest):
-    headers = {"authorization": "Bearer header-key"}
+    # Of names that differ in case, the exporter's HTTP client sends the last.
+    headers = {"Authorization": "Bearer first", "authorization": "Bearer header-key"}
     state._use_init_settings("init-key", ingest.url, True, headers)
     state.StateWriter().record_state_write(**ROW, value=1)
     state.StateWriter(api_key="own").record_state_write(**ROW, value=1)
@@ -571,7 +576,8 @@ def test_headers_given_to_init_replace_its_key(ingest):
 @pytest.mark.parametrize("switch", ["init", "environment"])
 def test_turning_moda_off_stops_writers_made_before(ingest, monkeypatch, switch):
     state._use_init_settings("init-key", ingest.url, True)
-    follows, own = state.StateWriter(), state.StateWriter(api_key="own")
+    follows, own = state.StateWriter(flush_delay=60), state.StateWriter(api_key="own")
+    follows.record_state_write(**ROW, value="waiting when turned off")
     if switch == "init":
         state._use_init_settings("init-key", ingest.url, False)
     else:
