@@ -1,5 +1,5 @@
 {
-  "about": "Vapi's documented end-of-call report (https://docs.vapi.ai/server-url/end-of-call-report) with made-up data, and what both Moda SDKs must record for it. Shared by moda-python and moda-node: change both copies together. In `expected`, `messages` lists the child spans in order; the span at position N has `moda.message_order` N. It starts at `time`, in epoch milliseconds: 1 ms after the message before it if the report gives both the same time.",
+  "about": "Vapi's documented end-of-call report (https://docs.vapi.ai/server-url/end-of-call-report) with made-up data, and what both Moda SDKs must record for it. Shared by moda-python and moda-node: change both copies together. In `expected`, `messages` lists the child spans in order; each has its `moda.message_order` in `order`: the whole seconds from 2020-01-01 to its start, or one more than the order before it if that is not higher. A span starts at `time`, in epoch milliseconds: 1 ms after the message before it if the report gives both the same time.",
   "payload": {
     "message": {
       "type": "end-of-call-report",
@@ -376,6 +376,7 @@
         "span": "vapi.turn.0",
         "role": "assistant",
         "text": "Thanks for calling the bike shop. How can I help?",
+        "order": 159100200,
         "time": 1736937000500,
         "latency": {}
       },
@@ -383,6 +384,7 @@
         "span": "vapi.user.0",
         "role": "user",
         "text": "Is my bike ready? The ticket is A-17.",
+        "order": 159100204,
         "time": 1736937004000
       },
       {
@@ -393,12 +395,14 @@
           "name": "lookupTicket",
           "arguments": "{\"ticket\":\"A-17\"}"
         },
+        "order": 159100206,
         "time": 1736937006900
       },
       {
         "span": "vapi.turn.1",
         "role": "assistant",
         "text": "One moment.",
+        "order": 159100207,
         "time": 1736937007000,
         "latency": {
           "vapi.turn.model_latency_ms": 420,
@@ -415,12 +419,14 @@
           "tool_call_id": "call_ticket",
           "content": "{\"status\":\"ready\",\"total\":42.5}"
         },
+        "order": 159100208,
         "time": 1736937008600
       },
       {
         "span": "vapi.turn.2",
         "role": "assistant",
         "text": "It is ready, and the total is 42.50. Shall I text you the address and hold it at the counter?",
+        "order": 159100209,
         "time": 1736937009400,
         "latency": {}
       },
@@ -428,6 +434,7 @@
         "span": "vapi.user.1",
         "role": "user",
         "text": "Yes.",
+        "order": 159100213,
         "time": 1736937013800
       },
       {
@@ -438,6 +445,7 @@
           "name": "sendAddress",
           "arguments": "{\"ticket\":\"A-17\"}"
         },
+        "order": 159100214,
         "time": 1736937014900
       },
       {
@@ -448,6 +456,7 @@
           "name": "holdBike",
           "arguments": "{\"ticket\":\"A-17\",\"until\":\"18:00\"}"
         },
+        "order": 159100215,
         "time": 1736937014901
       },
       {
@@ -457,6 +466,7 @@
           "tool_call_id": "call_text",
           "content": "{\"ok\":true}"
         },
+        "order": 159100216,
         "time": 1736937015500
       },
       {
@@ -466,12 +476,14 @@
           "tool_call_id": "call_hold",
           "content": "{\"ok\":true}"
         },
+        "order": 159100217,
         "time": 1736937015700
       },
       {
         "span": "vapi.turn.3",
         "role": "assistant",
         "text": "Done. Would you like to speak to the workshop?",
+        "order": 159100218,
         "time": 1736937016400,
         "latency": {
           "vapi.turn.model_latency_ms": 510,
@@ -483,6 +495,7 @@
         "span": "vapi.user.2",
         "role": "user",
         "text": "Yes.",
+        "order": 159100219,
         "time": 1736937019600
       },
       {
@@ -493,6 +506,7 @@
           "name": "transferCall",
           "arguments": "{\"destination\":\"+14155550142\"}"
         },
+        "order": 159100220,
         "time": 1736937020600
       },
       {
@@ -502,12 +516,14 @@
           "tool_call_id": "call_transfer",
           "content": "Transfer initiated."
         },
+        "order": 159100221,
         "time": 1736937020900
       },
       {
         "span": "vapi.turn.4",
         "role": "assistant",
         "text": "Connecting you to the workshop now.",
+        "order": 159100222,
         "time": 1736937021400,
         "latency": {
           "vapi.turn.model_latency_ms": 390,
@@ -521,6 +537,7 @@
         "span": "vapi.user.3",
         "role": "user",
         "text": "Thank you, bye.",
+        "order": 159100223,
         "time": 1736937023500
       }
     ],

@@ -6,7 +6,7 @@ Every message of the call is a span of its own, because Moda stores a message
 under its span's ID and order:
 
 - `moda.conversation_id` and `moda.user_id` put it in the call's conversation;
-- `moda.message_order` is its place in the call;
+- `moda.message_order` puts it after the message before it, and after any earlier call;
 - `moda.external_message_id` tells it apart from a message with the same text.
   A caller says "yes" more than once.
 """
@@ -55,6 +55,10 @@ TRACER_VERSION = "0.1.0"
 _EARLIEST_MS = 946_684_800_000
 # How far a clock can be off. A message further outside its call than this has a wrong time.
 _CLOCK_SKEW_MS = 300_000
+
+# Moda stores a message at this instant plus its `moda.message_order` in seconds.
+_ORDER_EPOCH_MS = 1_577_836_800_000  # 2020-01-01
+_MAX_SPAN_NAME = 128
 
 
 def is_end_of_call_report(payload: dict[str, Any]) -> bool:
@@ -143,12 +147,17 @@ class _CallRecorder:
         # New for every report, so a report that is sent twice is recorded twice.
         self._report_id = uuid4().hex
         self._messages = 0
+        self._last_order = 0
         self._users = 0
         self._pending_latency: dict[str, Any] = {}
 
     def record(self) -> None:
+        # Without a conversation ID, Moda uses the trace as the conversation. The
+        # trace of whoever is processing the webhook can hold other calls.
+        context = None if self._identity["moda.conversation_id"] else trace.set_span_in_context(trace.INVALID_SPAN)
         parent = self._tracer.start_span(
             "vapi.call",
+            context=context,
             kind=SpanKind.INTERNAL,
             attributes={"llm.vendor": "vapi"},
             start_time=self._clock.start * 1_000_000,
@@ -178,10 +187,17 @@ class _CallRecorder:
         start: Any = None,
         end: Any = None,
         following: Any = None,
+        is_message: bool = False,
     ) -> None:
         start_ns, end_ns = self._clock.next(start, end, following)
+        if is_message:
+            # The order counts seconds, so that calls that share a conversation stay apart and in order.
+            self._last_order = max((start_ns // 1_000_000 - _ORDER_EPOCH_MS) // 1000, self._last_order + 1)
+            attributes["moda.message_order"] = self._last_order
+            attributes["moda.external_message_id"] = f"vapi:{self._report_id}:{self._messages}"
+            self._messages += 1
         span = self._tracer.start_span(
-            _encodable(name), context=self._parent_context, kind=SpanKind.INTERNAL, start_time=start_ns
+            _span_name(name), context=self._parent_context, kind=SpanKind.INTERNAL, start_time=start_ns
         )
         _set_attributes(span, {**self._identity, **attributes})
         span.set_status(StatusCode.OK)
@@ -232,15 +248,17 @@ class _CallRecorder:
                 name = f"vapi.user.{self._users}"
                 self._users += 1
 
-        attributes["moda.message_order"] = self._messages
-        attributes["moda.external_message_id"] = f"vapi:{self._report_id}:{self._messages}"
-        self._messages += 1
-        self._child(name, attributes, entry.get("time"), entry.get("end_time"), following)
+        self._child(name, attributes, entry.get("time"), entry.get("end_time"), following, is_message=True)
 
 
 def _encodable(text: str) -> str:
     """The text without half emojis, which fail or empty the export they are in."""
     return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _span_name(name: str) -> str:
+    """A tool's name can be any text. Its span's name is one short line."""
+    return "".join(char if char.isprintable() else "?" for char in name[:_MAX_SPAN_NAME])
 
 
 def _set_attributes(span: Span, attributes: dict[str, Any]) -> None:
@@ -290,18 +308,20 @@ def _transfer_attributes(transfer: VapiTransfer, index: int, send_content: bool)
     record: dict[str, Any] = as_dict(transfer)
     destination = as_dict(record.get("destination"))
     assistant = as_identifier(destination.get("assistantName"))
-    return {
+    attributes: dict[str, Any] = {
         "vapi.transfer.from_assistant": as_identifier(record.get("fromAssistant")),
         "vapi.transfer.to_assistant": as_identifier(record.get("toAssistant")) or assistant,
-        "vapi.transfer.destination": as_identifier(destination.get("number"))
-        or as_identifier(destination.get("sipUri"))
-        or assistant,
-        "vapi.transfer.destination_name": as_identifier(destination.get("name")),
+        "vapi.transfer.destination": assistant,
         "vapi.transfer.mode": as_identifier(record.get("mode")),
         "vapi.transfer.status": as_identifier(record.get("status")),
-        "vapi.transfer.transcript": (as_text(record.get("transcript")) or None) if send_content else None,
         "vapi.transfer.index": index,
     }
+    if send_content:
+        number = as_identifier(destination.get("number")) or as_identifier(destination.get("sipUri"))
+        attributes["vapi.transfer.destination"] = number or assistant
+        attributes["vapi.transfer.destination_name"] = as_identifier(destination.get("name"))
+        attributes["vapi.transfer.transcript"] = as_text(record.get("transcript")) or None
+    return attributes
 
 
 @contextmanager
@@ -346,6 +366,9 @@ def process_vapi_end_of_call_report(
     It never raises: it runs inside your webhook, and a report it cannot read
     must not fail that. It records a report every time it is given one, so if
     Vapi can send you the same report twice, skip the call IDs you have handled.
+
+    The conversation and the user come from the report, so check that the request
+    is from Vapi (its server secret, for example) before you pass it on.
 
     Args:
         payload: The Vapi webhook payload (either real or legacy format).

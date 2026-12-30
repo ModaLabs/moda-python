@@ -66,6 +66,7 @@ class TestProcessVapiEndOfCallReport:
             kind=pytest.importorskip("opentelemetry.trace").SpanKind.INTERNAL,
             attributes={"llm.vendor": "vapi"},
             start_time=ANY,
+            context=ANY,
         )
 
         # Should set conversation ID
@@ -126,6 +127,7 @@ class TestProcessVapiEndOfCallReport:
             kind=pytest.importorskip("opentelemetry.trace").SpanKind.INTERNAL,
             attributes={"llm.vendor": "vapi"},
             start_time=ANY,
+            context=ANY,
         )
 
     def test_handles_missing_customer_gracefully(self, mock_tracer):

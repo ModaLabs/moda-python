@@ -93,9 +93,9 @@ class TestSharedFixture:
         spans = messages(record(payload))
 
         assert [span.name for span in spans] == [message["span"] for message in EXPECTED["messages"]]
-        for order, (span, message) in enumerate(zip(spans, EXPECTED["messages"])):
+        for span, message in zip(spans, EXPECTED["messages"]):
             attributes = dict(span.attributes)
-            assert attributes["moda.message_order"] == order
+            assert attributes["moda.message_order"] == message["order"]
             assert span.start_time == message["time"] * 1_000_000
             side = "completions" if message["role"] == "assistant" else "prompts"
             assert attributes[f"llm.{side}.0.role"] == message["role"]
@@ -156,6 +156,19 @@ class TestSharedFixture:
         assert not ids[0] & ids[1]
         assert first[0].context.trace_id != second[0].context.trace_id
 
+    def test_calls_that_share_a_conversation_do_not_mix(self, record, payload):
+        """Moda sorts the messages of a conversation by their order, whatever call they are from."""
+        later = copy.deepcopy(payload)
+        report = later["message"]
+        report["startedAt"], report["endedAt"] = "2025-01-15T10:32:00.000Z", "2025-01-15T10:32:32.000Z"
+        for message in report["artifact"]["messages"]:
+            message["time"] += 120_000
+        options = {"conversation_id": "session"}
+        orders = [[span.attributes["moda.message_order"] for span in messages(record(report, options))]
+                  for report in (payload, later)]
+        assert max(orders[0]) < min(orders[1])
+        assert [order + 120 for order in orders[0]] == orders[1]
+
     def test_the_payload_is_not_changed(self, record, payload):
         record(payload)
         assert payload == FIXTURE["payload"]
@@ -170,6 +183,7 @@ class TestSharedFixture:
         sent = json.dumps([dict(span.attributes) for span in spans])
         said = [message["text"] for message in EXPECTED["messages"] if "text" in message]
         said += ["A-17", '{\\"ok\\"', "repaired bike", "asking about a bike repair", "Transfer initiated"]
+        said += [transfer["vapi.transfer.destination"] for transfer in EXPECTED["transfers"]]
         assert [text for text in said if text in sent] == []
         assert [span.name for span in messages(spans)] == [
             message["span"] for message in EXPECTED["messages"] if message["role"] == "assistant"
@@ -254,6 +268,20 @@ class TestMalformedReports:
         # Moda falls back to the trace, which all of them share.
         assert not any("moda.conversation_id" in span.attributes for span in spans)
 
+    def test_reports_without_a_call_id_have_a_trace_each(self, record, payload):
+        """Not the trace of the webhook: a job can process many reports in one."""
+        payload["message"]["call"] = None
+        with trace.get_tracer("app").start_as_current_span("job") as job:
+            traces = [{span.context.trace_id for span in record(payload)} for _ in range(2)]
+        assert [len(ids) for ids in traces] == [1, 1]
+        assert len(traces[0] | traces[1] | {job.get_span_context().trace_id}) == 3
+
+    def test_a_span_name_is_one_short_line(self, record, payload):
+        name = "look\nup" + "x" * 5000
+        payload["message"]["artifact"]["messages"][3]["toolCalls"][0]["function"]["name"] = name
+        span = next(span for span in record(payload) if span.attributes.get("tool.name") == name)
+        assert span.name.startswith("vapi.tool.look?up") and len(span.name) == 128
+
     def test_an_unexpected_error_does_not_reach_the_webhook(self, exporter, payload, monkeypatch, caplog):
         def fail(*_):
             raise RuntimeError("secret words of the caller")
@@ -284,7 +312,9 @@ class TestShapes:
         call = {**report["call"], "customer": report["customer"], "artifact": {"messages": older}}
 
         spans = messages(record({"type": "end-of-call-report", "call": call}))
-        assert [span.attributes["moda.message_order"] for span in spans] == list(range(len(spans)))
+        assert [span.attributes["moda.message_order"] for span in spans] == [
+            message["order"] for message in EXPECTED["messages"]
+        ]
         assert [text_of(span) for span in spans] == texts(record(payload))
         assert [span.attributes.get("tool.parameters") for span in spans] == [
             message.get("tool_call", {}).get("arguments") for message in EXPECTED["messages"]

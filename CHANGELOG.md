@@ -21,6 +21,8 @@
   longer in the `llm.prompts` attributes of the assistant's `vapi.turn.{index}`. A
   tool result has a span too, `vapi.tool_result.{name}`.
 - Vapi spans have the times stated in the report, not the time it was processed.
+- A Vapi report without a call ID is recorded in a trace of its own, not in the
+  trace that is current in your webhook.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
