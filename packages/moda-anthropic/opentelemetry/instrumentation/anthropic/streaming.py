@@ -1,8 +1,6 @@
 import asyncio
-import inspect
 import logging
 import time
-import weakref
 from typing import Optional
 
 from opentelemetry._logs import Logger
@@ -39,8 +37,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace.status import Status, StatusCode
 from wrapt import ObjectProxy
-
-from anthropic._streaming import AsyncStream, Stream
 
 logger = logging.getLogger(__name__)
 
@@ -266,8 +262,6 @@ class AnthropicStream(_RecordedStream):
 
         self._complete_response = {"events": [], "model": "", "usage": {}, "id": ""}
         self._content_override = content_override()
-        # A read is running, which ends the span itself if it is the last one.
-        self._reading = False
         self._instrumentation_completed = False
 
     def __getattr__(self, name):
@@ -332,7 +326,6 @@ class AnthropicStream(_RecordedStream):
         return self
 
     def __next__(self):
-        self._reading = True
         try:
             item = self.__wrapped__.__next__()
         except StopIteration:
@@ -342,8 +335,6 @@ class AnthropicStream(_RecordedStream):
         except BaseException as e:  # a cancelled read is a failed one too
             self._complete_instrumentation(error=e)
             raise
-        finally:
-            self._reading = False
         _process_response_item(item, self._complete_response)
         return item
 
@@ -378,8 +369,6 @@ class AnthropicAsyncStream(_RecordedStream):
 
         self._complete_response = {"events": [], "model": "", "usage": {}, "id": ""}
         self._content_override = content_override()
-        # A read is running, which ends the span itself if it is the last one.
-        self._reading = False
         self._instrumentation_completed = False
 
     def __getattr__(self, name):
@@ -447,7 +436,6 @@ class AnthropicAsyncStream(_RecordedStream):
         return self
 
     async def __anext__(self):
-        self._reading = True
         try:
             item = await self.__wrapped__.__anext__()
         except StopAsyncIteration:
@@ -457,215 +445,8 @@ class AnthropicAsyncStream(_RecordedStream):
         except BaseException as e:  # a cancelled read is a failed one too
             self._complete_instrumentation(error=e)
             raise
-        finally:
-            self._reading = False
         _process_response_item(item, self._complete_response)
         return item
-
-
-class UnreadCall:
-    """A call whose response the caller has not read. Its span ends as the body is read, fails or is closed.
-
-    It has no reference to the response, so a response that is dropped ends the span too.
-    """
-
-    def __init__(self, span, http_response, exception_counter, record=None):
-        self._span = span
-        self._exception_counter = exception_counter
-        # Records the decoded JSON body, when the response is not a stream.
-        self._record = record
-        self._response_type, self._headers = type(http_response), http_response.headers
-        self._chunks = []
-        self.content_override = content_override()
-        # The stream that the caller parsed, which then ends the span.
-        self._stream = None
-        self.error = None
-        self._exhausted = False
-        self._ended = False
-        http_response.stream = _RecordedBody(http_response.stream, self)
-        if "content-encoding" in http_response.headers and hasattr(http_response, "_get_content_decoder"):
-            # Decompression fails outside the body, which is then only closed.
-            http_response._decoder = _RecordedDecoder(http_response._get_content_decoder(), self)
-
-    def parsed(self, stream):
-        stream._content_override = self.content_override
-        self._stream = weakref.ref(stream)
-
-    def received(self, chunk):
-        if self._record is not None and not self._ended and self._span.is_recording():
-            self._chunks.append(chunk)
-
-    def exhausted(self):
-        self._exhausted = True
-
-    def failed(self, error):
-        self.error = error
-        self.end()
-
-    def end(self):
-        if self._stream is not None:
-            stream = self._stream()
-            # The SDK closes the body during a read too, and what that read gives or raises comes after.
-            if stream is not None and not stream._reading:
-                stream._complete_instrumentation(self.error)
-            return
-        if self._ended:
-            return
-        self._ended = True
-        chunks, self._chunks = self._chunks, []
-        with with_content_override(self.content_override):
-            self._end_span(chunks)
-
-    def _end_span(self, chunks):
-        if chunks and self.error is None:
-            self._record_body(b"".join(chunks))
-        if self.error is not None:
-            if self._exception_counter:
-                self._exception_counter.add(1, attributes=error_metrics_attributes(self.error))
-            end_with_error(self._span, self.error)
-        elif self._span.is_recording():
-            self._span.set_status(Status(StatusCode.OK))
-            self._span.end()
-
-    def _record_body(self, content):
-        try:
-            # A response decompresses its content.
-            body = self._response_type(200, headers=self._headers, content=content)
-        except Exception as e:
-            if self._exhausted:  # otherwise the caller closed it halfway
-                self.error = e
-            return
-        try:
-            self._record(body.json())
-        except Exception as e:
-            logger.debug("Failed to record a response body, error: %s", e)
-
-    def __del__(self):
-        try:
-            self.end()
-        except Exception:
-            pass  # not fully constructed
-
-
-class _RecordedBody(ObjectProxy):
-    """The body of a response, which every way to read the response goes through"""
-
-    def __init__(self, body, call):
-        super().__init__(body)
-        self._self_call = call
-
-    def __iter__(self):
-        try:
-            for chunk in self.__wrapped__:
-                self._self_call.received(chunk)
-                yield chunk
-            self._self_call.exhausted()
-        except GeneratorExit:  # the caller stops reading
-            raise
-        except BaseException as e:
-            self._self_call.failed(e)
-            raise
-
-    async def __aiter__(self):
-        body = self.__wrapped__.__aiter__()
-        try:
-            async for chunk in body:
-                self._self_call.received(chunk)
-                yield chunk
-            self._self_call.exhausted()
-        except GeneratorExit:  # the caller stops reading
-            raise
-        except BaseException as e:  # a cancelled read is a failed one too
-            self._self_call.failed(e)
-            raise
-        finally:
-            if hasattr(body, "aclose"):
-                await body.aclose()
-
-    def close(self):
-        self._self_call.end()
-        return self.__wrapped__.close()
-
-    async def aclose(self):
-        self._self_call.end()
-        return await self.__wrapped__.aclose()
-
-
-class _RecordedDecoder(ObjectProxy):
-    """Decompresses a response as the caller reads it"""
-
-    def __init__(self, decoder, call):
-        super().__init__(decoder)
-        self._self_call = call
-
-    def decode(self, data):
-        return self._watched(self.__wrapped__.decode, data)
-
-    def flush(self):
-        return self._watched(self.__wrapped__.flush)
-
-    def _watched(self, step, *args):
-        try:
-            decoded = step(*args)
-        except Exception as e:
-            self._self_call.failed(e)
-            raise
-        # httpx returns bytes, and httpx2 an iterator of them.
-        return decoded if isinstance(decoded, bytes) else self._watched_parts(decoded)
-
-    def _watched_parts(self, parts):
-        try:
-            yield from parts
-        except Exception as e:
-            self._self_call.failed(e)
-            raise
-
-
-class DeferredStreamResponse(ObjectProxy):
-    """The response of `with_raw_response` or `with_streaming_response`, whose `parse()` returns the stream
-
-    The span ends with that stream, or with the body when the caller reads the bytes itself.
-    """
-
-    def __init__(self, span, response, call, *stream_args):
-        super().__init__(response)
-        self._self_span = span
-        self._self_call = call
-        self._self_stream_args = stream_args
-        self._self_stream = None
-
-    def parse(self, *args, **kwargs):
-        parsed = self.__wrapped__.parse(*args, **kwargs)
-        if inspect.isawaitable(parsed):
-            return self._parse_async(parsed)
-        return self._recorded(parsed)
-
-    async def _parse_async(self, parsed):
-        return self._recorded(await parsed)
-
-    def _recorded(self, parsed):
-        if self._self_stream is not None and self._self_stream.__wrapped__ is parsed:
-            return self._self_stream
-        if isinstance(parsed, AsyncStream):
-            self._self_stream = AnthropicAsyncStream(self._self_span, parsed, *self._self_stream_args)
-        elif isinstance(parsed, Stream):
-            self._self_stream = AnthropicStream(self._self_span, parsed, *self._self_stream_args)
-        else:
-            return parsed
-        self._self_call.parsed(self._self_stream)
-        return self._self_stream
-
-    def __getattr__(self, name):
-        value = super().__getattr__(name)
-        if name != "close":  # not every response has one
-            return value
-
-        def close():
-            if self._self_stream is not None:
-                self._self_stream._complete_instrumentation(self._self_call.error)
-            return value()
-
-        return close
 
 
 class UnrecordedStreamManager(ObjectProxy):

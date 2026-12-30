@@ -6,9 +6,8 @@ From 1.14.0 the Anthropic SDK also traces its own calls. The lockfile has an old
 
 import asyncio
 import gc
-import gzip
-import importlib
 import importlib.util
+import inspect
 import json
 import threading
 import time
@@ -51,9 +50,6 @@ EVENTS = [
      "usage": {"output_tokens": 2}},
     {"type": "message_stop"},
 ]
-# Some versions use httpx2, and only the newest wrap its errors.
-HTTPX = importlib.import_module("httpx2" if importlib.util.find_spec("httpx2") else "httpx")
-READ_ERRORS = (httpx.HTTPError, HTTPX.HTTPError, anthropic.APIConnectionError)
 # Clients this old pass httpx an argument that newer httpx versions removed, unless they are given a client.
 NEEDS_HTTP_CLIENT = tuple(map(int, anthropic.__version__.split(".")[:2])) < (0, 40)
 FINAL_USAGE = {"input_tokens": 30, "output_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10}
@@ -103,15 +99,10 @@ class FakeAnthropic(BaseHTTPRequestHandler):
                       "start iterations": START_ITERATIONS_EVENTS}.get(request["model"], EVENTS)
             body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
         body = body.encode()
-        if request["model"] in ("gzip", "bad gzip"):
-            body = gzip.compress(body) if request["model"] == "gzip" else b"not gzip"
         self.send_response(status)
         self.send_header("content-type", content_type)
-        if "gzip" in request["model"]:
-            self.send_header("content-encoding", "gzip")
         stalls = request["model"] == "stalls"
-        # A body shorter than its content-length is a connection that broke.
-        self.send_header("content-length", str(len(body) + (request["model"] == "breaks")))
+        self.send_header("content-length", str(len(body)))
         self.end_headers()
         if request["model"] == "slow":
             self.wfile.flush()
@@ -259,118 +250,89 @@ def test_stream_that_is_cut_off(exporter, client, async_client):
     assert all(span.attributes["gen_ai.completion.0.content"] == "Hello" for span in spans)
 
 
-def test_stream_from_a_raw_response(exporter, client, async_client):
-    assert len(list(client.messages.with_raw_response.create(**PARAMS, stream=True).parse())) == len(EVENTS)
-    assert_one_complete_span(exporter)
-    exporter.clear()
-
-    with client.messages.with_streaming_response.create(**PARAMS, stream=True) as response:
-        stream = response.parse()
-        assert response.parse() is stream
-        assert len(list(stream)) == len(EVENTS)
-    assert_one_complete_span(exporter)
-    exporter.clear()
-
-    with client.messages.with_streaming_response.create(**PARAMS, stream=True) as response:
-        assert "event: message_stop" in list(response.iter_lines())
+def assert_untouched(response, exporter):
+    """The caller gets what the SDK made, unread, and the call has its one span."""
+    http_response = response.http_response
+    assert type(response).__module__.startswith("anthropic.")
+    assert type(http_response.stream).__module__.startswith(("anthropic.", "httpx"))
+    assert not http_response.is_closed and not http_response.is_stream_consumed
     assert_one_complete_span(exporter, output=None)
-    exporter.clear()
-
-    async def call():
-        async with async_client.messages.with_streaming_response.create(**PARAMS, stream=True) as response:
-            assert len([event async for event in await response.parse()]) == len(EVENTS)
-
-    asyncio.run(call())
-    assert_one_complete_span(exporter)
+    (span,) = exporter.get_finished_spans()
+    assert span.status.is_ok
+    assert "gen_ai.completion.0.content" not in span.attributes
 
 
-def test_streaming_response_without_a_stream(exporter, client, async_client):
-    with client.messages.with_streaming_response.create(**PARAMS) as response:
-        assert response.parse().content[0].text == "Hello"
-    assert_one_complete_span(exporter)
-    exporter.clear()
+@pytest.mark.parametrize("stream", [True, False])
+def test_unread_response_is_left_to_the_caller(exporter, client, async_client, stream):
+    """Moda does not wrap, read or keep the body, so the span has no output or tokens."""
+    params = {**PARAMS, "model": "slow", "stream": stream}
 
-    async def call():
-        async with async_client.messages.with_streaming_response.create(**PARAMS) as response:
-            assert (await response.parse()).content[0].text == "Hello"
+    def check(parsed):
+        if stream:
+            assert type(parsed) is anthropic.Stream
+            assert len(list(parsed)) == len(EVENTS)
+        else:
+            assert parsed.content[0].text == "Hello"
 
-    asyncio.run(call())
-    assert_one_complete_span(exporter)
-
-
-def test_streaming_response_is_left_for_the_caller_to_read(exporter, client, async_client):
-    params = {**PARAMS, "model": "slow"}
     with client.messages.with_streaming_response.create(**params) as response:
-        assert not response.http_response.is_closed
-        assert not exporter.get_finished_spans()
-        assert b"".join(response.iter_bytes()) == json.dumps(MESSAGE).encode()
-    assert_one_complete_span(exporter)
+        assert_untouched(response, exporter)
+        check(response.parse())
+    assert_one_complete_span(exporter, output=None)
     exporter.clear()
 
-    async def call(read):
+    async def call():
         async with async_client.messages.with_streaming_response.create(**params) as response:
-            assert not response.http_response.is_closed
-            assert not exporter.get_finished_spans()
-            if read:
-                assert (await response.json())["id"] == "msg_1"
+            assert_untouched(response, exporter)
+            parsed = await response.parse()
+            if stream:
+                assert type(parsed) is anthropic.AsyncStream
+                assert len([event async for event in parsed]) == len(EVENTS)
+            else:
+                assert parsed.content[0].text == "Hello"
 
-    asyncio.run(call(read=True))
-    assert_one_complete_span(exporter)
-    exporter.clear()
-    asyncio.run(call(read=False))
+    asyncio.run(call())
     assert_one_complete_span(exporter, output=None)
 
 
-@pytest.mark.parametrize("stream", [True, False])
-def test_failed_read_of_a_raw_response(exporter, client, async_client, stream):
-    params = {**PARAMS, "model": "breaks", "stream": stream}
-    with pytest.raises(READ_ERRORS):
-        with client.messages.with_streaming_response.create(**params) as response:
-            list(response.iter_bytes())
-
-    async def call():
-        async with async_client.messages.with_streaming_response.create(**params) as response:
-            async for _ in response.iter_lines():
-                pass
-
-    with pytest.raises(READ_ERRORS):
-        asyncio.run(call())
-    if stream:  # the response itself is dropped while its lines are read
-        with pytest.raises(READ_ERRORS):
-            for _ in client.messages.with_raw_response.create(**params).http_response.iter_lines():
-                pass
-    spans = exporter.get_finished_spans()
-    assert [span.status.status_code for span in spans] == [StatusCode.ERROR] * (3 if stream else 2)
-
-
-@pytest.mark.parametrize("stream", [True, False])
-def test_response_that_cannot_be_decompressed(exporter, client, async_client, stream):
-    params = {**PARAMS, "model": "bad gzip", "stream": stream}
-    with pytest.raises(READ_ERRORS):
-        with client.messages.with_streaming_response.create(**params) as response:
-            response.read()
-
-    async def call():
-        async with async_client.messages.with_streaming_response.create(**params) as response:
-            await response.read()
-
-    with pytest.raises(READ_ERRORS):
-        asyncio.run(call())
-    if stream:
-        with pytest.raises(READ_ERRORS):
-            with client.messages.with_streaming_response.create(**params) as response:
-                list(response.parse())
-    spans = exporter.get_finished_spans()
-    assert [span.status.status_code for span in spans] == [StatusCode.ERROR] * (3 if stream else 2)
+def test_raw_stream_is_left_to_the_caller(exporter, client, async_client):
+    params = {**PARAMS, "model": "slow", "stream": True}
+    response = client.messages.with_raw_response.create(**params)
+    assert_untouched(response, exporter)
+    assert len(list(response.parse())) == len(EVENTS)
+    assert_one_complete_span(exporter, output=None)
     exporter.clear()
 
-    with client.messages.with_streaming_response.create(**{**params, "model": "gzip"}) as response:
-        response.read()
-    assert_one_complete_span(exporter, output=None if stream else "Hello")
-    assert exporter.get_finished_spans()[0].status.is_ok
+    async def call():
+        response = await async_client.messages.with_raw_response.create(**params)
+        assert_untouched(response, exporter)
+        parsed = response.parse()
+        stream = await parsed if inspect.isawaitable(parsed) else parsed  # by SDK version
+        assert type(stream) is anthropic.AsyncStream
+        assert len([event async for event in stream]) == len(EVENTS)
+
+    asyncio.run(call())
+    assert_one_complete_span(exporter, output=None)
 
 
-@pytest.mark.parametrize("path", ["messages.create", "messages.with_streaming_response.create", "messages.stream"])
+def test_raw_response_that_the_sdk_has_read(exporter, client, async_client):
+    response = client.messages.with_raw_response.create(**PARAMS)
+    assert type(response).__module__.startswith("anthropic.")
+    assert response.parse().content[0].text == "Hello"
+    assert_one_complete_span(exporter)
+    exporter.clear()
+
+    async def call():
+        response = await async_client.messages.with_raw_response.create(**PARAMS)
+        assert type(response).__module__.startswith("anthropic.")
+        parsed = response.parse()
+        message = await parsed if inspect.isawaitable(parsed) else parsed  # by SDK version
+        assert message.content[0].text == "Hello"
+
+    asyncio.run(call())
+    assert_one_complete_span(exporter)
+
+
+@pytest.mark.parametrize("path", ["messages.create", "messages.stream"])
 def test_content_permission_is_the_requests(exporter, client, monkeypatch, path):
     """The caller can read the response in a context with another permission."""
     monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
@@ -390,37 +352,10 @@ def test_content_permission_is_the_requests(exporter, client, monkeypatch, path)
         exporter.clear()
         opened = allowing(allowed, lambda: resource(client, path)(
             **PARAMS, **({"stream": True} if path == "messages.create" else {})))
-        # with_streaming_response sends its request when it is entered.
-        if path == "messages.with_streaming_response.create":
-            response = allowing(allowed, opened.__enter__)
-            allowing(not allowed, response.parse)
-            allowing(not allowed, lambda: opened.__exit__(None, None, None))
-        else:
-            allowing(not allowed, lambda: read(opened))
+        allowing(not allowed, lambda: read(opened))
         (span,) = exporter.get_finished_spans()
         assert ("gen_ai.prompt.0.content" in span.attributes) == allowed
         assert ("gen_ai.completion.0.content" in span.attributes) == allowed
-
-
-def test_closing_the_http_response_ends_a_parsed_stream(exporter, client):
-    response = client.messages.with_raw_response.create(**PARAMS, stream=True)
-    stream = response.parse()
-    for event in stream:
-        if event.type == "content_block_delta":
-            break
-    assert not exporter.get_finished_spans()
-    response.http_response.close()
-    (span,) = exporter.get_finished_spans()
-    assert span.attributes["gen_ai.completion.0.content"] == "Hello"
-    stream.close()
-    assert len(exporter.get_finished_spans()) == 1
-
-
-def test_a_recorded_body_is_not_kept(exporter, client):
-    with client.messages.with_streaming_response.create(**PARAMS) as response:
-        response.read()
-        assert_one_complete_span(exporter)
-        assert response.http_response.stream._self_call._chunks == []
 
 
 def test_usage_of_a_beta_call_that_samples_more_than_once(exporter, client, async_client, monkeypatch):

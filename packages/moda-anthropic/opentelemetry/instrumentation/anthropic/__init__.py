@@ -21,8 +21,6 @@ from opentelemetry.instrumentation.anthropic.span_utils import (
 from opentelemetry.instrumentation.anthropic.streaming import (
     AnthropicAsyncStream,
     AnthropicStream,
-    DeferredStreamResponse,
-    UnreadCall,
     UnrecordedStreamManager,
     WrappedAsyncMessageStreamManager,
     WrappedMessageStreamManager,
@@ -59,7 +57,6 @@ from opentelemetry.trace.status import Status, StatusCode
 from typing_extensions import Coroutine
 from wrapt import wrap_function_wrapper
 
-from anthropic import types
 from anthropic._streaming import AsyncStream, Stream
 
 logger = logging.getLogger(__name__)
@@ -564,73 +561,6 @@ def _handle_response(span: Span, event_logger: Optional[Logger], response):
         set_response_attributes(span, response)
 
 
-def _record_message(
-    span: Span,
-    response,
-    client,
-    start_time,
-    token_histogram: Optional[Histogram],
-    choice_counter: Optional[Counter],
-    duration_histogram: Optional[Histogram],
-    event_logger: Optional[Logger],
-    kwargs,
-):
-    try:
-        metric_attributes = shared_metrics_attributes(response)
-
-        if duration_histogram:
-            duration = time.time() - start_time
-            duration_histogram.record(
-                duration,
-                attributes=metric_attributes,
-            )
-
-        _handle_response(span, event_logger, response)
-        if span.is_recording():
-            _set_token_usage(
-                span,
-                client,
-                kwargs,
-                response,
-                metric_attributes,
-                token_histogram,
-                choice_counter,
-            )
-    except Exception as ex:  # pylint: disable=broad-except
-        logger.warning(
-            "Failed to set response attributes for anthropic span, error: %s",
-            str(ex),
-        )
-
-
-def _record_when_read(
-    span: Span,
-    response,
-    client,
-    start_time,
-    token_histogram: Optional[Histogram],
-    choice_counter: Optional[Counter],
-    duration_histogram: Optional[Histogram],
-    exception_counter: Optional[Counter],
-    event_logger: Optional[Logger],
-    kwargs,
-):
-    """Leaves an unread response to the caller, and ends `span` when the caller has read it"""
-    metrics = (token_histogram, choice_counter, duration_histogram)
-    if kwargs.get("stream"):
-        call = UnreadCall(span, response.http_response, exception_counter)
-        return DeferredStreamResponse(
-            span, response, call, client, start_time, *metrics, exception_counter, event_logger, kwargs
-        )
-
-    def record(body):
-        message = (types.Message if "messages" in kwargs else types.Completion).construct(**body)
-        _record_message(span, message, client, start_time, *metrics, event_logger, kwargs)
-
-    UnreadCall(span, response.http_response, exception_counter, record)
-    return response
-
-
 @_with_chat_telemetry_wrapper
 def _wrap(
     tracer: Tracer,
@@ -698,18 +628,9 @@ def _wrap(
             kwargs,
         )
     elif is_unread(response, kwargs):
-        return _record_when_read(
-            span,
-            response,
-            instance._client,
-            start_time,
-            token_histogram,
-            choice_counter,
-            duration_histogram,
-            exception_counter,
-            event_logger,
-            kwargs,
-        )
+        # Reading it is up to the caller, so its output and tokens are not recorded.
+        if span.is_recording():
+            span.set_status(Status(StatusCode.OK))
     elif is_stream_manager(response):
         if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
@@ -738,17 +659,33 @@ def _wrap(
                 kwargs,
             )
     elif response:
-        _record_message(
-            span,
-            response,
-            instance._client,
-            start_time,
-            token_histogram,
-            choice_counter,
-            duration_histogram,
-            event_logger,
-            kwargs,
-        )
+        try:
+            metric_attributes = shared_metrics_attributes(response)
+
+            if duration_histogram:
+                duration = time.time() - start_time
+                duration_histogram.record(
+                    duration,
+                    attributes=metric_attributes,
+                )
+
+            _handle_response(span, event_logger, response)
+            if span.is_recording():
+                _set_token_usage(
+                    span,
+                    instance._client,
+                    kwargs,
+                    response,
+                    metric_attributes,
+                    token_histogram,
+                    choice_counter,
+                )
+        except Exception as ex:  # pylint: disable=broad-except
+            logger.warning(
+                "Failed to set response attributes for anthropic span, error: %s",
+                str(ex),
+            )
+
         if span.is_recording():
             span.set_status(Status(StatusCode.OK))
     span.end()
@@ -819,18 +756,9 @@ async def _awrap(
             kwargs,
         )
     elif is_unread(response, kwargs):
-        return _record_when_read(
-            span,
-            response,
-            instance._client,
-            start_time,
-            token_histogram,
-            choice_counter,
-            duration_histogram,
-            exception_counter,
-            event_logger,
-            kwargs,
-        )
+        # Reading it is up to the caller, so its output and tokens are not recorded.
+        if span.is_recording():
+            span.set_status(Status(StatusCode.OK))
     elif is_stream_manager(response):
         if is_async_stream_manager(response):
             return WrappedAsyncMessageStreamManager(
