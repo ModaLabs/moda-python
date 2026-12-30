@@ -43,7 +43,9 @@ def init(instrument):
 
 @pytest.mark.parametrize("instrument", Instruments)
 def test_missing_instrumentation_is_skipped(instrument, import_instrumentation, monkeypatch, caplog):
-    monkeypatch.setattr(tracing, "is_package_installed", lambda name: True)
+    monkeypatch.setattr(
+        tracing, "is_package_installed", lambda name: not name.startswith("opentelemetry-instrumentation-")
+    )
 
     def not_installed(name):
         raise ModuleNotFoundError(f"No module named '{name}'", name=name)
@@ -63,17 +65,34 @@ def test_missing_instrumentation_is_skipped(instrument, import_instrumentation, 
         assert record.name == tracing.__name__
 
 
+def test_installed_instrumentation_without_its_module_is_reported(import_instrumentation, monkeypatch, caplog):
+    monkeypatch.setattr(package_check, "installed_packages", {"boto3", "opentelemetry-instrumentation-bedrock"})
+    name = "opentelemetry.instrumentation.bedrock"
+    import_instrumentation.side_effect = ModuleNotFoundError(f"No module named '{name}'", name=name)
+
+    assert init(Instruments.BEDROCK) is False
+
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+
+
 @pytest.mark.parametrize("error", [
     ModuleNotFoundError("No module named 'tokenizers'", name="tokenizers"),
     ModuleNotFoundError(
         "No module named 'opentelemetry.instrumentation.x.y'", name="opentelemetry.instrumentation.x.y"
     ),
+    # In opentelemetry-instrumentation, which every instrumentation imports.
+    ModuleNotFoundError(
+        "No module named 'opentelemetry.instrumentation.utils'", name="opentelemetry.instrumentation.utils"
+    ),
     ImportError("cannot import name 'x'", name="opentelemetry.instrumentation.x"),
     RuntimeError("boom"),
-], ids=["dependency", "submodule", "name", "other"])
+], ids=["dependency", "submodule", "base", "name", "other"])
 @pytest.mark.parametrize("instrument", Instruments)
 def test_broken_instrumentation_is_reported(instrument, error, import_instrumentation, monkeypatch, caplog):
-    monkeypatch.setattr(tracing, "is_package_installed", lambda name: True)
+    monkeypatch.setattr(
+        tracing, "is_package_installed", lambda name: not name.startswith("opentelemetry-instrumentation-")
+    )
     import_instrumentation.side_effect = error
 
     assert init(instrument) is False

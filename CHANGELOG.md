@@ -11,6 +11,8 @@
 - Haystack, Weaviate, Aleph Alpha and watsonx are turned on when an instrumentation
   package that supports your version of the library is installed. Moda looked for
   these libraries under the wrong package names, so it never turned them on.
+  The watsonx instrumentation needs `ibm-watson-machine-learning` installed next to
+  `ibm-watsonx-ai`.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 

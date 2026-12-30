@@ -617,7 +617,7 @@ def init_instrumentations(
     return instrument_set
 
 
-def _log_init_failure(provider: str, error: Exception, level: int = logging.ERROR) -> None:
+def _log_init_failure(provider: str, module: str, error: Exception, level: int = logging.ERROR) -> None:
     """Log why a provider with an optional instrumentation package is not instrumented.
 
     Having the provider's library without that package is normal (most apps with boto3
@@ -626,8 +626,8 @@ def _log_init_failure(provider: str, error: Exception, level: int = logging.ERRO
     """
     if (
         isinstance(error, ModuleNotFoundError)
-        and error.name
-        and error.name.rpartition(".")[0] == "opentelemetry.instrumentation"
+        and error.name == f"opentelemetry.instrumentation.{module}"
+        and not is_package_installed(f"opentelemetry-instrumentation-{module}")
     ):
         # logging.debug() would add a handler to the app's root logger.
         logger.debug(f"{provider} is not instrumented: {error.name} is not installed")
@@ -692,7 +692,7 @@ def init_cohere_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Cohere", e)
+        _log_init_failure("Cohere", "cohere", e)
     return False
 
 
@@ -706,7 +706,7 @@ def init_pinecone_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Pinecone", e)
+        _log_init_failure("Pinecone", "pinecone", e)
     return False
 
 
@@ -722,7 +722,7 @@ def init_qdrant_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Qdrant", e)
+        _log_init_failure("Qdrant", "qdrant", e)
     return False
 
 
@@ -736,7 +736,7 @@ def init_chroma_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Chroma", e)
+        _log_init_failure("Chroma", "chromadb", e)
     return False
 
 
@@ -759,7 +759,7 @@ def init_google_generativeai_instrumentor(
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Gemini", e)
+        _log_init_failure("Gemini", "google_generativeai", e)
     return False
 
 
@@ -773,7 +773,7 @@ def init_haystack_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Haystack", e)
+        _log_init_failure("Haystack", "haystack", e)
     return False
 
 
@@ -787,7 +787,7 @@ def init_langchain_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("LangChain", e)
+        _log_init_failure("LangChain", "langchain", e)
     return False
 
 
@@ -801,7 +801,7 @@ def init_mistralai_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("MistralAI", e)
+        _log_init_failure("MistralAI", "mistralai", e)
     return False
 
 
@@ -815,7 +815,7 @@ def init_ollama_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Ollama", e)
+        _log_init_failure("Ollama", "ollama", e)
     return False
 
 
@@ -831,7 +831,7 @@ def init_transformers_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Transformers", e)
+        _log_init_failure("Transformers", "transformers", e)
     return False
 
 
@@ -845,7 +845,7 @@ def init_together_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("TogetherAI", e)
+        _log_init_failure("TogetherAI", "together", e)
     return False
 
 
@@ -859,7 +859,7 @@ def init_llama_index_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("LlamaIndex", e)
+        _log_init_failure("LlamaIndex", "llamaindex", e)
     return False
 
 
@@ -873,7 +873,7 @@ def init_milvus_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Milvus", e)
+        _log_init_failure("Milvus", "milvus", e)
     return False
 
 
@@ -931,7 +931,7 @@ def init_bedrock_instrumentor(should_enrich_metrics: bool):
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Bedrock", e)
+        _log_init_failure("Bedrock", "bedrock", e)
     return False
 
 
@@ -945,7 +945,7 @@ def init_sagemaker_instrumentor(should_enrich_metrics: bool):
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("SageMaker", e)
+        _log_init_failure("SageMaker", "sagemaker", e)
     return False
 
 
@@ -959,7 +959,7 @@ def init_replicate_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Replicate", e)
+        _log_init_failure("Replicate", "replicate", e)
     return False
 
 
@@ -978,7 +978,7 @@ def init_vertexai_instrumentor(
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Vertex AI", e, logging.WARNING)
+        _log_init_failure("Vertex AI", "vertexai", e, logging.WARNING)
     return False
 
 
@@ -994,7 +994,7 @@ def init_watsonx_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Watsonx", e, logging.WARNING)
+        _log_init_failure("Watsonx", "watsonx", e, logging.WARNING)
     return False
 
 
@@ -1008,7 +1008,7 @@ def init_weaviate_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Weaviate", e, logging.WARNING)
+        _log_init_failure("Weaviate", "weaviate", e, logging.WARNING)
     return False
 
 
@@ -1022,7 +1022,7 @@ def init_writer_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Writer", e)
+        _log_init_failure("Writer", "writer", e)
     return False
 
 
@@ -1036,7 +1036,7 @@ def init_agno_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Agno", e)
+        _log_init_failure("Agno", "agno", e)
     return False
 
 
@@ -1050,7 +1050,7 @@ def init_alephalpha_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Aleph Alpha", e)
+        _log_init_failure("Aleph Alpha", "alephalpha", e)
     return False
 
 
@@ -1064,7 +1064,7 @@ def init_marqo_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("marqo", e)
+        _log_init_failure("marqo", "marqo", e)
     return False
 
 
@@ -1078,7 +1078,7 @@ def init_lancedb_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("LanceDB", e)
+        _log_init_failure("LanceDB", "lancedb", e)
     return False
 
 
@@ -1106,7 +1106,7 @@ def init_groq_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Groq", e)
+        _log_init_failure("Groq", "groq", e)
     return False
 
 
@@ -1121,7 +1121,7 @@ def init_crewai_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("CrewAI", e)
+        _log_init_failure("CrewAI", "crewai", e)
     return False
 
 
@@ -1135,7 +1135,7 @@ def init_mcp_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("MCP", e)
+        _log_init_failure("MCP", "mcp", e)
     return False
 
 
@@ -1151,7 +1151,7 @@ def init_openai_agents_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("OpenAI Agents", e)
+        _log_init_failure("OpenAI Agents", "openai_agents", e)
     return False
 
 
@@ -1167,7 +1167,7 @@ def init_claude_agent_sdk_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        _log_init_failure("Claude Agent SDK", e)
+        _log_init_failure("Claude Agent SDK", "claude_agent_sdk", e)
     return False
 
 
