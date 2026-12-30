@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
-from itertools import groupby
+from itertools import groupby, islice
 from typing import Any, Callable, Optional
 
 import claude_agent_sdk
@@ -34,9 +34,11 @@ TOOL_RESULT_SPAN = "claude_agent.tool_result"
 _MS = 1_000_000
 
 # In bytes. Moda refuses a request of more than 5 MB, with every span in it.
-_MAX_CONTENT = 1_000_000
+_MAX_CONTENT = 500_000
 _MAX_ERROR = 10_000
 _MAX_ENDED = 1000
+# OpenTelemetry keeps 128 attributes of a span, and drops the first ones.
+_MAX_PROMPTS = 32
 
 _TASK_HAS_ENDED = ("completed", "failed", "stopped", "killed")
 
@@ -121,6 +123,7 @@ class _Prompt:
     # The conversation and user to continue with once it is sent.
     current: tuple[Optional[str], Optional[str]]
     sent: bool
+    maybe_answered: bool = False
 
 
 @dataclass(eq=False)
@@ -158,6 +161,7 @@ class _Reply:
     error: Optional[str] = None
     has_results: bool = False
     before_notice: bool = False  # a background task has ended since
+    counted_as: Any = field(default_factory=object)  # without an ID
 
     # Set when its first content arrives.
     place: Optional[_Place] = None
@@ -200,6 +204,7 @@ class Recorder:
         self._calls: dict[str, _Call] = {}  # by tool call ID, until they have ended
         self._ended: OrderedDict[str, _Call] = OrderedDict()  # without the app's context
         self._tasks: dict[str, Optional[str]] = {}  # running ones, with their tool call ID
+        self._ended_tasks: OrderedDict[str, Optional[str]] = OrderedDict()
         # Background tasks that ended, and that the CLI may not have told the model yet.
         self._notices: dict[str, _Place] = {}
         self._heard: set[str] = set()  # those that a reply of this turn can be about
@@ -210,6 +215,7 @@ class Recorder:
 
     def _reset_turn(self) -> None:
         self._answered = False
+        self._began_after_task = False
         self._heard = set()
         self._listed: set[str] = set()  # the prompts that the CLI says this turn answers
         self._tool_calls = 0
@@ -319,10 +325,15 @@ class Recorder:
                 # after another, with the same token counts.
                 same = reply.streamed or not (
                     reply.has_results
-                    or (reply.before_notice and not reply.usage)
+                    or reply.before_notice
                     or (reply.usage and _counts(usage) and _counts(usage) != reply.usage)
                 )
             if same:
+                return reply
+            if reply.before_notice and _counts(usage) == reply.usage:
+                # It can be one message still, and then its tokens count once.
+                reply = _Reply(id=message_id, counted_as=reply.counted_as)
+                self._begin(lane, reply)
                 return reply
         reply = _Reply(id=message_id)
         self._begin(lane, reply)
@@ -377,8 +388,13 @@ class Recorder:
         ended = subtype == "task_updated" and isinstance(patch, dict) and patch.get("status") in _TASK_HAS_ENDED
         if not ended and subtype != "task_notification":
             return
-        started_by = self._tasks.pop(task, None)
-        tool_use_id = data.get("tool_use_id") or started_by
+        if self._ended_tasks.get(task):
+            return  # most are reported by both messages
+        tool_use_id = data.get("tool_use_id") or self._tasks.get(task)
+        self._tasks.pop(task, None)
+        self._ended_tasks[task] = tool_use_id
+        if len(self._ended_tasks) > _MAX_ENDED:
+            self._ended_tasks.popitem(last=False)
         call = self._calls.get(tool_use_id)
         if call is not None and not call.returned:
             call.running = False  # not in the background: its result comes next
@@ -388,7 +404,7 @@ class Recorder:
         # first case some versions tell the app only with a `task_updated`.
         if None in self._open:
             self._open[None].before_notice = True
-        self._notices[tool_use_id or task] = call.place if call else _Place(None, self._anyone)
+        self._notices[task] = call.place if call else _Place(None, self._anyone)
         if tool_use_id in self._calls:
             self._end_call(tool_use_id)
 
@@ -402,9 +418,10 @@ class Recorder:
             self._ended.popitem(last=False)
 
         def forget():
-            call.place = _Place(None, call.place.owner.without_context())
-            if tool_use_id in self._notices:
-                self._notices[tool_use_id] = call.place
+            full, call.place = call.place, _Place(None, call.place.owner.without_context())
+            for task, place in self._notices.items():
+                if place is full:
+                    self._notices[task] = call.place
 
         self._run(call.place, forget)
         self._end_calls_of(tool_use_id)
@@ -478,10 +495,19 @@ class Recorder:
         self._finish(failure, extra)
 
         taken = self._listed_prompts()
-        if not taken and not _is_injected(message):
+        kind = _origin(message)
+        if not taken and kind in (None, "human"):
             # At least the oldest is answered. Whether the others were taken into
             # this turn or start the next one depends on the CLI's version.
-            taken = [prompt for prompt in self._unanswered if prompt not in self._pending][:1]
+            sent = [prompt for prompt in self._unanswered if prompt not in self._pending]
+            taken = [prompt for prompt in sent if prompt.maybe_answered]
+            oldest = [prompt for prompt in sent if not prompt.maybe_answered][:1]
+            if kind is None and self._began_after_task:
+                # The CLI may have started this turn by itself. Then the next one answers it.
+                for prompt in oldest:
+                    prompt.maybe_answered = True
+            else:
+                taken += oldest
         self._unanswered = [prompt for prompt in self._unanswered if prompt not in taken]
         self._end_calls_of(None)
         for notice in self._heard:
@@ -524,6 +550,8 @@ class Recorder:
         it was busy are answered together or one by one, depending on its version.
         """
         self._heard |= set(self._notices)
+        if not self._answered:
+            self._began_after_task = bool(self._heard)
         if self._undecided:
             return
         listed = self._listed_prompts() if not self._answered else []
@@ -532,16 +560,23 @@ class Recorder:
         owners += self._notified()
         # A turn can be the CLI's own, also when a prompt is waiting. Newer SDKs say so in
         # its result. With older ones it can be after a background task.
-        if not self._answered and not listed and (not asked or _RESULT_HAS_ORIGIN or self._tasks):
-            owners += [] if self._notified() else [self._anyone]
+        after_task = bool(self._heard or self._tasks)
+        if not self._answered and not listed and (not asked or _RESULT_HAS_ORIGIN or after_task):
+            owners.append(self._anyone)
         owners += [prompt.owner for prompt in asked]
-        if len({owner.key for owner in owners if owner is not None}) > 1:
+        # Then the prompt is not on its reply, also if it has the same sender.
+        is_unsure = not listed and any(
+            after_task or (_RESULT_HAS_ORIGIN and prompt.uuid and prompt.uuid not in self._listed)
+            for prompt in asked
+            if prompt in self._pending
+        )
+        if is_unsure or len({owner.key for owner in owners if owner is not None}) > 1:
             self._undecided = True
             self._first_undecided = reply
             self._known_before = self._answered
             return
         self._set_owner(owners)
-        reply.prompts = self._take(asked)
+        reply.prompts = self._fit(self._take(asked))
 
     def _notified(self) -> list[_Owner]:
         """Whose background tasks a reply of this turn can be about."""
@@ -559,25 +594,33 @@ class Recorder:
         """Settle whose turn it was, now that it has ended or nothing more will come."""
         if not self._undecided:
             return
-        injected = _is_injected(result)
+        kind = _origin(result)
+        injected = kind not in (None, "human")
         listed = self._listed_prompts()
         if listed or injected:
             asked = listed + [prompt for prompt in self._unanswered if not prompt.uuid]
         else:
             asked = self._unanswered
         owners = [self._owner] if self._known_before else []
-        owners += self._notified()
-        # Without a result, or if that has no origin while a task is running, the CLI can
-        # have started this turn.
-        can_be_injected = injected or (injected is None and not listed and (result is None or self._tasks))
-        if not self._known_before and not self._notified() and (can_be_injected or not asked):
+        if kind in (None, "human", "task-notification"):
+            owners += self._notified()
+        # Who the CLI goes on for by itself is known only after a background task.
+        if injected:
+            can_be_anyones = not owners
+        elif kind is None and not listed and not self._known_before:
+            can_be_anyones = result is None or (bool(self._tasks) and not owners)
+        else:
+            can_be_anyones = False
+        if can_be_anyones or not (owners or asked):
             owners.append(self._anyone)
         owners += [prompt.owner for prompt in asked]
         self._set_owner(owners or [prompt.owner for prompt in self._unanswered])
 
         prompts = []
+        if injected:
+            asked = listed  # the others can still be answered in a turn of their own
         if not self._owner.mixed:
-            prompts = self._take(asked)
+            prompts = self._fit(self._take(asked))
         elif not injected:
             self._record_prompts(self._take(asked))
 
@@ -596,14 +639,20 @@ class Recorder:
         self._pending = [prompt for prompt in self._pending if prompt not in asked]
         return taken
 
+    def _fit(self, prompts: list[_Prompt]) -> list[_Prompt]:
+        """Those that fit on the span of their reply. The ones before get their own."""
+        rest = max(len(prompts) - _MAX_PROMPTS, 0)
+        self._record_prompts(prompts[:rest])
+        return prompts[rest:]
+
     def _record_prompts(self, prompts: list[_Prompt], failure=None, with_usage: bool = False) -> None:
         """Prompts that are on no reply, each owner's on a span of their own."""
         for _, group in groupby(prompts, key=lambda prompt: prompt.owner.key):
-            own = list(group)
-            reply = _Reply(prompts=own, end=self._tick(), place=_Place(None))
-            reply.start = reply.end - _MS
-            self._settle(reply.place, own[-1].owner)
-            self._write(reply, failure, {}, last=True, with_usage=with_usage)
+            while own := list(islice(group, _MAX_PROMPTS)):
+                reply = _Reply(prompts=own, end=self._tick(), place=_Place(None))
+                reply.start = reply.end - _MS
+                self._settle(reply.place, own[-1].owner)
+                self._write(reply, failure, {}, last=True, with_usage=with_usage)
 
     def _finish(self, failure: Optional[tuple[str, str]] = None, extra: Optional[dict] = None) -> bool:
         """End every open reply, the main one last. Says whether there was a main one."""
@@ -685,7 +734,7 @@ class Recorder:
 
     def _count(self, reply: _Reply) -> None:
         """Add what this message used and has not been counted for."""
-        counted = self._counted.setdefault(reply.id or id(reply), {})
+        counted = self._counted.setdefault(reply.id or reply.counted_as, {})
         for name, count in reply.usage.items():
             self._owed[name] += max(count - counted.get(name, 0), 0)
             counted[name] = max(count, counted.get(name, 0))
@@ -794,12 +843,11 @@ def _prompt_uuids(message: Any) -> set[str]:
 _RESULT_HAS_ORIGIN = "origin" in getattr(getattr(claude_agent_sdk, "ResultMessage", None), "__dataclass_fields__", ())
 
 
-def _is_injected(result: Any) -> Optional[bool]:
-    """Whether the CLI started this turn by itself, as when a background task ends.
-    None if it does not say."""
+def _origin(result: Any) -> Optional[str]:
+    """What started this turn: "human", or what the CLI goes on by itself for, such as
+    "task-notification" or "channel". None if it does not say."""
     origin = getattr(result, "origin", None)
-    kind = origin.get("kind") if isinstance(origin, dict) else None
-    return None if kind is None else kind != "human"
+    return origin.get("kind") if isinstance(origin, dict) else None
 
 
 def _model(message: Any) -> Optional[str]:

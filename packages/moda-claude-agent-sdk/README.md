@@ -41,7 +41,7 @@ Content that is one piece of text is sent as it is. Anything else is a JSON list
 and so is text that starts with `[`, which could be mistaken for one.
 
 A reply, a message of tool results, or the prompts on one span are made smaller if they have
-more than 1,000,000 bytes, because Moda refuses a request of more than 5 MB with every span
+more than 500,000 bytes, because Moda refuses a request of more than 5 MB with every span
 in it. The texts inside are cut, with a note of how much was left out, and large images and
 files are replaced by a note, so the JSON stays valid. For a lower limit, set
 OpenTelemetry's `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, which cuts the JSON itself.
@@ -100,7 +100,9 @@ An exception marks it too, with the name of its class. Stopping early is not an 
   prompt was sent, or else the last one set for that client, unless that was for a user who
   is not this prompt's, or else the agent's own session ID. The user is the one set when the
   prompt was sent. The IDs of a task that only reads the replies are not used.
-- **A prompt sent during a turn** goes with the next reply.
+- **A prompt sent during a turn** goes with the next reply. If more than 32 prompts wait for one
+  reply, the first ones have spans of their own, because OpenTelemetry limits a span to 128
+  attributes.
 - **A client shared by several users or conversations** is recorded correctly when each
   prompt is sent after the last answer is complete. If prompts of several senders wait
   together, it depends on the CLI's version which of them a reply answers. Newer SDKs say so

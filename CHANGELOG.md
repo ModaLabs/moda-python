@@ -21,7 +21,7 @@
   sends the prompt or the message of an exception.
 - Prompts given as an async iterable are recorded, instead of the name of the generator.
   Prompts were cut at 4,000 characters and replies at 8,000. Now only a message of more
-  than 1,000,000 bytes is made smaller, so that Moda accepts it.
+  than 500,000 bytes is made smaller, so that Moda accepts it.
 - An agent run that ends in an error result, such as an API error or the turn limit, is
   marked as an error.
 - Without a conversation ID, the turns of an agent session are one conversation.

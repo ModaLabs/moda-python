@@ -637,7 +637,7 @@ async def test_large_content_is_cut_and_stays_valid(instrumentor, span_exporter,
         await ask(client, prompts())
     spans = attributes(span_exporter)
     sizes = [len(value.encode()) for span in spans for value in span.values() if isinstance(value, str)]
-    assert 100_000 < max(sizes) < 1_001_000
+    assert 100_000 < max(sizes) < 501_000
     assert sum(sizes) < 4_000_000
     [call] = json.loads(spans[0]["llm.completions.0.content"])
     assert (call["type"], call["id"]) == ("tool_use", "toolu_1")
@@ -659,10 +659,34 @@ async def test_queued_prompts_have_one_limit_together(instrumentor, span_exporte
         await ask(client, stream())
     [span] = attributes(span_exporter)
     sent = [span[f"llm.prompts.{i}.content"] for i in range(len(prompts))]
-    assert 700_000 < sum(len(prompt.encode()) for prompt in sent) < 1_001_000
+    assert 350_000 < sum(len(prompt.encode()) for prompt in sent) < 501_000
     assert sent[0] == "short"
     assert "left out" in sent[1]
     assert json.loads(sent[-1])[1] == text("z")
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_many_queued_prompts_leave_room_for_the_other_attributes(
+    instrumentor, span_exporter, cli, moda, answered
+):
+    """OpenTelemetry keeps 128 attributes of a span, and drops the first ones."""
+    prompts = [f"prompt {n}" for n in range(70)]
+
+    async def queue(client):
+        for prompt in prompts:
+            await client.query(prompt)
+        if answered:
+            await read(client)
+
+    cli.turns = [*[[]] * 69, answer(1)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, queue(client), "conv", "ada")
+    spans = attributes(span_exporter)
+    assert ids(span_exporter) == {("conv", "ada")}
+    assert max(map(len, spans)) < 100
+    sent = [span[f"llm.prompts.{n}.content"] for span in spans for n in range(70) if f"llm.prompts.{n}.role" in span]
+    assert sent == prompts
+    assert ("ANSWER_1" in str(spans[-1])) == answered
 
 
 async def test_text_the_cli_repeats_or_adds_is_not_a_prompt(instrumentor, span_exporter, cli):
@@ -1076,6 +1100,88 @@ async def test_a_result_that_does_not_say_who_started_the_turn(instrumentor, spa
         await in_request(moda, ask(client, "from ada"), *ADA)
         await in_request(moda, ask(client, "from bob"), *BOB)
     assert by_sender(span_exporter)[(SESSION, None)] == ["NOTIFIED_2"]
+
+
+async def test_a_prompt_can_still_be_answered_after_a_turn_of_the_cli(instrumentor, span_exporter, cli, moda):
+    """The result does not say that the CLI started the turn, as with older ones."""
+    own = [task_ended(tool_use_id="toolu_a"), init(), assistant("msg_2", text("NOTIFIED_2")), result()]
+    cli.turns = [background_agent(1), own, [*answer(3), *answer(4)], answer(5)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+        await in_request(moda, ask(client, "from cid"), *CID)  # reads the answer to bob
+        await read(client)
+        await in_request(moda, ask(client, "again"), *CID)
+    found = by_sender(span_exporter)
+    assert found[BOB] == ["from bob"]
+    assert "ANSWER_3" in found[(SESSION, None)]
+    assert found[CID][-2:] == ["again", "ANSWER_5"]
+
+
+@needs_message_tokens
+async def test_text_after_a_task_is_not_part_of_the_reply_before(instrumentor, span_exporter, cli, moda):
+    """An SDK can give tokens and no message ID, and two messages can have the same tokens."""
+    tokens = usage(10, 0, 0, 1)
+    during = [
+        init(),
+        assistant(None, text("ANSWER_2"), tokens=tokens),
+        task_ended(tool_use_id="toolu_a"),
+        assistant(None, text("ABOUT THE TASK"), tokens=tokens),
+        result(usage(10, 0, 0, 7)),
+    ]
+    cli.turns = [background_agent(1), during]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        span_exporter.clear()
+        await in_request(moda, ask(client, "from bob"), *BOB)
+    found = by_sender(span_exporter)
+    assert "ABOUT THE TASK" in found[(SESSION, None)]
+    assert "ABOUT THE TASK" not in found[BOB]
+    assert total(span_exporter, "input_tokens") == 10
+    assert total(span_exporter, "output_tokens") == 7
+
+
+@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say who started a turn")
+async def test_another_turn_of_the_cli_is_not_about_the_task(instrumentor, span_exporter, cli, moda):
+    channel = [init(), assistant("msg_3", text("CHANNEL")), result(origin={"kind": "channel", "server": "x"})]
+    cli.turns = [background_agent(1), [*answer(2), task_ended(tool_use_id="toolu_a"), *channel, *notified(4)]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+        await read(client)
+        await read(client)
+    found = by_sender(span_exporter)
+    assert "CHANNEL" in found[(SESSION, None)]
+    assert "CHANNEL" not in found[ADA] + found[BOB]
+
+
+async def test_a_task_that_is_reported_twice_has_one_owner(instrumentor, span_exporter, cli, moda):
+    ended = [task("task_updated", patch={"status": "completed"}), task_ended()]
+    cli.turns = [background_agent(1), [*answer(2), *ended, *notified(3)]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+        await read(client)
+    assert by_sender(span_exporter)[ADA][-1] == "NOTIFIED_3"
+
+
+@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say who started a turn")
+async def test_a_prompt_goes_on_its_own_reply(instrumentor, span_exporter, cli):
+    async def prompt():
+        yield {**user("two"), "uuid": "two"}
+
+    cli.turns = [answer(1), [*notified(2), *answer(3)[:-1], result(user_message_uuids=["two"])]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await ask(client, "one")
+        await ask(client, prompt())
+        await read(client)
+    assert messages(span_exporter) == [
+        ("user", "one"),
+        ("assistant", "ANSWER_1"),
+        ("assistant", "NOTIFIED_2"),
+        ("user", "two"),
+        ("assistant", "ANSWER_3"),
+    ]
 
 
 async def test_a_subagent_that_has_ended_makes_no_turn_ambiguous(instrumentor, span_exporter, cli, moda):
