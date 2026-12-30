@@ -11,8 +11,9 @@ from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing import tracing
 from traceloop.sdk.utils import package_check
 
-# EMBEDDINGS selects calls of the others, so it has no instrumentation of its own.
-INSTRUMENTED = [instrument for instrument in Instruments if instrument != Instruments.EMBEDDINGS]
+# EMBEDDINGS and WEB select spans that others make, so they have no instrumentation of their own.
+INSTRUMENTED = [
+    instrument for instrument in Instruments if instrument not in (Instruments.EMBEDDINGS, Instruments.WEB)]
 
 # moda-ai depends on these instrumentations, so a missing one is a broken install.
 REQUIRED = {

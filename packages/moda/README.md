@@ -68,6 +68,7 @@ carry your application's data, so it is recorded only when you name it:
 | Off by default | `Instruments` |
 |---|---|
 | HTTP calls made with `requests` or `urllib3` | `REQUESTS`, `URLLIB3` |
+| Web requests that a library records itself, as FastAPI does from 0.142.0, or an OpenTelemetry instrumentation that your app turned on | `WEB` |
 | SQL statements (SQLAlchemy) and Redis commands | `PYMYSQL`, `REDIS` |
 | Vector databases | `CHROMA`, `LANCEDB`, `MARQO`, `MILVUS`, `PINECONE`, `QDRANT`, `WEAVIATE` |
 | Embedding calls of the providers and frameworks that are on | `EMBEDDINGS` |
@@ -97,10 +98,15 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
 - **`EMBEDDINGS` also covers metrics.** Without it, embedding calls send neither spans nor metrics.
   If your app turned Bedrock's instrumentation on before `moda.init`, its embedding calls
   are still sent. Let Moda turn it on to leave them out.
-- **Spans your app creates itself**, or through OpenTelemetry instrumentation it turns on,
-  are still sent to Moda when both use the same tracer provider. They are sent as recorded:
-  those of `httpx` or `aiohttp`, for example, can contain whole URLs. Only spans of
-  OpenTelemetry's `requests` and `urllib3` instrumentations are always cleaned as above.
+- **Spans your app creates itself** are always sent to Moda when both use the same tracer
+  provider. So are those of instrumentation it turns on, except for web requests.
+- **Web requests are recognised by the library that records them:** a web framework or client,
+  or OpenTelemetry's instrumentation of one. The model calls inside a request are sent as
+  usual. If your app puts model or Moda data on a web span, such as the option of
+  `moda.decide`, that span is sent too.
+- **Query strings, fragments and `user:pass@` are removed from the URL attributes of every
+  span** sent to Moda, such as `url.query` and `http.url`. Your app's own exporters still
+  get every span as it was recorded.
 
 ## Experiments
 

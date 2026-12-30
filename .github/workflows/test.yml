@@ -73,6 +73,27 @@ jobs:
           uv run --python 3.12 --all-groups --with anthropic==${{ matrix.anthropic }}
           pytest tests/test_anthropic_native_spans.py -v
 
+  web-library-spans:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first version that makes spans itself, and the newest. They need a later OpenTelemetry than the locked one.
+        fastapi: ['0.142.0', '0.170.8']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh && echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Test the spans of web libraries
+        working-directory: packages/moda
+        run: >
+          uv run --python 3.12 --all-groups --with fastapi==${{ matrix.fastapi }} --with "starlette>=1.11"
+          --with "opentelemetry-sdk>=1.44,<1.46" --with "opentelemetry-exporter-otlp-proto-http>=1.44,<1.46"
+          --with "opentelemetry-exporter-otlp-proto-grpc>=1.44,<1.46"
+          pytest tests/test_web_spans.py -v -rs
+
   lint:
     runs-on: ubuntu-latest
     steps:
