@@ -604,6 +604,29 @@ async def test_text_is_not_cut(instrumentor, span_exporter, cli):
     assert messages(span_exporter) == [("user", prompt), ("assistant", reply)]
 
 
+async def test_half_a_surrogate_pair_does_not_stop_the_export(instrumentor, span_exporter, cli, moda):
+    """OTLP is UTF-8, and one text that cannot be encoded would lose the whole batch."""
+    half = "x\ud83d"
+    cli.turns = [
+        [
+            init(),
+            assistant("msg_1", thinking(half), tool_use("toolu_1", half, q=half), model=half),
+            tool_result("toolu_1", half),
+            assistant("msg_2", text(half), stop=half),
+            result(is_error=True, subtype=half, errors=[half], result=half),
+        ],
+    ]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, half), half, half)
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    assert spans[-1].status.description.startswith("x")
+    for span in spans:
+        for value in (span.status.description or "", *span.attributes.values()):
+            for part in value if isinstance(value, tuple) else [value]:
+                str(part).encode()
+
+
 LARGE = 5_000_001
 
 
@@ -1156,6 +1179,38 @@ async def test_another_turn_of_the_cli_is_not_about_the_task(instrumentor, span_
     found = by_sender(span_exporter)
     assert "OTHER" in found[(SESSION, None)]
     assert "OTHER" not in found[ADA] + found[BOB]
+
+
+@pytest.mark.skipif(not HAS_ORIGIN, reason="this SDK does not say who started a turn")
+@pytest.mark.parametrize("between", [[], [task("task_updated", task_id="task-2", patch={"status": "completed"})]])
+async def test_a_task_that_is_reported_again_after_another_turn(instrumentor, span_exporter, cli, moda, between):
+
+    async def prompt():
+        yield {**user("from bob"), "uuid": "bob"}
+
+    other = [init(), assistant("msg_3", text("OTHER")), result(origin={"kind": "channel", "server": "x"})]
+    bobs = [
+        init(),
+        assistant("msg_2", tool_use("toolu_b", run_in_background=True)),
+        {**task_started(tool_use_id="toolu_b"), "task_id": "task-2"},
+        tool_result("toolu_b", "started"),
+        result(usage(1, 0, 0, 1), user_message_uuids=["bob"]),
+        task("task_updated", patch={"status": "completed"}),
+        *other,
+        *between,
+        task_ended(tool_use_id="toolu_a"),
+        *notified(4),
+    ]
+    cli.turns = [background_agent(1), bobs]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, prompt()), *BOB)
+        await read(client)
+        await read(client)
+    found = by_sender(span_exporter)
+    assert "NOTIFIED_4" not in found[BOB]
+    # With two that have ended, it can be about either.
+    assert found[(SESSION, None) if between else ADA][-1] == "NOTIFIED_4"
 
 
 async def test_a_task_that_is_reported_twice_has_one_owner(instrumentor, span_exporter, cli, moda):

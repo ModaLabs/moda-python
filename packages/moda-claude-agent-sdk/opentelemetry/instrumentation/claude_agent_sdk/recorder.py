@@ -143,6 +143,7 @@ class _Call:
     place: _Place  # of the reply that made it
     running: bool = False  # as a task of the CLI
     returned: bool = False
+    in_background: bool = False  # was still running after its result
 
 
 @dataclass(eq=False)
@@ -388,9 +389,9 @@ class Recorder:
         ended = subtype == "task_updated" and isinstance(patch, dict) and patch.get("status") in _TASK_HAS_ENDED
         if not ended and subtype != "task_notification":
             return
-        if self._ended_tasks.get(task):
-            return  # most are reported by both messages
-        tool_use_id = data.get("tool_use_id") or self._tasks.get(task)
+        # Most are reported by both messages, and another turn can come between them.
+        is_repeated = bool(self._ended_tasks.get(task))
+        tool_use_id = self._ended_tasks.get(task) or data.get("tool_use_id") or self._tasks.get(task)
         self._tasks.pop(task, None)
         self._ended_tasks[task] = tool_use_id
         if len(self._ended_tasks) > _MAX_ENDED:
@@ -400,6 +401,10 @@ class Recorder:
             call.running = False  # not in the background: its result comes next
             return
         call = call or self._ended.get(tool_use_id)
+        if call is not None:
+            if is_repeated and not call.in_background:
+                return
+            call.in_background = True
         # The CLI tells the model, in the turn that is going on or in one of its own. In the
         # first case some versions tell the app only with a `task_updated`.
         if None in self._open:
@@ -510,8 +515,9 @@ class Recorder:
                 taken += oldest
         self._unanswered = [prompt for prompt in self._unanswered if prompt not in taken]
         self._end_calls_of(None)
-        for notice in self._heard:
-            self._notices.pop(notice, None)
+        if kind in (None, "human", "task-notification"):  # others are not told about them
+            for notice in self._heard:
+                self._notices.pop(notice, None)
         self._record_prompts([prompt for prompt in self._pending if prompt in taken])
         self._pending = [prompt for prompt in self._pending if prompt not in taken]
         self._reset_turn()
@@ -699,14 +705,14 @@ class Recorder:
                 CHAT_SPAN,
                 kind=SpanKind.CLIENT,
                 start_time=reply.start,
-                attributes={name: value for name, value in attributes.items() if value},
+                attributes={name: _clean(value) for name, value in attributes.items() if value},
             )
             try:
                 span.set_attribute("llm.request.type", "chat")
                 _stamp_decisions(span, prompt_version=True)
                 _set(span, "gen_ai.response.id", reply.id)
                 if reply.stop_reason:
-                    span.set_attribute("gen_ai.response.finish_reasons", [str(reply.stop_reason)])
+                    span.set_attribute("gen_ai.response.finish_reasons", [_clean(str(reply.stop_reason))])
                 if place.lane is not None:
                     _set(span, "gen_ai.agent.name", self._agent_name(place.lane) if send_content else "subagent")
                 _write_usage(span, usage)
@@ -721,7 +727,9 @@ class Recorder:
                     _set(span, "llm.completions.0.content", _content(reply.blocks))
                 if failure:
                     # An error message can repeat the prompt or the CLI's output.
-                    span.set_status(Status(StatusCode.ERROR, _cut(failure[1], _MAX_ERROR) if send_content else None))
+                    span.set_status(
+                        Status(StatusCode.ERROR, _clean(_cut(failure[1], _MAX_ERROR)) if send_content else None)
+                    )
                     _set(span, "error.type", failure[0])
                 else:
                     span.set_status(Status(StatusCode.OK))
@@ -782,7 +790,7 @@ class Recorder:
             "claude_agent.parent_tool_use_id": place.lane,
         }
         place.owner = owner
-        place.attributes = {name: value for name, value in attributes.items() if value}
+        place.attributes = {name: _clean(value) for name, value in attributes.items() if value}
 
     def _run(self, place: _Place, write: Callable) -> None:
         """Write a span in the context of its owner, which has the app's span and
@@ -986,14 +994,14 @@ def _json(value: Any) -> str:
     return json.dumps(value, default=str, ensure_ascii=False)
 
 
-def _clean(text: str) -> str:
+def _clean(value: Any) -> Any:
     """Half a surrogate pair would make the exporter drop the whole batch."""
-    return text.encode("utf-8", "replace").decode("utf-8")
+    return value.encode("utf-8", "replace").decode("utf-8") if isinstance(value, str) else value
 
 
 def _set(span, name: str, value: Any) -> None:
     if value is not None and value != "":
-        span.set_attribute(name, _clean(value) if isinstance(value, str) else value)
+        span.set_attribute(name, _clean(value))
 
 
 def _stamp_decisions(span, prompt_version: bool = False) -> None:
