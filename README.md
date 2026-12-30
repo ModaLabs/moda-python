@@ -269,6 +269,14 @@ A runnable walkthrough of all of this, offline, is in
 - **OpenAI** (via `moda-openai`)
 - **Anthropic** (via `moda-anthropic`)
 
+### Anthropic calls without output or tokens
+
+For Anthropic calls through `with_streaming_response`, and for streamed calls
+through `with_raw_response`, Moda records the prompt and the conversation ID, but
+**no output and no tokens**. Your app reads those responses itself, so Moda leaves
+them alone. To record both, use `messages.create()` or `messages.stream()`.
+`with_raw_response` without `stream=True` records both too.
+
 ## Environment Variables
 
 | Variable | Description |

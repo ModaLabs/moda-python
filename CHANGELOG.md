@@ -1,3 +1,36 @@
+## moda-ai 0.1.8 and moda-anthropic 0.1.4
+
+Upgrade both packages together: `pip install -U moda-ai`. With `moda-ai` 0.1.7
+and `moda-anthropic` 0.1.4, Anthropic calls are still sent twice.
+
+### Fixed
+
+- **Each Anthropic call is sent to Moda once.** `anthropic` 1.14.0 and later
+  starts an OpenTelemetry span of its own, which Moda exported next to its own
+  span, without a conversation ID. Moda now leaves that copy out of its own
+  export. Other span processors in the app still receive it.
+- **More Anthropic calls have a complete span:** failed and cancelled calls,
+  streams that are not read to the end, `with client.messages.create(stream=True)`,
+  `stream.get_final_text()`, `messages.parse()`, `beta.messages.parse()` and
+  `beta.messages.stream()`.
+- **Token counts of Anthropic streams are the final ones.** Some output tokens
+  were counted twice, and the final input and cache totals were ignored. Beta
+  calls that sample more than once have the sum of their iterations.
+- `async with client.beta.messages.stream()` no longer raises a `TypeError`.
+- With `TRACELOOP_TRACE_CONTENT=false`, a failed Anthropic call records only the
+  type of the error, because its message can repeat the prompt.
+
+### Changed
+
+- **Anthropic calls through `with_streaming_response`, and streamed calls through
+  `with_raw_response`, no longer record output or tokens.** The span has the
+  prompt and the conversation ID only, and an error while the response is read is
+  not recorded. Moda used to read the body of non-streamed
+  `with_streaming_response` calls before the app did. It now leaves the response
+  to the app. To record output and tokens, use `messages.create()` or
+  `messages.stream()`. `with_raw_response` without `stream=True` still records
+  both.
+
 ## v0.51.0 (2026-01-20)
 
 ### Feat
