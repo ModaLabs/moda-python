@@ -192,7 +192,6 @@ class TracerWrapper(object):
         TracerWrapper.enable_content_tracing = enable_content_tracing
         TracerWrapper.endpoint = endpoint
         TracerWrapper.headers = headers
-        TracerWrapper.__disabled = False  # an earlier init may have had enabled=False
 
     @classmethod
     def verify_initialized(cls) -> bool:

@@ -244,6 +244,8 @@ class Moda:
             block_instruments=block_instruments,
             span_postprocess_callback=span_postprocess_callback,
         )
+        # An earlier init may have had enabled=False. Only now, because the setup above can raise.
+        TracerWrapper.set_disabled(False)
 
         metrics_disabled_by_config = not is_metrics_enabled()
         has_custom_spans_pipeline = processor or exporter

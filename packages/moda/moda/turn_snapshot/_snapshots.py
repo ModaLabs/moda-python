@@ -353,7 +353,7 @@ class TurnSnapshots:
 
     def _target(self) -> Optional[_upload.Ingest]:
         """Where to send, as `moda.init` would resolve it now. None when nothing should be sent."""
-        if not self._usable or _disabled():
+        if not self._usable or _upload.disabled():
             return None
         try:
             traces_to, trace_headers = _trace_exporter()
@@ -432,6 +432,8 @@ class TurnSnapshots:
             )
             if not 200 <= status < 300:
                 self._report(f"Moda turn snapshot failed (HTTP {status}){reason and ': ' + reason}")
+        except _upload.Disabled:
+            pass
         except Exception as error:
             self._report(f"Moda turn snapshot failed: {_upload._describe(error)}", error)
 
@@ -652,11 +654,3 @@ def _default_endpoint() -> str:
     from traceloop.sdk import DEFAULT_ENDPOINT
 
     return DEFAULT_ENDPOINT
-
-
-def _disabled() -> bool:
-    """Whether tracing is turned off, by `moda.init(enabled=False)` or TRACELOOP_TRACING_ENABLED."""
-    from traceloop.sdk.config import is_tracing_enabled
-    from traceloop.sdk.tracing.tracing import TracerWrapper
-
-    return bool(getattr(TracerWrapper, "_TracerWrapper__disabled", False)) or not is_tracing_enabled()

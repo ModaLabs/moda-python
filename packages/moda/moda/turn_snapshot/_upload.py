@@ -93,8 +93,7 @@ class Background:
         self._bytes = 0
         self._shared: Dict[Shared, int] = {}  # -> jobs that refer to it
         self._last_ticket = 0
-        self._flushes = 0  # waiting now
-        self._flush_to = 0  # the last ticket they wait for
+        self._flushes: List[int] = []  # of each flush now waiting, the last ticket it waits for
         self._took_urgent = False
         self._open: Dict[int, int] = {}  # ticket -> jobs not finished
         self._current = threading.local()
@@ -136,12 +135,12 @@ class Background:
         if getattr(self._current, "ticket", None) is not None:
             return False  # called from an error callback on a worker: it would wait for itself
         with self._changed:
-            last = self._flush_to = self._last_ticket
-            self._flushes += 1
+            last = self._last_ticket
+            self._flushes.append(last)
             try:
                 return self._changed.wait_for(lambda: all(ticket > last for ticket in self._open), max(0.0, timeout))
             finally:
-                self._flushes -= 1
+                self._flushes.remove(last)
 
     def _work(self) -> None:
         with _suppress_instrumentation():
@@ -165,11 +164,12 @@ class Background:
                     del job
 
     def _next(self) -> _Job:
-        for queue in (self._urgent, self._ordinary) if self._flushes else ():
-            for index, job in enumerate(queue):  # not in ticket order: a job may have been added by an older one
-                if job.ticket <= self._flush_to:
-                    del queue[index]
-                    return job
+        for last in sorted(set(self._flushes)):  # the earliest flush first
+            for queue in (self._urgent, self._ordinary):
+                for index, job in enumerate(queue):  # not in ticket order: an older job may have added it
+                    if job.ticket <= last:
+                        del queue[index]
+                        return job
         urgent = bool(self._urgent) and not (self._ordinary and self._took_urgent)
         self._took_urgent = urgent
         return (self._urgent if urgent else self._ordinary).popleft()
@@ -191,6 +191,18 @@ background = Background()
 
 
 # --------------------------------------------------------------------- ingest
+
+
+class Disabled(Exception):
+    """Moda was turned off before the request left. What it carried is dropped."""
+
+
+def disabled() -> bool:
+    """Whether tracing is turned off, by `moda.init(enabled=False)` or TRACELOOP_TRACING_ENABLED."""
+    from traceloop.sdk.config import is_tracing_enabled
+    from traceloop.sdk.tracing.tracing import TracerWrapper
+
+    return bool(getattr(TracerWrapper, "_TracerWrapper__disabled", False)) or not is_tracing_enabled()
 
 
 def ingest_base(endpoint: str) -> str:
@@ -234,7 +246,10 @@ class Ingest:
     def request(
         self, method: str, path: str, body: bytes, headers: Mapping[str, str], timeout: float
     ) -> Tuple[int, str]:
-        """The status and Moda's reason. Tries once more after a 5xx or a network error, then raises."""
+        """The status and Moda's reason. Tries once more after a 5xx or a network error, then raises.
+
+        Everything Moda is sent passes here, so this is where `Disabled` is raised.
+        """
         with self._lock:
             if self._client is None:
                 # Redirects are not followed: one would carry the credentials to another address.
@@ -243,6 +258,8 @@ class Ingest:
         sent = httpx.Headers(dict(self._credentials))
         sent.update({**headers, "User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
         for last_try in (False, True):
+            if disabled():
+                raise Disabled
             try:
                 with client.stream(method, self._base + path, content=body, headers=sent, timeout=timeout) as response:
                     answer = _read_answer(response, time.monotonic() + timeout)
@@ -323,6 +340,10 @@ class Ingest:
                 return
             refused = status in PERMANENT_STATUSES
             error = RuntimeError(f"Moda file upload failed (HTTP {status}){reason and ': ' + reason}")
+        except Disabled:
+            with self._lock:
+                self._sending.discard(sha256)
+            return
         except Exception as cause:
             error = RuntimeError(f"Moda file upload failed: {_describe(cause)}")
             error.__cause__ = cause

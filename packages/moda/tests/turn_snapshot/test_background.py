@@ -42,7 +42,7 @@ def test_a_flush_does_not_wait_for_a_newer_capture(background):
     flushed = []
     waiting = threading.Thread(target=lambda: flushed.append(background.flush(10)))
     waiting.start()
-    while not background._flush_to:
+    while not background._flushes:
         time.sleep(0.001)
     background.submit(lambda: capture.wait(10), 0, urgent=True)
     release.set()
@@ -66,10 +66,31 @@ def test_a_flush_goes_before_newer_files_for_a_file_its_capture_adds(background)
     assert started.wait(10)
     waiting = threading.Thread(target=background.flush, args=(10,))
     waiting.start()
-    while not background._flush_to:
+    while not background._flushes:
         time.sleep(0.001)
     background.submit(lambda: order.append("newer file"), 0)
     release.set()
     waiting.join(5)
     assert order[:1] == ["its file"]
     assert background.flush(10)
+
+
+@pytest.mark.parametrize("later_flush", ["expired", "waiting"])
+def test_a_later_flush_does_not_hold_up_an_earlier_one(background, later_flush):
+    release, order = hold(background), []
+    background.submit(lambda: order.append("file"), 0)
+    earlier = threading.Thread(target=background.flush, args=(10,))
+    earlier.start()
+    while not background._flushes:
+        time.sleep(0.001)
+    background.submit(lambda: order.append("newer capture"), 0, urgent=True)
+    later = threading.Thread(target=background.flush, args=(0.01 if later_flush == "expired" else 10,))
+    later.start()
+    if later_flush == "expired":
+        later.join()
+    while len(background._flushes) != (1 if later_flush == "expired" else 2):
+        time.sleep(0.001)
+    release.set()
+    earlier.join(5)
+    assert background.flush(10)
+    assert order == ["file", "newer capture"]

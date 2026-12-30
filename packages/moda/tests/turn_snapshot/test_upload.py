@@ -142,6 +142,55 @@ def test_failed_files_are_kept_and_sent_by_flush(make, ingest, errors):
     assert snapshots.flush() is True and len(ingest.files) == before + 2
 
 
+@pytest.fixture(params=["init", "environment"])
+def disable(request, monkeypatch):
+    from traceloop.sdk.tracing.tracing import TracerWrapper
+
+    if request.param == "init":
+        monkeypatch.setattr(TracerWrapper, "_TracerWrapper__disabled", False)  # put back afterwards
+        return lambda: moda.init(enabled=False)
+    return lambda: monkeypatch.setenv("TRACELOOP_TRACING_ENABLED", "false")
+
+
+def test_failed_files_are_dropped_once_moda_is_disabled(make, ingest, errors, disable):
+    ingest.answer = lambda method, path: 503 if method == "PUT" else None
+    snapshots = make()
+    snapshots.capture("1", conversation_id="c", state=PAGE)
+    assert snapshots.flush() is False
+    ingest.answer = lambda method, path: None
+    ingest.requests.clear()
+    errors.clear()
+    disable()
+    snapshots.retry_pending()
+    assert snapshots.flush() is True
+    assert ingest.requests == [] and errors == []
+
+
+def test_queued_work_is_dropped_once_moda_is_disabled(make, ingest, errors, disable, monkeypatch):
+    monkeypatch.setattr(_upload, "WORKERS", 1)
+    release = threading.Event()
+    assert _upload.background.submit(lambda: release.wait(10), 0)
+    snapshots = make()
+    snapshots.upload_media(b"image", "image/png")
+    snapshots.capture("1", conversation_id="c", state=PAGE)
+    disable()
+    release.set()
+    assert snapshots.flush() is True
+    assert ingest.requests == [] and errors == []
+
+
+def test_a_request_is_not_tried_again_once_moda_is_disabled(make, ingest, errors, disable):
+    def answer(method, path):
+        disable()
+        return 503
+
+    ingest.answer = answer
+    snapshots = make()
+    snapshots.capture("1", conversation_id="c")
+    assert snapshots.flush() is True
+    assert len(ingest.requests) == 1 and errors == []
+
+
 def test_flush_tries_every_failed_file_once(make, ingest, errors):
     ingest.answer = lambda method, path: 503
     snapshots = make()
@@ -585,6 +634,23 @@ TRACES_AND_SNAPSHOTS = ["/v1/traces", "/v1/turn-snapshots"]
             {"/v1/traces": "Bearer first-key"},
             {},
             id="disabled-then-an-init-without-a-key",
+        ),
+        # Nor does one that raises.
+        pytest.param(
+            """
+        import os
+        moda.init("first-key", endpoint="{first}", enabled=False)
+        os.environ["OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"] = "invalid"
+        try:
+            moda.init("first-key", endpoint="{first}")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("init did not raise")
+        """,
+            {},
+            {},
+            id="disabled-then-an-init-that-raises",
         ),
     ],
 )
