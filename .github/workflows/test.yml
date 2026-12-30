@@ -92,7 +92,7 @@ jobs:
           uv run --python 3.12 --all-groups --with fastapi==${{ matrix.fastapi }} --with "starlette>=1.11"
           --with "opentelemetry-sdk>=1.44,<1.46" --with "opentelemetry-exporter-otlp-proto-http>=1.44,<1.46"
           --with "opentelemetry-exporter-otlp-proto-grpc>=1.44,<1.46"
-          pytest tests/test_web_spans.py -v -rs
+          pytest tests/test_web_spans.py tests/test_unsampled_requests.py -v -rs
 
   lint:
     runs-on: ubuntu-latest

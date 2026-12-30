@@ -41,6 +41,7 @@ from traceloop.sdk.tracing.capture import (
 )
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
+from traceloop.sdk.tracing.sampling import ModaTracerProvider, as_sampled, reporting_left_out_calls
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
 from typing import AbstractSet, Callable, Dict, List, Optional, Set, Union
@@ -156,13 +157,14 @@ class TracerWrapper(object):
             # this makes sure otel context is propagated so we always want it
             ThreadingInstrumentor().instrument()
 
-            init_instrumentations(
-                should_enrich_metrics,
-                image_uploader.aupload_base64_image,
-                instruments,
-                block_instruments,
-                file_uploader=getattr(image_uploader, "upload_file", None),
-            )
+            with reporting_left_out_calls(obj.__tracer_provider):
+                init_instrumentations(
+                    should_enrich_metrics,
+                    image_uploader.aupload_base64_image,
+                    instruments,
+                    block_instruments,
+                    file_uploader=getattr(image_uploader, "upload_file", None),
+                )
 
             obj.__content_allow_list = ContentAllowList()
 
@@ -451,7 +453,7 @@ def get_default_span_processor(
     def on_end(span: ReadableSpan) -> None:
         if before_end:
             before_end(span)
-        export(span)
+        export(as_sampled(span))
 
     native_duplicates = NativeDuplicates()
     processor.on_start = native_duplicates.watch(on_start)
@@ -469,7 +471,7 @@ def init_tracer_provider(
         if sampler is not None:
             provider = TracerProvider(resource=resource, sampler=sampler)
         else:
-            provider = TracerProvider(resource=resource)
+            provider = ModaTracerProvider(resource)
         trace.set_tracer_provider(provider)
     elif not hasattr(default_provider, "add_span_processor"):
         logging.error(

@@ -52,8 +52,7 @@ def unrecorded_call() -> Iterator[None]:
 @contextmanager
 def recorded_call(span: Span) -> Iterator[None]:
     """Marks the requests sent inside as recorded by `span`, and ends `span` if sending fails."""
-    span_context = span.get_span_context()
-    if not (span.is_recording() and span_context.trace_flags.sampled):
+    if not span.is_recording():
         # Moda does not receive `span`, so it keeps the native one.
         with unrecorded_call():
             yield

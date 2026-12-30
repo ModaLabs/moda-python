@@ -140,7 +140,8 @@ class Moda:
             logging_headers: Headers for logging exporter.
             processor: Custom span processor(s).
             propagator: Custom trace context propagator.
-            sampler: Custom sampler.
+            sampler: Custom sampler, used as it is. The default one also records requests that arrive marked as
+                not sampled.
             should_enrich_metrics: Whether to enrich metrics with additional data.
             resource_attributes: Additional resource attributes.
             instruments: The instruments to enable, instead of the default ones. To add one, pass
