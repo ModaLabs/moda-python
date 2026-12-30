@@ -53,7 +53,7 @@
       "executor": "nx:run-commands",
       "outputs": [],
       "options": {
-        "command": "uv run mypy traceloop/sdk moda/experiments",
+        "command": "uv run mypy traceloop/sdk moda/experiments moda/state.py",
         "cwd": "packages/moda"
       }
     },

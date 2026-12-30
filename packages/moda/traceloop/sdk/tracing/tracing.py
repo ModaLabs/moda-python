@@ -435,6 +435,8 @@ def get_default_span_processor(
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
+    # Where a custom exporter sends spans is unknown, so moda.state does not put state writes on them.
+    setattr(processor, "_moda_exports", exporter is None)
     export = processor.on_end
 
     def on_end(span: ReadableSpan) -> None:

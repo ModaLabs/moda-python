@@ -1,0 +1,1754 @@
+{
+ "fieldNames": [
+  [
+   "token",
+   false
+  ],
+  [
+   "accessToken",
+   false
+  ],
+  [
+   "access_token",
+   false
+  ],
+  [
+   "TOKEN",
+   false
+  ],
+  [
+   "max_tokens",
+   false
+  ],
+  [
+   "tokenizer",
+   false
+  ],
+  [
+   "secret",
+   false
+  ],
+  [
+   "clientSecret",
+   false
+  ],
+  [
+   "client-secret",
+   false
+  ],
+  [
+   "secretary",
+   false
+  ],
+  [
+   "password",
+   false
+  ],
+  [
+   "passwd",
+   false
+  ],
+  [
+   "passw",
+   true
+  ],
+  [
+   "passphrase",
+   true
+  ],
+  [
+   "user_password_hash",
+   false
+  ],
+  [
+   "apiKey",
+   false
+  ],
+  [
+   "api_key",
+   false
+  ],
+  [
+   "api-key",
+   false
+  ],
+  [
+   "API_KEY",
+   false
+  ],
+  [
+   "api key",
+   true
+  ],
+  [
+   "apikeys",
+   false
+  ],
+  [
+   "authorization",
+   false
+  ],
+  [
+   "Authorization",
+   false
+  ],
+  [
+   "author",
+   true
+  ],
+  [
+   "auth",
+   true
+  ],
+  [
+   "authorized",
+   true
+  ],
+  [
+   "cookie",
+   false
+  ],
+  [
+   "Set-Cookie",
+   false
+  ],
+  [
+   "cookies",
+   false
+  ],
+  [
+   "refresh",
+   false
+  ],
+  [
+   "refreshed_at",
+   false
+  ],
+  [
+   "refreshRate",
+   false
+  ],
+  [
+   "accessKey",
+   false
+  ],
+  [
+   "access_key_id",
+   false
+  ],
+  [
+   "access key",
+   true
+  ],
+  [
+   "privateKey",
+   false
+  ],
+  [
+   "private-key",
+   false
+  ],
+  [
+   "private",
+   true
+  ],
+  [
+   "code_verifier",
+   false
+  ],
+  [
+   "codeVerifier",
+   false
+  ],
+  [
+   "codeverifier",
+   false
+  ],
+  [
+   "sessionKey",
+   false
+  ],
+  [
+   "session_key",
+   false
+  ],
+  [
+   "session-key",
+   false
+  ],
+  [
+   "session",
+   true
+  ],
+  [
+   "sessionId",
+   true
+  ],
+  [
+   "credential",
+   false
+  ],
+  [
+   "credentials",
+   false
+  ],
+  [
+   "awsCredentialsFile",
+   false
+  ],
+  [
+   "key",
+   true
+  ],
+  [
+   "keys",
+   true
+  ],
+  [
+   "id",
+   true
+  ],
+  [
+   "text",
+   true
+  ],
+  [
+   "name",
+   true
+  ],
+  [
+   "monkey",
+   true
+  ],
+  [
+   "bearer",
+   true
+  ],
+  [
+   "jwt",
+   true
+  ],
+  [
+   "pin",
+   true
+  ],
+  [
+   "ssn",
+   true
+  ],
+  [
+   "",
+   true
+  ],
+  [
+   " ",
+   true
+  ],
+  [
+   "__proto__",
+   true
+  ],
+  [
+   "constructor",
+   true
+  ],
+  [
+   "töken",
+   true
+  ],
+  [
+   "ſecret",
+   true
+  ],
+  [
+   "cooKie",
+   true
+  ],
+  [
+   "to\nken",
+   true
+  ],
+  [
+   "x\ntoken\ny",
+   false
+  ],
+  [
+   "密码",
+   true
+  ],
+  [
+   "0",
+   true
+  ],
+  [
+   "-1",
+   true
+  ]
+ ],
+ "writes": [
+  {
+   "name": "upsert",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": "likes tea"
+    },
+    "userId": "u1",
+    "conversationId": "c1",
+    "traceId": "t1"
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "text": "likes tea"
+    },
+    "userId": "u1",
+    "conversationId": "c1",
+    "traceId": "t1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "create",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "create",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": "likes tea"
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "create",
+    "key": "m1",
+    "value": {
+     "text": "likes tea"
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "update with fields and before",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "update",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "fields": {
+     "a": 1
+    },
+    "before": {
+     "a": 0,
+     "b": 2
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "update",
+    "key": "m1",
+    "fields": {
+     "a": 1
+    },
+    "before": {
+     "a": 0,
+     "b": 2
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "update with a value",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "update",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "a": 1
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "update",
+    "key": "m1",
+    "value": {
+     "a": 1
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "delete keeps only before",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "delete",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "a": 1
+    },
+    "fields": {
+     "a": 1
+    },
+    "before": {
+     "a": 0,
+     "token": "t"
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "delete",
+    "key": "m1",
+    "before": {
+     "a": 0
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "text value",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": "# Me"
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": "# Me",
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "null value is stored",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": null
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": null,
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "omitted value stays omitted",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z"
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "array value",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": [
+     1,
+     "a",
+     null,
+     {
+      "secret": 1,
+      "ok": [
+       true
+      ]
+     }
+    ]
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": [
+     1,
+     "a",
+     null,
+     {
+      "ok": [
+       true
+      ]
+     }
+    ],
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "numbers",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": [
+     0,
+     -1,
+     1.5,
+     9007199254740991,
+     1e-7,
+     1e+21
+    ]
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": [
+     0,
+     -1,
+     1.5,
+     9007199254740991,
+     1e-7,
+     1e+21
+    ],
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "text beyond ASCII",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "é/😀",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": "é 😀   \"\\ \n\t\u0001",
+     "名": "値"
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "é/😀",
+    "value": {
+     "text": "é 😀   \"\\ \n\t\u0001",
+     "名": "値"
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "lone surrogate",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": "a\ud800b"
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "text": "a\ud800b"
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "secrets in value",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "plan": "pro",
+     "apiKey": "k",
+     "nested": [
+      {
+       "access_token": "t",
+       "name": "x"
+      },
+      [
+       {
+        "cookie": "c"
+       }
+      ]
+     ],
+     "stripe": {
+      "client_secret": "s"
+     },
+     "__proto__": {
+      "saved": 1,
+      "password": "p"
+     }
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "plan": "pro",
+     "nested": [
+      {
+       "name": "x"
+      },
+      [
+       {}
+      ]
+     ],
+     "stripe": {},
+     "__proto__": {
+      "saved": 1
+     }
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "secrets in fields and before",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "update",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "fields": {
+     "plan": "pro",
+     "apiKey": "k",
+     "nested": [
+      {
+       "access_token": "t",
+       "name": "x"
+      },
+      [
+       {
+        "cookie": "c"
+       }
+      ]
+     ],
+     "stripe": {
+      "client_secret": "s"
+     },
+     "__proto__": {
+      "saved": 1,
+      "password": "p"
+     }
+    },
+    "before": {
+     "plan": "pro",
+     "apiKey": "k",
+     "nested": [
+      {
+       "access_token": "t",
+       "name": "x"
+      },
+      [
+       {
+        "cookie": "c"
+       }
+      ]
+     ],
+     "stripe": {
+      "client_secret": "s"
+     },
+     "__proto__": {
+      "saved": 1,
+      "password": "p"
+     }
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "update",
+    "key": "m1",
+    "fields": {
+     "plan": "pro",
+     "nested": [
+      {
+       "name": "x"
+      },
+      [
+       {}
+      ]
+     ],
+     "stripe": {},
+     "__proto__": {
+      "saved": 1
+     }
+    },
+    "before": {
+     "plan": "pro",
+     "nested": [
+      {
+       "name": "x"
+      },
+      [
+       {}
+      ]
+     ],
+     "stripe": {},
+     "__proto__": {
+      "saved": 1
+     }
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "secrets kept on request",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "plan": "pro",
+     "apiKey": "k",
+     "nested": [
+      {
+       "access_token": "t",
+       "name": "x"
+      },
+      [
+       {
+        "cookie": "c"
+       }
+      ]
+     ],
+     "stripe": {
+      "client_secret": "s"
+     },
+     "__proto__": {
+      "saved": 1,
+      "password": "p"
+     }
+    }
+   },
+   "options": {
+    "dropKeys": false
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "plan": "pro",
+     "apiKey": "k",
+     "nested": [
+      {
+       "access_token": "t",
+       "name": "x"
+      },
+      [
+       {
+        "cookie": "c"
+       }
+      ]
+     ],
+     "stripe": {
+      "client_secret": "s"
+     },
+     "__proto__": {
+      "saved": 1,
+      "password": "p"
+     }
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "own pattern replaces the default",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "ssn": 1,
+     "token": 2,
+     "SSN": 3
+    }
+   },
+   "options": {
+    "dropKeys": "ssn"
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "token": 2,
+     "SSN": 3
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "secret as text is not a field name",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "note": "password: hunter2",
+     "list": [
+      "token"
+     ]
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "note": "password: hunter2",
+     "list": [
+      "token"
+     ]
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "secret-named store and key are kept",
+   "write": {
+    "writeId": "w-1",
+    "store": "tokens",
+    "op": "upsert",
+    "key": "api_key",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "a": 1
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "tokens",
+    "op": "upsert",
+    "key": "api_key",
+    "value": {
+     "a": 1
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "store allowed",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "options": {
+    "stores": [
+     "memories"
+    ]
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": 1,
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "store not allowed",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "options": {
+    "stores": [
+     "memorie",
+     "files"
+    ]
+   },
+   "sent": null,
+   "reported": false
+  },
+  {
+   "name": "no store allowed",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "options": {
+    "stores": []
+   },
+   "sent": null,
+   "reported": false
+  },
+  {
+   "name": "deepest value",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "$nest": [
+      32,
+      {
+       "a": 1
+      }
+     ]
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "child": {
+      "child": {
+       "child": {
+        "child": {
+         "child": {
+          "child": {
+           "child": {
+            "child": {
+             "child": {
+              "child": {
+               "child": {
+                "child": {
+                 "child": {
+                  "child": {
+                   "child": {
+                    "child": {
+                     "child": {
+                      "child": {
+                       "child": {
+                        "child": {
+                         "child": {
+                          "child": {
+                           "child": {
+                            "child": {
+                             "child": {
+                              "child": {
+                               "child": {
+                                "child": {
+                                 "child": {
+                                  "child": {
+                                   "child": {
+                                    "child": {
+                                     "a": 1
+                                    }
+                                   }
+                                  }
+                                 }
+                                }
+                               }
+                              }
+                             }
+                            }
+                           }
+                          }
+                         }
+                        }
+                       }
+                      }
+                     }
+                    }
+                   }
+                  }
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "too deep",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "$nest": [
+      33,
+      {
+       "a": 1
+      }
+     ]
+    }
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "too deep, inside a dropped field",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "secret": {
+      "$nest": [
+       40,
+       1
+      ]
+     },
+     "ok": 1
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "ok": 1
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "value at the size limit",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": {
+      "$repeat": [
+       "x",
+       65513
+      ]
+     }
+    }
+   },
+   "sent": "input",
+   "reported": false
+  },
+  {
+   "name": "value one byte over the limit",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": {
+      "$repeat": [
+       "x",
+       65514
+      ]
+     }
+    }
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "size counts UTF-8 bytes, over",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": {
+      "$repeat": [
+       "é",
+       32768
+      ]
+     }
+    }
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "size counts UTF-8 bytes, under",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": {
+      "$repeat": [
+       "é",
+       32700
+      ]
+     }
+    }
+   },
+   "sent": "input",
+   "reported": false
+  },
+  {
+   "name": "size counts escapes",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": {
+      "$repeat": [
+       "\n",
+       40000
+      ]
+     }
+    }
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "size counts value, fields and before together",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "update",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "fields": {
+     "a": {
+      "$repeat": [
+       "x",
+       33000
+      ]
+     }
+    },
+    "before": {
+     "a": {
+      "$repeat": [
+       "x",
+       33000
+      ]
+     }
+    }
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "size ignores dropped fields",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "secret": {
+      "$repeat": [
+       "x",
+       70000
+      ]
+     },
+     "ok": 1
+    }
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": {
+     "ok": 1
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "own size limit",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": "more than twenty bytes"
+    }
+   },
+   "options": {
+    "maxValueBytes": 20
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "own size limit cannot be raised",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": {
+     "text": {
+      "$repeat": [
+       "x",
+       70000
+      ]
+     }
+    }
+   },
+   "options": {
+    "maxValueBytes": 1000000
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "key too large for a request",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": {
+     "$repeat": [
+      "x",
+      491520
+     ]
+    },
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "missing store",
+   "write": {
+    "writeId": "w-1",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "empty store",
+   "write": {
+    "writeId": "w-1",
+    "store": "",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "store that is not text",
+   "write": {
+    "writeId": "w-1",
+    "store": 5,
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "missing key",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "empty key",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "key that is not text",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": 5,
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "missing op",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "unknown op",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "merge",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": null,
+   "reported": true
+  },
+  {
+   "name": "refused by the server, not by the SDK: store name",
+   "write": {
+    "writeId": "w-1",
+    "store": "a b",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "a b",
+    "op": "upsert",
+    "key": "m1",
+    "value": 1,
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "refused by the server, not by the SDK: reserved key",
+   "write": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "*",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": {
+    "writeId": "w-1",
+    "store": "memories",
+    "op": "upsert",
+    "key": "*",
+    "value": 1,
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "refused by the server, not by the SDK: write ID",
+   "write": {
+    "writeId": "has space",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": {
+    "writeId": "has space",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": 1,
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  },
+  {
+   "name": "refused by the server, not by the SDK: empty write ID",
+   "write": {
+    "writeId": "",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "at": "2026-11-13T10:00:00.000Z",
+    "value": 1
+   },
+   "sent": {
+    "writeId": "",
+    "store": "memories",
+    "op": "upsert",
+    "key": "m1",
+    "value": 1,
+    "at": "2026-11-13T10:00:00.000Z",
+    "sequence": 0
+   },
+   "reported": false
+  }
+ ],
+ "times": [
+  [
+   "2026-11-13T10:00:00Z",
+   "2026-11-13T10:00:00.000Z"
+  ],
+  [
+   "2026-11-13T10:00:00.1Z",
+   "2026-11-13T10:00:00.100Z"
+  ],
+  [
+   "2026-11-13T10:00:00.123456789Z",
+   "2026-11-13T10:00:00.123Z"
+  ],
+  [
+   "2026-11-13T10:00:00.9999Z",
+   "2026-11-13T10:00:00.999Z"
+  ],
+  [
+   "2026-11-13T10:00Z",
+   "2026-11-13T10:00:00.000Z"
+  ],
+  [
+   "2026-11-13T10:00:00+05:30",
+   "2026-11-13T04:30:00.000Z"
+  ],
+  [
+   "2026-11-13T10:00:00-08:00",
+   "2026-11-13T18:00:00.000Z"
+  ],
+  [
+   "2026-11-13",
+   "2026-11-13T00:00:00.000Z"
+  ],
+  [
+   1794564000000,
+   "2026-11-13T10:00:00.000Z"
+  ],
+  [
+   1794564000123.9,
+   "2026-11-13T10:00:00.123Z"
+  ],
+  [
+   "yesterday",
+   null
+  ],
+  [
+   "",
+   null
+  ],
+  [
+   "2026-13-01T00:00:00Z",
+   null
+  ],
+  [
+   "2026-11-13T25:00:00Z",
+   null
+  ]
+ ],
+ "endpoints": [
+  [
+   "https://ingest.example",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   "https://ingest.example/",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   "https://ingest.example/v1/traces",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   "https://ingest.example/v1/traces/",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   "https://ingest.example/v1/state-writes",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   "https://ingest.example:8443/v1/traces",
+   "https://ingest.example:8443/v1/state-writes"
+  ],
+  [
+   "https://ingest.example/v1/traces?a=1",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   " https://ingest.example/v1/traces ",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   "HTTPS://ingest.example/v1/traces",
+   "https://ingest.example/v1/state-writes"
+  ],
+  [
+   "http://localhost:4318/v1/traces",
+   "http://localhost:4318/v1/state-writes"
+  ],
+  [
+   "http://127.0.0.1:4318",
+   "http://127.0.0.1:4318/v1/state-writes"
+  ],
+  [
+   "http://[::1]:4318",
+   "http://[::1]:4318/v1/state-writes"
+  ],
+  [
+   "http://ingest.example",
+   null
+  ],
+  [
+   "http://localhost.example",
+   null
+  ],
+  [
+   "grpc://ingest.example:4317",
+   null
+  ],
+  [
+   "ingest.example:4317",
+   null
+  ],
+  [
+   "ftp://ingest.example",
+   null
+  ],
+  [
+   "not a url",
+   null
+  ]
+ ],
+ "batches": [
+  {
+   "count": 5,
+   "maxBatch": 2,
+   "sizes": [
+    2,
+    2,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 101,
+   "maxBatch": 100,
+   "sizes": [
+    100,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 101,
+   "sizes": [
+    100,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 3,
+   "maxBatch": 0,
+   "sizes": [
+    1,
+    1,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 3,
+   "maxBatch": -5,
+   "sizes": [
+    1,
+    1,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 5,
+   "maxBatch": 2.9,
+   "sizes": [
+    2,
+    2,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 1001,
+   "maxBatch": 10000,
+   "sizes": [
+    500,
+    500,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 101,
+   "maxBatch": "NaN",
+   "sizes": [
+    100,
+    1
+   ],
+   "sequences": true
+  },
+  {
+   "count": 101,
+   "maxBatch": "Infinity",
+   "sizes": [
+    100,
+    1
+   ],
+   "sequences": true
+  }
+ ]
+}

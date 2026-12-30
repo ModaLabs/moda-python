@@ -67,6 +67,10 @@ from moda.experiments._rules import RulesSource
 from moda.experiments._runtime import runtime as _experiments_runtime
 from moda.experiments._runtime import trace_environment as _trace_environment
 
+# Reported state writes, for replays
+from moda.state import _use_init_settings as _use_init_settings_for_state
+from moda.state import configure_state_writes, flush_state_writes, record_state_write
+
 # Module-level instance for convenience
 _moda_instance: Moda | None = None
 
@@ -159,6 +163,7 @@ def init(
         init_kwargs["api_endpoint"] = endpoint
 
     _moda_instance.init(**init_kwargs)
+    _use_init_settings_for_state(api_key, endpoint or kwargs.get("api_endpoint"), kwargs.get("enabled", True))
 
     # The rules used are those of the environment the spans carry. The tracer's
     # resource is built at the first init, so that is where it is read from.
@@ -207,6 +212,7 @@ def flush() -> None:
     """Flush all pending telemetry data."""
     if _moda_instance:
         _moda_instance.flush()
+    flush_state_writes()
 
 
 # ============================================================
@@ -301,4 +307,7 @@ __all__ = [
     "PromptDecision",
     "ExperimentDefinition",
     "ExperimentRunner",
+    # Reported state writes
+    "configure_state_writes",
+    "record_state_write",
 ]

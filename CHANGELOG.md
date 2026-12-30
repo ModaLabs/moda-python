@@ -1,5 +1,13 @@
 ## Unreleased
 
+### Added
+
+- **Reported state writes.** `moda.configure_state_writes()` and
+  `moda.record_state_write(...)` tell Moda when your agent changes its own stored
+  state, such as a memory, file or setting, so a replay can rebuild it. Same
+  format as `moda-ai/state` in the Node SDK. `moda.flush()` now also waits for
+  these writes. See "Reported State Writes" in the README.
+
 ### Fixed
 
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
