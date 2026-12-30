@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Serialize rules downloads with a total deadline, share a fresh request across waiting callers, and apply answers atomically to their held entry.
+- Serialize rules downloads with a total deadline and apply answers atomically to their held entry.
 
 ## v0.51.0 (2026-01-20)
 

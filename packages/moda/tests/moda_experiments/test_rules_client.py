@@ -15,6 +15,7 @@ import sys
 import textwrap
 import threading
 import time
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -41,7 +42,7 @@ def newer(document, version):
 def quick_retries(monkeypatch):
     """Retry after a failure at once, so a test does not sit out the backoff.
     The backoff itself is checked in `test_failures_back_off`."""
-    monkeypatch.setattr(RulesClient, "_delay", lambda self, ok: 0.03)
+    monkeypatch.setattr(RulesClient, "_delay", lambda self, *, skipped=False: 0.03)
     monkeypatch.setattr(RulesClient, "_backoff", lambda self, ok: 0.03)
 
 
@@ -242,12 +243,13 @@ def test_failures_back_off(stub):
     delays = []
     for failures in (1, 2, 3, 4, 20):
         client._failures = failures
-        delays.append(client._delay(False))
+        delays.append(client._delay())
     assert 30 <= delays[0] <= 33  # at least the last interval
     assert 60 <= delays[1] <= 66
     assert 120 <= delays[2] <= 132
     assert 300 <= delays[4] <= 330  # capped at five minutes
-    assert 30 <= client._delay(True) <= 33  # never earlier than the interval
+    client._failures = 0
+    assert 30 <= client._delay() <= 33  # never earlier than the interval
 
 
 @pytest.mark.parametrize(
@@ -274,14 +276,14 @@ def test_after_an_error_the_sdk_waits_as_the_endpoint_asks(
 
     stub.status, stub.retry_after = status, retry_after
     assert client.refresh() is False
-    assert at_least <= client._delay(False) <= at_least * 1.1
+    assert at_least <= client._delay() <= at_least * 1.1
     assert client.document == example_rules  # and the rules held stay in use throughout
 
     stub.status = 200
     assert client.refresh() is False  # explicit refresh also respects the deadline
     now[0] += at_least
     assert client.refresh() is True
-    assert 10 <= client._delay(True) <= 11
+    assert 10 <= client._delay() <= 11
 
 
 # ------------------------------------------------------ rules passed in directly
@@ -668,16 +670,16 @@ def test_polls_as_often_as_the_answer_says(stub):
     stub.cache_control = "public, max-age=300"
     client = client_for(stub, refresh_interval=0.03)
     assert client.refresh() is True
-    assert 300 <= client._delay(True) <= 330
+    assert 300 <= client._delay() <= 330
 
     stub.cache_control = "max-age=30"
     assert client.refresh() is True  # a 304
     assert stub.requests[-1]["headers"]["If-None-Match"] == '"v412"'
-    assert 30 <= client._delay(True) <= 33
+    assert 30 <= client._delay() <= 33
 
     stub.cache_control = None  # the answer does not say: the configured interval
     assert client.refresh() is True
-    assert client._delay(True) < 1
+    assert client._delay() < 1
 
 
 @pytest.mark.parametrize(
@@ -696,7 +698,7 @@ def test_a_strange_max_age_cannot_make_the_sdk_spin_or_stall(stub, header, secon
     client = client_for(stub, refresh_interval=30)
     assert client.refresh() is True
     low, high = (seconds, seconds * 1.1) if seconds else (30, 33)
-    assert low <= client._delay(True) <= high
+    assert low <= client._delay() <= high
 
 
 def test_a_good_answer_replaces_the_rules_even_with_a_lower_version(stub, example_rules):
@@ -1124,26 +1126,31 @@ def test_a_skipped_poll_only_finishes_the_existing_retry_wait(rules_transport):
     now[0] += 3599
     skipped = client._fetch()
     assert skipped is None
-    assert client._delay(skipped) == 1
+    assert client._delay(skipped=True) == 1
     assert len(sent) == 1
 
 
 @pytest.mark.parametrize("status", [200, 304, 429])
-def test_waiting_refreshes_share_one_fresh_followup(monkeypatch, rules_transport, status):
+def test_waiting_refreshes_take_the_lock_and_recheck_retry(monkeypatch, rules_transport, status):
     client, answers, sent, now, entered, release = rules_transport
     held = {"schemaVersion": 1, "version": 10, "experiments": {}}
     client.set_document(held)
-    answers.extend([(status, 120, 11), (200, 30, 12)])
+    answers.extend([(status, 120, 11), (200, 30, 12), (200, 30, 13), (200, 30, 14)])
+    request_lock = client._request_lock
+    lock = MagicMock(wraps=request_lock)
+    waiting = threading.Barrier(4)
+
+    def acquire(timeout):
+        if timeout > 0:
+            waiting.wait(5)
+        return request_lock.acquire(timeout=timeout)
+
+    lock.acquire.side_effect = acquire
+    lock.__enter__.side_effect = request_lock.__enter__
+    lock.__exit__.side_effect = request_lock.__exit__
+    monkeypatch.setattr(client, "_request_lock", lock)
     client.start()
     assert entered.wait(5)
-    waiting = threading.Barrier(4)
-    wait = client._in_flight.done.wait
-
-    def observe_wait():
-        waiting.wait(5)
-        return wait()
-
-    monkeypatch.setattr(client._in_flight.done, "wait", observe_wait)
     results = []
     refreshes = [threading.Thread(target=lambda: results.append(client.refresh())) for _ in range(3)]
     for refresh in refreshes:
@@ -1151,23 +1158,38 @@ def test_waiting_refreshes_share_one_fresh_followup(monkeypatch, rules_transport
     try:
         waiting.wait(5)
         assert len(sent) == 1
-    finally:
         release.set()
         for refresh in refreshes:
             refresh.join(5)
+        lock.acquire.side_effect = None
+        if status == 429:
+            assert results == [False] * 3
+            assert not client.refresh()
+            assert client.document is held
+            assert len(sent) == 1
+            now[0] += 120
+            assert client.refresh()
+            assert client.document["version"] == 12
+        else:
+            assert results == [True] * 3
+            assert len(sent) == 4
+            assert client.document["version"] == 14
+    finally:
+        release.set()
         client.stop()
+        for refresh in refreshes:
+            refresh.join(5)
         client._thread.join(5)
-    if status == 429:
-        assert results == [False] * 3
+
+
+def test_refresh_times_out_waiting_for_the_request_lock(monkeypatch, rules_transport):
+    from moda.experiments import _rules
+
+    client, _, sent, _, _, _ = rules_transport
+    monkeypatch.setattr(_rules, "RULES_REQUEST_DEADLINE", 0.01)
+    with client._request_lock:
         assert not client.refresh()
-        assert client.document is held
-        assert len(sent) == 1
-        now[0] += 120
-        assert client.refresh()
-    else:
-        assert results == [True] * 3
-    assert len(sent) == 2
-    assert client.document["version"] == 12
+    assert sent == []
 
 
 def test_a_logging_callback_can_refresh_without_blocking(rules_transport):
@@ -1193,34 +1215,38 @@ def test_a_logging_callback_can_refresh_without_blocking(rules_transport):
 
 
 
-def test_first_attempt_waits_for_the_shared_explicit_request(monkeypatch, rules_transport):
-    client, answers, sent, _, entered, release = rules_transport
-    answers.append((200, 30, 11))
-    refresh = threading.Thread(target=client.refresh)
-    refresh.start()
+def test_blocking_logger_does_not_hold_the_request_lock(rules_transport):
+    from moda.experiments import _rules
+
+    client, answers, sent, _, _, release = rules_transport
+    answers.append((429, 120, 0))
+    release.set()
+    logging_started, finish_logging = threading.Event(), threading.Event()
+    results = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            logging_started.set()
+            assert finish_logging.wait(5)
+
+    handler = Handler()
+    _rules.logger.addHandler(handler)
+    refresh = threading.Thread(target=lambda: results.append(client.refresh()))
     try:
-        assert entered.wait(5)
-        wait = client._in_flight.done.wait
-        joined = threading.Event()
-
-        def observe_wait():
-            joined.set()
-            return wait()
-
-        monkeypatch.setattr(client._in_flight.done, "wait", observe_wait)
         client.start()
-        assert joined.wait(5)
-        assert not client._attempted.is_set()
+        assert logging_started.wait(5)
+        assert client._attempted.is_set()
+        refresh.start()
+        refresh.join(1)
+        assert results == [False]
         assert len(sent) == 1
-        release.set()
-        assert client._attempted.wait(5)
-        assert client.document["version"] == 11
     finally:
-        release.set()
+        finish_logging.set()
         client.stop()
-        refresh.join(5)
-        if client._thread is not None:
-            client._thread.join(5)
+        client._thread.join(5)
+        if refresh.ident is not None:
+            refresh.join(5)
+        _rules.logger.removeHandler(handler)
 
 
 @pytest.mark.parametrize("phase", ["headers", "body"])
@@ -1311,21 +1337,45 @@ def test_forked_child_can_refresh_while_the_parent_request_is_pending(rules_tran
     assert client.document["version"] == 11
 
 
-def test_reconfiguration_does_not_join_the_old_clients_request(rules_transport):
+def test_waiting_refresh_cannot_dispatch_after_reconfiguration(monkeypatch, rules_transport):
     from moda.experiments._runtime import _Runtime
 
-    _, answers, _, _, entered, release = rules_transport
-    answers.extend([(200, 30, 11), (200, 30, 12)])
+    _, answers, sent, _, entered, release = rules_transport
+    answers.extend([(200, 30, 11), (200, 30, 12), (200, 30, 13)])
     state = _Runtime()
     state.configure(api_key="test-key", rules_url="https://rules.example/v1/rules", experiments=True)
     old = state._client
+    request_lock = old._request_lock
+    waiting = threading.Event()
+    results = []
+    refresh = threading.Thread(target=lambda: results.append(state.refresh()))
+
+    def acquire(timeout):
+        if timeout > 0:
+            waiting.set()
+        return request_lock.acquire(timeout=timeout)
+
     try:
         assert entered.wait(5)
+        # The active poll must release the same lock that the waiting refresh acquires.
+        lock = MagicMock(wraps=request_lock)
+        lock.acquire.side_effect = acquire
+        lock.__enter__.side_effect = request_lock.__enter__
+        lock.__exit__.side_effect = request_lock.__exit__
+        monkeypatch.setattr(old, "_request_lock", lock)
+        refresh.start()
+        assert waiting.wait(5)
         state.configure(api_key="test-key", rules_url="https://other.example/v1/rules", experiments=True)
         assert state.wait(1)
         assert state.document()["version"] == 12
+        release.set()
+        refresh.join(5)
+        assert results == [False]
+        assert len(sent) == 2
     finally:
         state.shutdown()
         release.set()
         old._thread.join(5)
+        if refresh.ident is not None:
+            refresh.join(5)
     assert state.document()["version"] == 12

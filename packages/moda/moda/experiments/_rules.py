@@ -138,14 +138,6 @@ class Loaded:
 _clients: "weakref.WeakSet[RulesClient]" = weakref.WeakSet()
 
 
-class _RulesRequest:
-    def __init__(self) -> None:
-        self.owner: Optional[int] = None
-        self.followup: Optional[_RulesRequest] = None
-        self.done = threading.Event()
-        self.ok = False
-
-
 class RulesClient:
     """Holds the current rules document for one API key.
 
@@ -178,7 +170,7 @@ class RulesClient:
         self._timeout = float(timeout)
         self._loaded = Loaded(initial, None)
         self._lock = threading.Lock()
-        self._in_flight: Optional[_RulesRequest] = None
+        self._request_lock = threading.Lock()
         self._stop = threading.Event()
         self._attempted = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -222,10 +214,11 @@ class RulesClient:
 
     def stop(self) -> None:
         """Stop refreshing. The document stays readable."""
-        self._closed = True
-        self._wanted = False
-        self._stop.set()
-        self._attempted.set()
+        with self._lock:
+            self._closed = True
+            self._wanted = False
+            self._stop.set()
+            self._attempted.set()
 
     def wait(self, timeout: Optional[float]) -> bool:
         """Block until the first download attempt has finished, or `timeout` seconds.
@@ -258,12 +251,12 @@ class RulesClient:
     def refresh(self) -> bool:
         """Wait for a fresh rules download and return whether it worked.
 
-        May wait for two requests of up to five seconds each: the in-flight download and a shared fresh download.
+        May wait up to five seconds for the request lock, then up to five seconds for a fresh download.
         During backoff, keep the current rules and return False without sending a request.
         """
         if self.url is None:
             return False
-        return self._fetch(fresh=True) is True
+        return self._fetch(lock_timeout=RULES_REQUEST_DEADLINE) is True
 
     # ---------------------------------------------------------------- internals
 
@@ -286,15 +279,18 @@ class RulesClient:
             with _suppress_instrumentation():
                 while not stop.is_set():
                     ok = self._fetch()
-                    if ok and self._interval <= 0:
-                        return  # fetch once: a script or a serverless function
-                    if stop.wait(self._delay(ok)):
+                    if stop.is_set() or (ok and self._interval <= 0):
                         return
+                    with self._request_lock:
+                        if stop.is_set():
+                            return
+                        delay = self._delay(skipped=ok is None)
+                    stop.wait(delay)
         except BaseException:
             # A daemon thread caught by interpreter shutdown. Say nothing.
             return
 
-    def _delay(self, ok: Optional[bool]) -> float:
+    def _delay(self, *, skipped: bool = False) -> float:
         """Seconds until the next request (the wire contract's rule 5).
 
         After a good answer: its `max-age`, or the configured interval when it
@@ -306,9 +302,9 @@ class RulesClient:
         """
         with self._lock:
             remaining = self._retry_deadline - time.monotonic()
-            if ok is None:
+            if skipped:
                 return max(0.0, remaining)
-            return max(self._backoff(ok) * random.uniform(1.0, 1.1), remaining)
+            return max(self._backoff(self._failures == 0) * random.uniform(1.0, 1.1), remaining)
 
     def _backoff(self, ok: bool) -> float:
         interval = self._max_age if self._max_age is not None else (self._interval or DEFAULT_REFRESH_INTERVAL)
@@ -321,51 +317,22 @@ class RulesClient:
                 interval = max(interval, SLOW_RETRY)
         return interval
 
-    def _fetch(self, *, fresh: bool = False) -> Optional[bool]:
-        owner = threading.get_ident()
-        previous = None
-        with self._lock:
-            if time.monotonic() < self._retry_deadline:
-                return None
-            request = self._in_flight
-            if request is None:
-                self._in_flight = request = _RulesRequest()
-            if request.owner == owner:
-                # A synchronous logging handler may refresh recursively.
-                return False
-            if fresh and request.owner is not None:
-                previous = request
-                if previous.followup is None:
-                    previous.followup = _RulesRequest()
-                request = previous.followup
-            elif request.owner is None:
-                request.owner = owner
-
-        if previous is not None:
-            previous.done.wait()
-            with self._lock:
-                if self._in_flight is request and request.owner is None:
-                    request.owner = owner
-
-        if request.owner != owner:
-            request.done.wait()
-            return request.ok
-
+    def _fetch(self, *, lock_timeout: float = -1) -> Optional[bool]:
+        if not self._request_lock.acquire(timeout=lock_timeout):
+            return False
         try:
-            request.ok = self._download()
-            return request.ok
-        finally:
             with self._lock:
-                if self._in_flight is request:
-                    followup = request.followup
-                    if followup is not None and time.monotonic() < self._retry_deadline:
-                        followup.done.set()
-                        followup = None
-                    self._in_flight = followup
-                    self._attempted.set()
-                request.done.set()
+                if self._closed or time.monotonic() < self._retry_deadline:
+                    return None
+            ok, message = self._download()
+            self._attempted.set()
+        finally:
+            self._request_lock.release()
+        if message is not None:
+            logger.log(*message)
+        return ok
 
-    def _download(self) -> bool:
+    def _download(self) -> tuple[bool, Optional[tuple[int, str]]]:
         status = None
         retry_after = None
         try:
@@ -384,31 +351,32 @@ class RulesClient:
                     return loaded
 
             loaded, status, etag, max_age, retry_after, body = _read_response(request, self._timeout, prepare)
-            if status == 304:
-                return self._accept(loaded, max_age)
-            if status != 200:
-                raise ValueError(f"status {status}")
-            if len(body) > MAX_DOCUMENT_BYTES:
-                raise ValueError("the response is too large to be a rules document")
-            document = json.loads(body)
-            if not usable_document(document):
-                raise ValueError(f"the response is not a schemaVersion {SCHEMA_VERSION} rules document")
-            return self._accept(loaded, max_age, document, etag)
+            document = None
+            if status != 304:
+                if status != 200:
+                    raise ValueError(f"status {status}")
+                if len(body) > MAX_DOCUMENT_BYTES:
+                    raise ValueError("the response is too large to be a rules document")
+                document = json.loads(body)
+                if not usable_document(document):
+                    raise ValueError(f"the response is not a schemaVersion {SCHEMA_VERSION} rules document")
+            recovered = self._accept(loaded, max_age, document, etag)
+            message = (logging.INFO, "Moda experiments: rules download recovered") if recovered else None
+            return True, message
         except Exception as error:
             arrived = time.monotonic()
             with self._lock:
                 self._failures += 1
                 self._status, self._retry_after = status, retry_after
                 self._retry_deadline = max(self._retry_deadline, arrived + self._backoff(False))
-                if self._stop.is_set():
-                    return False
+                if self._closed:
+                    return False, None
                 kept = (
                     "keeping the last good rules" if self._loaded.document is not None else "using the defaults in code"
                 )
                 level = logging.DEBUG if self._warned else logging.WARNING
                 self._warned = True
-            logger.log(level, "Moda experiments: could not download rules (%s); %s", _describe(error), kept)
-            return False
+            return False, (level, f"Moda experiments: could not download rules ({_describe(error)}); {kept}")
 
     def _accept(
         self, loaded: Loaded, max_age: Optional[float],
@@ -417,22 +385,20 @@ class RulesClient:
         # An answer belongs to one installed entry, never a version or tag.
         with self._lock:
             if self._loaded is not loaded:
-                return True
+                return False
             if document is not None:
                 self._loaded = Loaded(document, etag)
             self._max_age = max_age
             recovered = self._warned
             self._failures = 0
             self._warned = False
-        if recovered:
-            logger.info("Moda experiments: rules download recovered")
-        return True
+            return recovered
 
     def _after_fork_in_child(self) -> None:
         # Threads do not survive a fork, and a lock may have been held by one.
         # The document does survive. The thread restarts on the next read.
         self._lock = threading.Lock()
-        self._in_flight = None
+        self._request_lock = threading.Lock()
         self._stop = threading.Event()
         attempted = threading.Event()
         if self._loaded.document is not None or self.url is None or self._closed:

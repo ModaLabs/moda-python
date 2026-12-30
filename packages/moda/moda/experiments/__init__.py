@@ -98,7 +98,7 @@ def get_rules() -> Optional[Dict[str, Any]]:
 def refresh_rules() -> bool:
     """Refresh the rules and return whether the download succeeded.
 
-    May wait for two requests of up to five seconds each: the in-flight download and a shared fresh download.
+    May wait up to five seconds for the request lock, then up to five seconds for a fresh download.
     During backoff, keep the current rules and return False without sending a request.
     """
     try:
