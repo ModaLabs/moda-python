@@ -6,9 +6,6 @@ from urllib.parse import urlparse
 
 from colorama import Fore
 from opentelemetry import trace
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-    OTLPSpanExporter as HTTPExporter,
-)
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
     OTLPSpanExporter as GRPCExporter,
 )
@@ -34,6 +31,7 @@ from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
+from traceloop.sdk.tracing.split_exporter import SplittingSpanExporter
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
 from typing import Callable, Dict, List, Optional, Set, Union
@@ -313,7 +311,7 @@ def init_spans_exporter(api_endpoint: str, headers: Dict[str, str]) -> SpanExpor
                 endpoint = f"{base_url}/v1/traces"
             else:
                 endpoint = base_url
-            return HTTPExporter(endpoint=endpoint, headers=headers)
+            return SplittingSpanExporter(endpoint=endpoint, headers=headers)
         case "grpc":
             return GRPCExporter(
                 endpoint=parsed.netloc, headers=headers, insecure=True
