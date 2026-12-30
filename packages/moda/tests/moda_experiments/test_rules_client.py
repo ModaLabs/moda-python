@@ -984,8 +984,7 @@ def test_a_late_answer_cannot_change_a_replaced_entry(monkeypatch, answer):
     assert client._max_age == 30
 
 
-@pytest.mark.parametrize("replacement", ["manual", "refresh"])
-def test_the_entry_check_and_install_are_atomic(monkeypatch, replacement):
+def test_the_entry_check_and_install_are_atomic(monkeypatch):
     from moda.experiments import _rules
 
     client = RulesClient("https://rules.example/v1/rules")
@@ -1012,24 +1011,23 @@ def test_the_entry_check_and_install_are_atomic(monkeypatch, replacement):
 
     class Opener:
         def open(self, *args, **kwargs):
-            return Response(11 if threading.current_thread() is fetch else 12)
+            return Response(11)
 
     monkeypatch.setattr(_rules, "Loaded", paused_loaded)
     monkeypatch.setattr(_rules, "_opener", Opener)
-    fetch = threading.Thread(target=client._fetch_once)
+    fetch = threading.Thread(target=client.refresh)
+
     def replace():
         replacing.set()
-        if replacement == "manual":
-            client.set_document({"schemaVersion": 1, "version": 12, "experiments": {}})
-        else:
-            client._fetch_once()
+        client.set_document({"schemaVersion": 1, "version": 12, "experiments": {}})
+
     setter = threading.Thread(target=replace)
     fetch.start()
     try:
         assert constructing.wait(5)
         setter.start()
         assert replacing.wait(5)
-        setter.join(0.1)  # blocked by the atomic install, or completes before it
+        setter.join(0.1)  # blocked by the atomic install
     finally:
         release.set()
         fetch.join(5)
@@ -1039,8 +1037,8 @@ def test_the_entry_check_and_install_are_atomic(monkeypatch, replacement):
 
 
 @pytest.fixture
-def overlapping_answers(monkeypatch):
-    """Exercise atomic answer handling independently of download serialization."""
+def rules_transport(monkeypatch):
+    """Provide a controllable first response and a clock for retry tests."""
     from email.message import Message
     from urllib.error import HTTPError
     from moda.experiments import _rules
@@ -1080,115 +1078,14 @@ def overlapping_answers(monkeypatch):
 
     monkeypatch.setattr(_rules, "_opener", Opener)
     client = RulesClient("https://rules.example/v1/rules")
-    thread = threading.Thread(target=client._fetch_once)
-    yield client, answers, sent, now, entered, release, thread
+    yield client, answers, sent, now, entered, release
     release.set()
-    if thread.ident is not None:
-        thread.join(5)
-        assert not thread.is_alive()
 
 
-def test_304_intervals_follow_request_order(overlapping_answers):
-    client, answers, sent, now, entered, release, thread = overlapping_answers
-    answers.extend([(304, 300, 0), (304, 30, 0)])
-    thread.start()
-    assert entered.wait(5)
-    entry = client.loaded
-    assert client._fetch_once()
-    release.set()
-    thread.join(5)
-    assert client.loaded is entry
-    assert client._max_age == 30
-
-
-@pytest.mark.parametrize("late_status", [200, 304])
-def test_an_inflight_success_cannot_cancel_an_errors_wait(overlapping_answers, late_status):
-    client, answers, sent, now, entered, release, thread = overlapping_answers
-    answers.extend([(late_status, 30, 11), (429, 120, 0), (200, 30, 12)])
-    thread.start()
-    assert entered.wait(5)
-    assert not client._fetch_once()
-    release.set()
-    thread.join(5)
-    assert client._delay(True) == 120
-    now[0] += 119
-    assert not client._fetch_once()
-    assert len(sent) == 2
-    now[0] += 1
-    assert client._fetch_once()
-    assert client.document["version"] == 12
-
-
-def test_a_late_error_counts_for_the_replacement_document(overlapping_answers):
-    client, answers, sent, now, entered, release, thread = overlapping_answers
-    answers.extend([(429, 120, 0), (200, 30, 12)])
-    thread.start()
-    assert entered.wait(5)
-    assert client._fetch_once()
-    release.set()
-    thread.join(5)
-    assert client.document["version"] == 12
-    assert client._delay(True) == 120
-    assert not client._fetch_once()
-    assert len(sent) == 2
-
-
-def test_reinstalling_the_same_empty_document_is_a_new_entry(overlapping_answers):
-    client, answers, sent, now, entered, release, thread = overlapping_answers
-    empty = {"schemaVersion": 1, "version": 0, "experiments": {}}
-    client.set_document(empty)
-    answers.extend([(200, 300, 11), (200, 30, 5), (200, 30, 0)])
-    thread.start()
-    assert entered.wait(5)
-    assert client._fetch_once()
-    assert client._fetch_once()
-    held = client.loaded
-    release.set()
-    thread.join(5)
-    assert client.loaded is held
-    assert client.document == empty
-    assert client._max_age == 30
-
-
-def test_refresh_rechecks_backoff_after_preparing_the_request(monkeypatch, overlapping_answers):
+def test_rules_logging_allows_a_handler_to_install_rules(caplog, rules_transport):
     from moda.experiments import _rules
 
-    client, answers, sent, now, _, release, thread = overlapping_answers
-    opener_factory = _rules._opener
-    preparing = threading.Event()
-    prepared = threading.Event()
-
-    def get_opener():
-        if threading.current_thread() is thread:
-            preparing.set()
-            assert prepared.wait(5)
-        return opener_factory()
-
-    monkeypatch.setattr(_rules, "_opener", get_opener)
-    answers.extend([(429, 120, 0), (200, 30, 12)])
-    release.set()
-    thread.start()
-    try:
-        assert preparing.wait(5)
-        assert not client._fetch_once()
-    finally:
-        prepared.set()
-    thread.join(5)
-    assert not thread.is_alive()
-    assert len(sent) == 1
-
-    now[0] += 119
-    skipped = client._fetch()
-    assert skipped is None
-    assert client._delay(skipped) == 1
-    now[0] += 1
-    assert client._fetch_once()
-
-
-def test_rules_logging_allows_a_handler_to_install_rules(caplog, overlapping_answers):
-    from moda.experiments import _rules
-
-    client, answers, _, now, _, release, _ = overlapping_answers
+    client, answers, _, now, _, release = rules_transport
     answers.extend([(429, 120, 0), (200, 30, 12)])
     release.set()
     logged = []
@@ -1203,9 +1100,9 @@ def test_rules_logging_allows_a_handler_to_install_rules(caplog, overlapping_ans
     _rules.logger.addHandler(handler)
 
     def refresh_twice():
-        client._fetch_once()
+        client._fetch()
         now[0] += 120
-        client._fetch_once()
+        client._fetch()
 
     worker = threading.Thread(target=refresh_twice, daemon=True)
     try:
@@ -1218,12 +1115,12 @@ def test_rules_logging_allows_a_handler_to_install_rules(caplog, overlapping_ans
         _rules.logger.removeHandler(handler)
 
 
-def test_a_skipped_poll_only_finishes_the_existing_retry_wait(overlapping_answers):
-    client, answers, sent, now, entered, release, thread = overlapping_answers
+def test_a_skipped_poll_only_finishes_the_existing_retry_wait(rules_transport):
+    client, answers, sent, now, _, release = rules_transport
     client._interval = 3600
     answers.append((429, 120, 0))
     release.set()
-    assert not client._fetch_once()
+    assert not client._fetch()
     now[0] += 3599
     skipped = client._fetch()
     assert skipped is None
@@ -1231,66 +1128,48 @@ def test_a_skipped_poll_only_finishes_the_existing_retry_wait(overlapping_answer
     assert len(sent) == 1
 
 
-def test_request_uses_the_entry_held_at_dispatch(monkeypatch, overlapping_answers):
-    from moda.experiments import _rules
+@pytest.mark.parametrize("status, expected", [(200, True), (304, True), (429, False)])
+def test_refresh_joins_the_in_flight_poll(monkeypatch, rules_transport, status, expected):
+    client, answers, sent, now, entered, release = rules_transport
+    held = {"schemaVersion": 1, "version": 10, "experiments": {}}
+    client.set_document(held)
+    answers.extend([(status, 120, 11), (200, 30, 12)])
+    client.start()
+    assert entered.wait(5)
+    joined = threading.Event()
+    wait = client._in_flight.done.wait
 
-    client, answers, sent, now, entered, release, thread = overlapping_answers
-    opener_factory = _rules._opener
-    preparing, resume = threading.Event(), threading.Event()
-    tags = []
+    def observe_wait(timeout):
+        joined.set()
+        return wait(timeout)
 
-    class Opener:
-        def open(self, request, **kwargs):
-            tags.append(request.get_header("If-none-match"))
-            return opener_factory().open(request, **kwargs)
-
-    def get_opener():
-        if threading.current_thread() is thread:
-            preparing.set()
-            assert resume.wait(5)
-        return Opener()
-
-    monkeypatch.setattr(_rules, "_opener", get_opener)
-    answers.extend([(200, 30, 1), (200, 30, 2), (200, 30, 3)])
-    release.set()
-    assert client._fetch_once()
-    thread.start()
+    monkeypatch.setattr(client._in_flight.done, "wait", observe_wait)
+    results = []
+    refresh = threading.Thread(target=lambda: results.append(client.refresh()))
+    refresh.start()
     try:
-        assert preparing.wait(5)
-        assert client._fetch_once()
-    finally:
-        resume.set()
-    thread.join(5)
-    assert not thread.is_alive()
-    assert tags == [None, '"v1"', '"v2"']
-    assert client.document["version"] == 3
-
-
-def test_only_one_public_refresh_can_enter_the_transport(overlapping_answers):
-    client, answers, sent, now, entered, release, _ = overlapping_answers
-    answers.extend([(429, 120, 0), (200, 30, 12)])
-    active = threading.Thread(target=client.refresh)
-    active.start()
-    try:
-        assert entered.wait(5)  # urllib has started but has not returned headers
-        assert not client.refresh()
+        assert joined.wait(5)
         assert len(sent) == 1
-        assert client._delay(None) == 30  # a busy poll cannot spin
     finally:
         release.set()
-        active.join(5)
-    assert not active.is_alive()
-    assert not client.refresh()  # the admitted error now holds the retry wait
+        refresh.join(5)
+        client.stop()
+        client._thread.join(5)
+    assert results == [expected]
     assert len(sent) == 1
-    now[0] += 120
+    if status == 429:
+        assert not client.refresh()
+        assert client.document is held
+        assert len(sent) == 1
+        now[0] += 120
     assert client.refresh()
     assert client.document["version"] == 12
 
 
-def test_a_logging_callback_can_refresh_without_blocking(monkeypatch, overlapping_answers):
+def test_a_logging_callback_can_refresh_without_blocking(rules_transport):
     from moda.experiments import _rules
 
-    client, answers, sent, now, entered, release, _ = overlapping_answers
+    client, answers, sent, now, entered, release = rules_transport
     answers.append((429, 120, 0))
     release.set()
     callbacks = []
@@ -1307,3 +1186,63 @@ def test_a_logging_callback_can_refresh_without_blocking(monkeypatch, overlappin
         _rules.logger.removeHandler(handler)
     assert callbacks == [False]
     assert len(sent) == 1
+
+
+def test_joining_refresh_stops_waiting_at_the_request_timeout(rules_transport):
+    client, answers, sent, _, entered, release = rules_transport
+    client._timeout = 0.01
+    answers.append((200, 30, 11))
+    client.start()
+    try:
+        assert entered.wait(5)
+        assert not client.refresh()
+        assert len(sent) == 1
+    finally:
+        client.stop()
+        release.set()
+        client._thread.join(5)
+    assert client.document["version"] == 11
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_forked_child_can_refresh_while_the_parent_request_is_pending(rules_transport):
+    client, answers, _, _, entered, release = rules_transport
+    answers.extend([(200, 30, 11), (200, 30, 12)])
+    client.start()
+    try:
+        assert entered.wait(5)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                ok = client.refresh() and client._loaded.document["version"] == 12
+            except BaseException:
+                ok = False
+            os._exit(0 if ok else 1)
+        assert os.waitpid(pid, 0) == (pid, 0)
+    finally:
+        client.stop()
+        release.set()
+        client._thread.join(5)
+    assert client.document["version"] == 11
+
+
+def test_reconfiguration_does_not_join_the_old_clients_request(rules_transport):
+    from moda.experiments._runtime import _Runtime
+
+    _, answers, _, _, entered, release = rules_transport
+    answers.extend([(200, 30, 11), (200, 30, 12)])
+    state = _Runtime()
+    config = dict(api_key="test-key", rules_url="https://rules.example/v1/rules", experiments=True)
+    state.configure(**config)
+    old = state._client
+    try:
+        assert entered.wait(5)
+        state.configure(**config)
+        assert state.wait(1)
+        assert state.document()["version"] == 12
+    finally:
+        state.shutdown()
+        release.set()
+        old._thread.join(5)
+    assert state.document()["version"] == 12

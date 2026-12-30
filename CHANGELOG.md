@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Apply overlapping rules answers atomically to their held entry and preserve polling and retry waits.
+- Share in-flight rules requests and apply answers atomically to their held entry while honoring retry waits.
 
 ## v0.51.0 (2026-01-20)
 

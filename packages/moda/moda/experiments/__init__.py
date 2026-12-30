@@ -96,9 +96,10 @@ def get_rules() -> Optional[Dict[str, Any]]:
 
 
 def refresh_rules() -> bool:
-    """Download the rules once on the calling thread and return whether it worked.
+    """Refresh the rules and return whether the download succeeded.
 
-    During backoff or an active download, return False without sending a request.
+    May wait up to the request timeout for an in-flight poll and then reflects that poll's answer.
+    During backoff, keep the current rules and return False without sending a request.
     """
     try:
         return _state.refresh()
