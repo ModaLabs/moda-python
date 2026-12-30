@@ -310,12 +310,6 @@ def _set_conversation_attributes(traced_response: TracedData, span: Span) -> Non
         from traceloop.sdk.conversation import compute_conversation_id
     except ImportError:  # Moda SDK not installed
         return
-    try:
-        # This span may start in the context of whoever collects the response.
-        from traceloop.sdk.tracing.context_ids import keep_own_ids
-        keep_own_ids(span)
-    except ImportError:  # An older Moda SDK adds no IDs
-        pass
     messages = [{"role": "system", "content": traced_response.instructions}] if traced_response.instructions else []
     if isinstance(traced_response.input, str):
         messages.append({"role": "user", "content": traced_response.input})

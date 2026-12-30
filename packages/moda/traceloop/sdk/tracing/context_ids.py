@@ -6,7 +6,8 @@ whether it is an AI span, since most instrumentations say so after starting it, 
 
 import copy
 import weakref
-from typing import Any, Dict, NamedTuple, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context
@@ -15,6 +16,8 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_AGENT_NAME,
     GEN_AI_CONVERSATION_ID,
     GEN_AI_OPERATION_NAME,
+    GEN_AI_REQUEST_MODEL,
+    GEN_AI_RESPONSE_ID,
 )
 from opentelemetry.semconv_ai import LLMRequestTypeValues, SpanAttributes
 
@@ -30,26 +33,34 @@ _OTHER_CONVERSATION_IDS = (
 _AI_ATTRIBUTES = ("gen_ai.", "llm.", "tool.name", SpanAttributes.TRACELOOP_SPAN_KIND)
 _BEDROCK_SCOPE = "opentelemetry.instrumentation.bedrock"
 _LANGCHAIN_SCOPE = "opentelemetry.instrumentation.langchain"
+_OPENAI_SCOPE = "opentelemetry.instrumentation.openai"
 
 _Ids = Tuple[Optional[str], Optional[str]]
-
-# Spans whose IDs are complete as they are, by span ID.
-_with_own_ids: Set[int] = set()
-
-
-def keep_own_ids(span: Any) -> None:
-    """For a span started in somebody else's context, such as that of whoever collects a background response: it gets
-    no IDs but those it is given, also when it is given none. moda-openai calls this."""
-    if not isinstance(span, Span):  # it is not recorded
-        return
-    key = span.get_span_context().span_id
-    if key not in _with_own_ids:
-        _with_own_ids.add(key)
-        weakref.finalize(span, _with_own_ids.discard, key).atexit = False
 
 
 def _scope(span: ReadableSpan) -> str:
     return span.instrumentation_scope.name if span.instrumentation_scope else ""
+
+
+def _is_embedding(span: ReadableSpan) -> bool:
+    attributes = span.attributes or {}
+    return (
+        attributes.get(SpanAttributes.LLM_REQUEST_TYPE) == LLMRequestTypeValues.EMBEDDING.value
+        or attributes.get(GEN_AI_OPERATION_NAME) == "embeddings"
+        # Bedrock's instrumentation calls every request a completion. Its embedding models all say so in their ID.
+        or (_scope(span) == _BEDROCK_SCOPE and "embed" in str(attributes.get(GEN_AI_REQUEST_MODEL)))
+    )
+
+
+def _has_all_its_ids(span: ReadableSpan) -> bool:
+    """A Responses span can be of a background response, and start in the context of whoever collects it. moda-openai
+    puts the IDs of the request on it, so one that is missing, such as the user, was not set."""
+    attributes = span.attributes or {}
+    return (
+        span.name == "openai.response"
+        and _scope(span).startswith(_OPENAI_SCOPE)
+        and bool(attributes.get(GEN_AI_RESPONSE_ID) or attributes.get(CONVERSATION_ID))
+    )
 
 
 def _belongs_in_conversation(span: ReadableSpan) -> bool:
@@ -57,8 +68,7 @@ def _belongs_in_conversation(span: ReadableSpan) -> bool:
     nor embedding calls: ingest would add those to the conversation as tool calls and repeated messages."""
     attributes = span.attributes or {}
     return (
-        attributes.get(SpanAttributes.LLM_REQUEST_TYPE) != LLMRequestTypeValues.EMBEDDING.value
-        and attributes.get(GEN_AI_OPERATION_NAME) != "embeddings"
+        not _is_embedding(span)
         # Bedrock's instrumentation fails before it sets an attribute when metrics are off.
         # Every span inside an agent has the agent's name.
         and (
@@ -83,12 +93,14 @@ def _missing_ids(span: ReadableSpan, ids: _Ids) -> Dict[str, str]:
     return {key: value for key, value in context.items() if not attributes.get(key)}
 
 
-class _Stamp(NamedTuple):
-    """What a stamped copy was made of."""
+@dataclass
+class _Stamp:
+    """What a stamped copy was made of. A copy of that copy (native_spans.py) shares it."""
 
     original: ReadableSpan
     ids: Dict[str, str]
     before: Dict[str, Any]
+    settled: bool = False
 
 
 def _with_ids(span: ReadableSpan, ids: Dict[str, str]) -> ReadableSpan:
@@ -126,12 +138,7 @@ def _apply_edits(span: ReadableSpan, stamp: _Stamp) -> None:
             original[key] = after[key]
 
 
-def settle(span: ReadableSpan) -> None:
-    """Ends the editing of a span: applies the edits to the original, and the limit on attributes to Moda's copy."""
-    stamp: Optional[_Stamp] = vars(span).pop("_moda_stamp", None)
-    if stamp is None:
-        return
-    _apply_edits(span, stamp)
+def _limit(span: ReadableSpan, stamp: _Stamp) -> None:
     attributes: Any = span._attributes or {}
     limit = getattr(stamp.original._attributes, "maxlen", None)
     if limit is None or len(attributes) <= limit:
@@ -144,11 +151,20 @@ def settle(span: ReadableSpan) -> None:
     span._attributes = bounded
 
 
-def add_context_ids(processor: SpanProcessor) -> None:
+def settle(span: ReadableSpan) -> None:
+    """Ends the editing of a span: applies the edits to the original, and the limit on attributes to Moda's copy."""
+    stamp: Optional[_Stamp] = vars(span).pop("_moda_stamp", None)
+    if stamp is not None and not stamp.settled:
+        stamp.settled = True
+        _apply_edits(span, stamp)
+        _limit(span, stamp)
+
+
+def add_context_ids(processor: SpanProcessor, settles: bool = False) -> None:
     """Adds the IDs to every AI span `processor` receives from now on.
 
-    Moda's own processor calls `settle` before it exports. One of the app may edit the span and export it in one go,
-    so there the IDs can exceed the limit on attributes. Dropping two could hide what it redacts.
+    `settles` says that it calls `settle` before it exports, as Moda's own processor does. One of the app can export
+    at once, so it gets the span with the limit applied.
     """
     on_start, on_end = processor.on_start, processor.on_end
     # By span ID, because a span ends as a copy of itself, and for as long as the span exists.
@@ -163,13 +179,15 @@ def add_context_ids(processor: SpanProcessor) -> None:
         on_start(span, parent_context)
 
     def stamping(span: ReadableSpan) -> None:
-        key = span.get_span_context().span_id
-        ids = None if key in _with_own_ids else started.get(key)
+        ids = started.get(span.get_span_context().span_id)
         missing = _missing_ids(span, ids) if ids and _belongs_in_conversation(span) else {}
-        if not missing:
+        if not missing or _has_all_its_ids(span):
             on_end(span)
             return
-        stamped = _with_ids(span, missing)
+        stamped: Any = _with_ids(span, missing)
+        if not settles:
+            _limit(stamped, stamped._moda_stamp)
+            stamped._moda_stamp.before = dict(stamped._attributes)
         try:
             on_end(stamped)
         finally:

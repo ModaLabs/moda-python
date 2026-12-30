@@ -31,13 +31,29 @@ _Key = Tuple[int, int]
 
 
 _USAGE = ("gen_ai.usage.", "llm.usage.")
+# Names of the same counter.
+_COUNTERS = {
+    "prompt_tokens": "input_tokens",
+    "completion_tokens": "output_tokens",
+    "cache_write_input_tokens": "cache_creation_input_tokens",
+    "reasoning_output_tokens": "reasoning_tokens",
+}
+_TOTAL = "total_tokens"
+
+
+def _counter(key: str) -> Optional[str]:
+    """Which token counter an attribute is, if it is one."""
+    if not key.startswith(_USAGE):
+        return None
+    name = key.split("usage.", 1)[1].replace(".", "_")
+    return _COUNTERS.get(name, name)
 
 
 class _Result(NamedTuple):
     """What a model span says about its response."""
 
     response_id: Any
-    has_usage: bool
+    usage: Dict[str, Any]  # the attributes that count tokens
     failed: bool
 
     @classmethod
@@ -45,9 +61,12 @@ class _Result(NamedTuple):
         attributes = span.attributes or {}
         return cls(
             attributes.get(GEN_AI_RESPONSE_ID),
-            any(key.startswith(_USAGE) for key in attributes),
+            {key: value for key, value in attributes.items() if value and _counter(key)},
             span.status.status_code is StatusCode.ERROR,
         )
+
+    def counters(self) -> Set[Optional[str]]:
+        return {_counter(key) for key in self.usage}
 
 
 class _FrameworkCall:
@@ -69,8 +88,6 @@ class _FrameworkCall:
             return len(self.native) == 1
         if call.failed:  # it records the failure of a request, but not a response it got before it failed
             return len(self.native) == 1 and not request.response_id
-        if request.has_usage and not call.has_usage:
-            return False
         if call.response_id and request.response_id:
             return bool(call.response_id == request.response_id)
         return len(self.native) == 1  # a streamed call has no response ID in LangChain
@@ -78,8 +95,24 @@ class _FrameworkCall:
     def is_duplicate(self, native: _Key) -> bool:
         return native not in self.released and self.records(native)
 
-    def usage_is_sent(self) -> bool:
-        return any(self.records(key) and (sent := self.native[key]) and sent.has_usage for key in self.released)
+    def reconciled(self, span: ReadableSpan) -> ReadableSpan:
+        """The framework's span, with the token counts that only its native span has, unless that one was sent. Then
+        it is without those that were."""
+        for key, request in self.native.items():
+            if request and self.records(key):
+                if key in self.released:
+                    return _with_usage(span, request.counters(), {})
+                own = _Result.of(span).counters()
+                extra = {name: value for name, value in request.usage.items() if _counter(name) not in own}
+                return _with_usage(span, {_counter(name) for name in extra}, extra) if extra else span
+        return span
+
+    def rest_of(self, span: ReadableSpan) -> Optional[ReadableSpan]:
+        """A native span that ends after the framework's, if it counts tokens which that one was sent without."""
+        sent = self.result.counters() if self.result else set()
+        if _Result.of(span).counters() - sent - {_TOTAL}:
+            return _with_usage(span, sent, {})
+        return None
 
 
 class _Placement(NamedTuple):
@@ -107,12 +140,20 @@ def _placed(span: ReadableSpan, placement: Optional[_Placement]) -> Optional[Rea
     return moved
 
 
-def _without_usage(span: ReadableSpan) -> ReadableSpan:
+def _with_usage(span: ReadableSpan, removed: Set[Optional[str]], added: Dict[str, Any]) -> ReadableSpan:
+    """A copy without the counters `removed`, and with the attributes `added`."""
+    if removed and not added:
+        removed = removed | {_TOTAL}  # it includes them
     copied = copy.copy(span)
     attributes: Any = span._attributes or {}
-    kept = {key: value for key, value in attributes.items() if not key.startswith(_USAGE)}
-    copied._attributes = BoundedAttributes(attributes=kept, immutable=False)
-    copied._attributes.dropped = getattr(attributes, "dropped", 0)
+    changed = BoundedAttributes(maxlen=getattr(attributes, "maxlen", None), immutable=False)
+    changed.dropped = getattr(attributes, "dropped", 0)
+    for key, value in attributes.items():
+        if _counter(key) is None or _counter(key) not in removed:
+            changed[key] = value
+    for key, value in added.items():
+        changed[key] = value
+    copied._attributes = changed
     return copied
 
 
@@ -195,7 +236,6 @@ class NativeDuplicates:
             placement = self._placements.get(key)
             call = placement.call if placement else None
             framework_call = self._framework_calls.get(key)
-            result = _Result.of(span) if placement or framework_call else None
             if call is None:
                 placed = _placed(span, placement)
                 if placed is None:
@@ -208,15 +248,18 @@ class NativeDuplicates:
             with self._lock:
                 if call and placement:
                     if placement.skipped:
-                        call.native[key] = result
+                        call.native[key] = _Result.of(span)
                     if call.result is None:
                         call.waiting.append((span, placement))
                         ready = []
+                    elif placement.skipped and call.is_duplicate(key):
+                        rest = call.rest_of(span)
+                        ready = [(rest, None)] if rest else []
                 if framework_call:
-                    framework_call.result = result
-                    if framework_call.usage_is_sent():
-                        ready = [(_without_usage(span), ready[0][1])] if ready else ready
-                    ready = framework_call.waiting + ready
+                    framework_call.result = _Result.of(span)
+                    ready = framework_call.waiting + [
+                        (framework_call.reconciled(each), its_placement) for each, its_placement in ready
+                    ]
                     framework_call.waiting = []
             for each, its_placement in ready:
                 exported = _placed(each, its_placement)
@@ -225,18 +268,23 @@ class NativeDuplicates:
 
         return skipping
 
-    def release_before(self, action: Callable[..., Any], on_end: OnEnd) -> Callable[..., Any]:
+    def release_before(self, action: Callable[..., Any], on_end: OnEnd, is_last: bool = False) -> Callable[..., Any]:
         """Sends the spans that wait before `action`, a flush or a shutdown. If a framework's span turns out to record
-        one of them, it is sent without its token counts, so that they count once."""
+        one of them, it is sent without the token counts of that one, so that they count once.
+
+        A span inside a native one that still runs goes on waiting for it, unless `action` is the last."""
 
         def releasing(*args: Any, **kwargs: Any) -> Any:
             spans = []
             with self._lock:
                 for call in list(self._framework_calls.values()):
                     call.released |= {placement.native for _, placement in call.waiting if placement.skipped}
-                    # A span inside a native one that still runs goes on waiting for it.
-                    spans += [span for span, placement in call.waiting if placement.native in call.released]
-                    call.waiting = [each for each in call.waiting if each[1].native not in call.released]
+                    waiting, call.waiting = call.waiting, []
+                    for span, placement in waiting:
+                        if is_last or placement.native in call.released:
+                            spans.append(span)
+                        else:
+                            call.waiting.append((span, placement))
             for span in spans:
                 on_end(span)
             return action(*args, **kwargs)

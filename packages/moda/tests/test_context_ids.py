@@ -1,14 +1,19 @@
 """The conversation and user set in code are on every AI span Moda exports, and on nobody else's."""
 
 import asyncio
+import io
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+from queue import Queue
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import boto3
 import moda
 import pytest
+from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
@@ -18,14 +23,15 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from opentelemetry import trace
-from opentelemetry.context import Context, attach, detach, get_current, set_value
+from opentelemetry.context import Context, attach, detach, get_current, get_value, set_value
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.semconv_ai import SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
 from traceloop.sdk.decorators import agent as moda_agent
-from traceloop.sdk.tracing.context_ids import keep_own_ids
+from traceloop.sdk.tracing.context_ids import add_context_ids
 from traceloop.sdk.tracing.langchain_context import restore_context_after_runs
+from traceloop.sdk.tracing.native_spans import RECORDED_CALL_KEY
 from traceloop.sdk.tracing.tracing import get_default_span_processor
 
 USERS = ("alice", "bob", "carol")
@@ -162,13 +168,13 @@ def test_a_postprocess_callback_can_redact_the_ids():
     assert ids(exporter.get_finished_spans()[0]) == ("conv-alice", "REDACTED")
 
 
-def two_backends(**moda_options: Any) -> tuple:
+def two_backends(scope: str = "some.provider", **moda_options: Any) -> tuple:
     """Moda's processor, and then one of the app."""
     ours, theirs = InMemorySpanExporter(), InMemorySpanExporter()
     provider = TracerProvider(span_limits=moda_options.pop("span_limits", None))
     provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=ours, **moda_options))
     provider.add_span_processor(SimpleSpanProcessor(theirs))
-    return provider.get_tracer("some.provider"), ours, theirs
+    return provider.get_tracer(scope), ours, theirs
 
 
 def test_another_backend_does_not_get_the_ids():
@@ -223,12 +229,22 @@ def test_the_limits_on_attributes_hold():
     assert (our_span.dropped_attributes, their_span.dropped_attributes) == (3, 1)
 
 
-def test_a_span_with_its_own_ids_gets_no_others(exporter):
-    become("collector")
-    with trace.get_tracer("some.provider").start_as_current_span("collected", attributes=CHAT) as span:
-        span.set_attribute("moda.conversation_id", "conv-collector")
-        keep_own_ids(span)
-    assert ids(exporter.get_finished_spans()[0]) == ("conv-collector", None)
+def test_a_processor_of_the_app_gets_spans_within_the_limits():
+    """It may export while it handles the span."""
+    seen = []
+
+    class Snapshots(InMemorySpanExporter):
+        def export(self, spans: Any) -> Any:
+            seen.extend((dict(s.attributes), s.dropped_attributes) for s in spans)
+            return super().export(spans)
+
+    provider = TracerProvider(span_limits=SpanLimits(max_span_attributes=3))
+    processor = SimpleSpanProcessor(Snapshots())
+    add_context_ids(processor)
+    provider.add_span_processor(processor)
+    become("alice")
+    provider.get_tracer("some.provider").start_span("call", attributes={"a": 1, "b": 2, **CHAT}).end()
+    assert seen == [({**CHAT, "moda.conversation_id": "conv-alice", "moda.user_id": "alice"}, 2)]
 
 
 def test_a_collected_response_does_not_get_the_collectors_ids(exporter):
@@ -238,7 +254,7 @@ def test_a_collected_response_does_not_get_the_collectors_ids(exporter):
     moda.conversation_id = "conv"
     request = _capture_conversation_ids()  # no user
     moda.user_id = "collector"
-    with trace.get_tracer("some.provider").start_as_current_span("openai.response") as span:
+    with trace.get_tracer("opentelemetry.instrumentation.openai.v1").start_as_current_span("openai.response") as span:
         set_data_attributes(TracedData.model_construct(
             start_time=0, response_id="resp", tools=None, instructions=None, usage=None, input="Hi",
             output_blocks={}, output_text="Hello.", response_model=None, request_model=None,
@@ -272,6 +288,18 @@ def test_bedrock_spans_without_attributes_carry_the_ids(exporter):
     become("alice")
     trace.get_tracer("opentelemetry.instrumentation.bedrock").start_span("bedrock.converse").end()
     assert ids(exporter.get_finished_spans()[0]) == ("conv-alice", "alice")
+
+
+def test_bedrock_embeddings_stay_out_of_the_conversation(exporter):
+    client = boto3.client("bedrock-runtime", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+    answer = json.dumps({"embedding": [0.1], "inputTextTokenCount": 1}).encode()
+    become("alice")
+    with Stubber(client) as stub:
+        stub.add_response("invoke_model", {
+            "body": StreamingBody(io.BytesIO(answer), len(answer)), "contentType": "application/json"})
+        client.invoke_model(modelId="amazon.titan-embed-text-v2:0", body=json.dumps({"inputText": "hi"}))
+    (span,) = exporter.get_finished_spans()
+    assert (span.name, ids(span)) == ("bedrock.completion", (None, None))
 
 
 def test_a_vapi_call_keeps_its_own_ids(exporter):
@@ -366,6 +394,22 @@ def test_propagate_context_does_not_bring_back_a_finished_span(exporter):
         pool.submit(work).result()
     call = exporter.get_finished_spans()[-1]
     assert (call.parent, ids(call)) == (None, ("conv-alice", "alice"))
+
+
+def test_propagate_context_in_a_thread_that_already_ran(exporter):
+    """Such as the consumer of a queue. OpenTelemetry carried nothing about this request to it."""
+    become("alice")
+    work: Queue = Queue()
+    consumer = threading.Thread(target=lambda: work.get(timeout=5)())
+    consumer.start()
+    with trace.get_tracer("app").start_as_current_span("request") as request:
+        token = attach(set_value("tenant", "acme"))
+        work.put(moda.propagate_context(lambda: record(str(get_value("tenant")))))
+        consumer.join()
+        detach(token)
+    call = exporter.get_finished_spans()[0]
+    assert (call.name, ids(call)) == ("acme", ("conv-alice", "alice"))
+    assert call.parent.span_id == request.get_span_context().span_id
 
 
 def test_propagate_context_carries_experiment_decisions():
@@ -605,6 +649,87 @@ def test_a_flush_sends_the_native_spans_that_wait(action):
         assert dict(last.attributes) == {
             **CHAT, "gen_ai.response.id": "msg_1", "gen_ai.completion.0.content": "answer"}
         assert len(exporter.get_finished_spans()) == 3
+
+
+@pytest.fixture
+def anthropic_in_a_framework():
+    """Starts a framework's model span and the native span inside it."""
+    exporter = InMemorySpanExporter()
+    exporter.shutdown = lambda: None  # so that it can still be read
+    provider = TracerProvider()
+    provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=exporter))
+    tracer = provider.get_tracer("com.anthropic.sdk.python")
+    with tracer.start_as_current_span("model", attributes=CHAT, end_on_exit=False) as model:
+        token = attach(set_value(SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY, True))
+        native = tracer.start_span("anthropic.messages.create")
+        detach(token)
+    return provider, exporter, model, native
+
+
+def counts(exporter: Any) -> Dict[str, Dict[str, int]]:
+    return {s.name: {k: v for k, v in s.attributes.items() if "usage" in k} for s in exporter.get_finished_spans()}
+
+
+NATIVE_USAGE = {"gen_ai.usage.input_tokens": 11, "gen_ai.usage.reasoning.output_tokens": 3}
+
+
+@pytest.mark.parametrize("order, expected", [
+    ("native first", {"model": {
+        "llm.usage.prompt_tokens": 11, "gen_ai.usage.output_tokens": 7, "llm.usage.total_tokens": 18,
+        "gen_ai.usage.reasoning.output_tokens": 3}}),
+    ("flushed", {"anthropic.messages.create": NATIVE_USAGE, "model": {"gen_ai.usage.output_tokens": 7}}),
+    ("native last", {
+        "model": {"llm.usage.prompt_tokens": 11, "gen_ai.usage.output_tokens": 7, "llm.usage.total_tokens": 18},
+        "anthropic.messages.create": {"gen_ai.usage.reasoning.output_tokens": 3}}),
+])
+def test_every_token_count_is_sent_once(anthropic_in_a_framework, order, expected):
+    provider, exporter, model, native = anthropic_in_a_framework
+    native.set_attributes({"gen_ai.response.id": "msg_1", **NATIVE_USAGE})
+    model.set_attributes({"gen_ai.response.id": "msg_1", "llm.usage.prompt_tokens": 11,
+                          "gen_ai.usage.output_tokens": 7, "llm.usage.total_tokens": 18})
+    if order == "native last":
+        model.end()
+        native.end()
+    else:
+        native.end()
+        if order == "flushed":
+            provider.force_flush()
+        model.end()
+    assert counts(exporter) == expected
+
+
+def test_a_native_span_that_ends_last_and_adds_nothing_is_not_sent(anthropic_in_a_framework):
+    _, exporter, model, native = anthropic_in_a_framework
+    for span in (model, native):
+        span.set_attributes({"gen_ai.response.id": "msg_1", "gen_ai.usage.input_tokens": 11})
+        span.end()
+    assert list(counts(exporter)) == ["model"]
+
+
+def test_a_shutdown_sends_what_ended_inside_a_request_that_still_runs(anthropic_in_a_framework):
+    provider, exporter, _, native = anthropic_in_a_framework
+    with trace.use_span(native):
+        provider.get_tracer("http").start_span("POST").end()
+    provider.shutdown()
+    (post,) = exporter.get_finished_spans()
+    assert (post.name, post.parent.span_id) == ("POST", native.get_span_context().span_id)
+
+
+def test_what_a_callback_redacts_inside_a_native_span_stays_redacted():
+    """Moda's copy of such a span is copied once more, to get another parent."""
+    def redact(span: Any) -> None:
+        span._name = "redacted"
+
+    tracer, ours, theirs = two_backends("com.anthropic.sdk.python", before_end=redact)
+    become("alice")
+    with tracer.start_as_current_span("model", attributes=CHAT) as model:
+        call = SimpleNamespace(active=True, native_span=None, span=model)
+        token = attach(set_value(RECORDED_CALL_KEY, call))
+        with tracer.start_as_current_span("anthropic.messages.create"):
+            tracer.start_span("inner", attributes=CHAT).end()
+        detach(token)
+    assert {s.name for s in ours.get_finished_spans()} == {"redacted"}
+    assert theirs.get_finished_spans()[0].name == "redacted"
 
 
 def test_a_native_span_outside_a_model_call_is_sent(exporter):

@@ -11,7 +11,8 @@ from contextvars import copy_context
 from typing import Any, Callable, Generator, Optional, TypeVar
 
 from opentelemetry.context import attach, detach, get_current
-from opentelemetry.instrumentation.threading import ThreadingInstrumentor
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.trace import INVALID_SPAN, get_current_span, set_span_in_context
 
 from traceloop.sdk.conversation import (
     _set_conversation_id,
@@ -124,18 +125,19 @@ def propagate_context(function: Callable[..., T]) -> Callable[..., T]:
 
     @functools.wraps(function)
     def run(*args: Any, **kwargs: Any) -> T:
-        # OpenTelemetry carries the span the work was handed over in to this thread, also when there was none.
-        # Without its instrumentation of threads, the span the function was wrapped in is the best there is.
+        # The OpenTelemetry context this thread has, such as that of the span the work was handed over in.
         current = get_current()
-        is_carried = bool(current) or ThreadingInstrumentor().is_instrumented_by_opentelemetry
 
         def call() -> T:
-            token = attach(current) if is_carried else None
+            otel_context = current or get_current()
+            span = get_current_span(otel_context)
+            if isinstance(span, ReadableSpan) and span.end_time is not None:
+                otel_context = set_span_in_context(INVALID_SPAN, otel_context)  # do not continue a finished span
+            token = attach(otel_context)
             try:
                 return function(*args, **kwargs)
             finally:
-                if token:
-                    detach(token)
+                detach(token)
 
         # A context runs one call at a time, so each call gets a copy.
         return context.copy().run(call)

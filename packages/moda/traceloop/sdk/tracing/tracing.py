@@ -451,8 +451,8 @@ def get_default_span_processor(
     processor.on_end = native_duplicates.skip(export, finish_editing)
     # Spans that wait for a framework's span to end are finished, so these send them too.
     processor.force_flush = native_duplicates.release_before(processor.force_flush, export)
-    processor.shutdown = native_duplicates.release_before(processor.shutdown, export)
-    add_context_ids(processor)
+    processor.shutdown = native_duplicates.release_before(processor.shutdown, export, is_last=True)
+    add_context_ids(processor, settles=True)
     return processor
 
 
