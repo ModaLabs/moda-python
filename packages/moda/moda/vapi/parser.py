@@ -263,7 +263,8 @@ class _Latencies:
         if reply_index >= len(self._entries):
             return False
         entry = self._entries[reply_index]
-        return not as_number(entry.get("endpointingLatency")) or "endpointing" in as_list(entry.get("unmeasured"))
+        # An entry without the field says nothing: GPT-Live measures only the turn.
+        return entry.get("endpointingLatency") == 0 or "endpointing" in as_list(entry.get("unmeasured"))
 
     def find(self, turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
         if turn_index in self._by_turn:
