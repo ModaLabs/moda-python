@@ -18,11 +18,12 @@ import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from itertools import groupby, takewhile
-from typing import Any, Optional
+from itertools import groupby
+from typing import Any, Callable, Optional
 
+import claude_agent_sdk
 from opentelemetry import context as context_api
-from opentelemetry.instrumentation.claude_agent_sdk.utils import should_send_content
+from opentelemetry.instrumentation.claude_agent_sdk.utils import content_is_on, should_send_content
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,10 @@ CHAT_SPAN = "claude_agent.chat"
 TOOL_RESULT_SPAN = "claude_agent.tool_result"
 
 _MS = 1_000_000
+
+# In bytes. Moda refuses a request of more than 5 MB, with every span in it.
+_MAX_CONTENT = 1_000_000
+_MAX_ERROR = 10_000
 
 # What the SDK calls each token count, and the attribute it is sent as.
 _INPUT, _CACHE_READ, _CACHE_WRITE, _OUTPUT = (
@@ -70,24 +75,6 @@ def _current_ids() -> tuple[Optional[str], Optional[str]]:
 
 
 @dataclass(eq=False)
-class _Prompt:
-    content: Any
-    uuid: Optional[str]
-    context: contextvars.Context
-    conversation: Optional[str]
-    user: Optional[str]
-    may_send: bool
-    # Nothing else was under way, so the next reply is an answer to it.
-    alone: bool
-    # The SDK takes a streamed prompt before it sends it, and that can fail.
-    sent: bool = True
-
-    @property
-    def sender(self) -> tuple[Optional[str], Optional[str]]:
-        return self.conversation, self.user
-
-
-@dataclass
 class _Owner:
     """Whose messages these are, and whether their text may be sent."""
 
@@ -95,6 +82,29 @@ class _Owner:
     conversation: Optional[str]
     user: Optional[str]
     may_send: bool
+
+    @property
+    def key(self) -> tuple:
+        return self.conversation, self.user, self.may_send
+
+
+@dataclass(eq=False)
+class _Prompt:
+    content: Any
+    uuid: Optional[str]
+    owner: _Owner
+    # The conversation and user to continue with once it is sent.
+    current: tuple[Optional[str], Optional[str]]
+    sent: bool
+
+
+@dataclass(eq=False)
+class _Place:
+    """Where a span belongs. That can be unknown until the turn ends."""
+
+    lane: Optional[str]
+    owner: Optional[_Owner] = None
+    attributes: dict = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -114,10 +124,8 @@ class _Reply:
     has_results: bool = False
 
     # Set when its first content arrives.
-    lane: Optional[str] = None
+    place: Optional[_Place] = None
     prompts: list = field(default_factory=list)
-    attributes: dict = field(default_factory=dict)
-    owner: Optional[_Owner] = None
     start: int = 0
     end: int = 0
 
@@ -134,18 +142,25 @@ class Recorder:
         self._options = options
 
         self._session: Optional[str] = None
-        self._conversation: Optional[str] = None  # the last one the app set, and for whom
-        self._conversation_user: Optional[str] = None
-        self._owner: Optional[_Owner] = None
+        self._current: tuple[Optional[str], Optional[str]] = (None, None)  # conversation and user
+        self._owner: Optional[_Owner] = None  # of this turn, or the last one
         self._pending: list[_Prompt] = []  # not on a span yet
         self._unanswered: list[_Prompt] = []  # the CLI may still be working on these
+        self._has_tasks = False
         self._recent: deque = deque(maxlen=8)
+
+        # While it is unknown whose turn this is, its spans wait.
+        self._undecided = False
+        self._known_before = False  # it was known for the replies before
+        self._first_undecided: Optional[_Reply] = None
+        self._unplaced: list[_Place] = []
+        self._waiting: list[Callable] = []
 
         # Per lane: None is the main agent, any other is a subagent, by the ID of
         # the tool call that started it.
         self._open: dict[Optional[str], _Reply] = {}
         self._announced: dict[Optional[str], _Reply] = {}
-        self._agents: dict[str, str] = {}
+        self._agents: dict[str, tuple[Optional[str], _Place]] = {}  # name, and the call
         self._last_event: dict[Optional[str], int] = {}
         self._clock = 0
         self._reset_turn()
@@ -160,24 +175,17 @@ class Recorder:
 
     # Called by the wrappers. None of these raises into the app.
 
-    def prompt(self, content: Any, uuid: Any = None, sent: bool = True) -> Optional[_Prompt]:
-        """The app sends a prompt."""
+    def prompt(self, content: Any, uuid: Any = None) -> Optional[_Prompt]:
+        """The app is about to send a prompt. `sent()` or `not_sent()` follows."""
         try:
             conversation, user = _current_ids()
-            if conversation:
-                self._conversation, self._conversation_user = conversation, user
-            elif not (user and self._conversation_user and user != self._conversation_user):
-                conversation = self._conversation
-            prompt = _Prompt(
-                content,
-                uuid if isinstance(uuid, str) and uuid else None,
-                contextvars.copy_context(),
-                conversation,
-                user,
-                self._may_send(),
-                alone=not self._unanswered and not self._answered,
-                sent=sent,
-            )
+            current = conversation, user
+            if not conversation:
+                previous, previous_user = current = self._current
+                if previous_user in (None, user):
+                    conversation = previous
+            owner = _Owner(contextvars.copy_context(), conversation, user, self._may_send())
+            prompt = _Prompt(content, uuid if isinstance(uuid, str) and uuid else None, owner, current, sent=False)
             self._last_event[None] = self._tick()
             self._pending.append(prompt)
             self._unanswered.append(prompt)
@@ -185,6 +193,11 @@ class Recorder:
         except Exception as e:
             logger.debug(f"Failed to record a prompt: {e}")
             return None
+
+    def sent(self, prompt: Optional[_Prompt]) -> None:
+        if prompt is not None:
+            prompt.sent = True
+            self._current = prompt.current
 
     def not_sent(self, prompt: Optional[_Prompt]) -> None:
         self._pending = [p for p in self._pending if p is not prompt]
@@ -206,6 +219,8 @@ class Recorder:
                 self._on_stream_event(message)
             elif _is(message, "ResultMessage"):
                 self._on_result(message)
+            elif _is(message, "SystemMessage") and str(getattr(message, "subtype", "")).startswith("task_"):
+                self._has_tasks = True
         except Exception as e:
             logger.debug(f"Failed to record a Claude Agent SDK message: {e}")
 
@@ -213,6 +228,7 @@ class Recorder:
         """Nothing more will come: record what is left, unanswered prompts included."""
         try:
             failure = (type(error).__name__, str(error)) if error else None
+            self._decide()
             had_reply = self._finish(failure)
             pending, self._pending = [prompt for prompt in self._pending if prompt.sent], []
             self._record_prompts(pending, None if had_reply else failure, with_usage=True)
@@ -237,9 +253,9 @@ class Recorder:
             if block["type"] != "tool_use":
                 continue
             self._tool_calls += lane is None
-            agent = block["input"].get("subagent_type") if isinstance(block["input"], dict) else None
-            if agent and block["name"] in ("Agent", "Task"):
-                self._agents[block["id"]] = str(agent)
+            if block["name"] in ("Agent", "Task"):
+                name = block["input"].get("subagent_type") if isinstance(block["input"], dict) else None
+                self._agents[block["id"]] = name and str(name), reply.place
 
     def _reply_for(self, lane: Optional[str], message_id: Optional[str], usage: Any) -> _Reply:
         """The reply this content belongs to: the open one, or a new one."""
@@ -276,21 +292,20 @@ class Recorder:
         if lane in self._open:
             self._open[lane].has_results = True
         now = self._last_event[lane] = self._tick()
-        owner = self._current_owner()
-        attributes = self._attributes(lane, owner)
-        if not owner.may_send:
-            return
+        place = self._place(lane)
 
         def write():
-            span = self._tracer.start_span(TOOL_RESULT_SPAN, start_time=now, attributes=attributes)
+            if not place.owner.may_send:
+                return
+            span = self._tracer.start_span(TOOL_RESULT_SPAN, start_time=now, attributes=place.attributes)
             _stamp_decisions(span)
             if lane is not None:
-                _set(span, "gen_ai.agent.name", self._agents.get(lane, "subagent"))
+                _set(span, "gen_ai.agent.name", self._agent_name(lane))
             _set(span, "llm.prompts.0.role", "tool")
-            _set(span, "llm.prompts.0.content", _json(results))
+            _set(span, "llm.prompts.0.content", _content(results))
             span.end(end_time=now)
 
-        owner.context.copy().run(write)
+        self._run(place, write)
 
     def _on_stream_event(self, message: Any) -> None:
         """Partial messages, which the app gets with `include_partial_messages=True`."""
@@ -350,11 +365,12 @@ class Recorder:
             reply.end = self._tick()
         if None in self._open and not self._open[None].stop_reason:
             self._open[None].stop_reason = getattr(message, "stop_reason", None)
+        self._listed |= _prompt_uuids(message)
+        self._decide(message)
         self._finish(failure, extra)
 
-        listed = self._listed | _prompt_uuids(message)
-        taken = [prompt for prompt in self._unanswered if prompt.uuid in listed]
-        if not taken:
+        taken = self._listed_prompts()
+        if not taken and not _is_injected(message):
             # At least the oldest is answered. Whether the others were taken into
             # this turn or start the next one depends on the CLI's version.
             taken = [prompt for prompt in self._unanswered if prompt not in self._pending][:1]
@@ -367,12 +383,10 @@ class Recorder:
 
     def _begin(self, lane: Optional[str], reply: _Reply) -> None:
         self._close(lane)
-        reply.lane = lane
         if lane is None:
-            reply.prompts = self._take_prompts()
+            self._ask(reply)
             self._answered = True
-        reply.owner = self._current_owner()
-        reply.attributes = self._attributes(lane, reply.owner)
+        reply.place = self._place(lane)
         # The model was called after the last thing that happened in this lane, or,
         # for a subagent that has done nothing yet, in the main one.
         since = self._last_event.get(lane) or self._last_event.get(None)
@@ -386,53 +400,93 @@ class Recorder:
         # still coming. The call has to end before its result.
         if not reply.has_results:
             reply.end = self._clock = max(time.time_ns(), self._clock)
-            self._last_event[reply.lane] = reply.end
+            self._last_event[reply.place.lane] = reply.end
 
-    def _take_prompts(self) -> list[_Prompt]:
-        """The prompts that a new reply answers and that are not on a span yet.
+    def _listed_prompts(self) -> list[_Prompt]:
+        return [prompt for prompt in self._unanswered if prompt.uuid in self._listed]
 
-        Also settles whose reply it is. Requests of several users can share a client,
-        and a reply must not end up with the wrong one.
+    def _ask(self, reply: _Reply) -> None:
+        """Which prompts a new reply answers, and so whose it is.
+
+        Requests of several users can share a client, and the CLI does not always say
+        what it answers, or only at the end of the turn. Prompts that were sent while
+        it was busy are answered together or one by one, depending on its version.
         """
-        listed = [prompt for prompt in self._unanswered if prompt.uuid in self._listed]
-        if listed and not self._answered:
-            asked = listed + [prompt for prompt in self._unanswered if not prompt.uuid]
-        elif not self._answered and self._unanswered and self._unanswered[0].alone:
-            first = self._unanswered[0]
-            asked = list(takewhile(lambda prompt: prompt.sender == first.sender, self._unanswered))
-        else:
-            # Later in a turn the CLI takes in prompts that were sent meanwhile, and
-            # says so only at the end, if at all.
-            asked = self._unanswered
+        if self._undecided:
+            return
+        listed = self._listed_prompts() if not self._answered else []
+        asked = listed + [prompt for prompt in self._unanswered if not listed or not prompt.uuid]
         if not asked:
-            return []
+            return  # the CLI goes on by itself, as when a background task ends
+        keys = {prompt.owner.key for prompt in asked}
+        # A turn can still be the CLI's own when a prompt is waiting. Newer SDKs say so
+        # in its result. With older ones it can be after a background task.
+        if self._owner and (self._answered or (not listed and (_RESULT_HAS_ORIGIN or self._has_tasks))):
+            keys.add(self._owner.key)
+        if len(keys) > 1:
+            self._undecided = True
+            self._first_undecided = reply
+            self._known_before = self._answered
+            return
+        self._owner = asked[-1].owner
+        reply.prompts = self._take(asked)
 
-        prompts = [prompt for prompt in self._pending if prompt in asked]
-        self._pending = [prompt for prompt in self._pending if prompt not in asked]
-        may_send = all(prompt.may_send for prompt in asked)
-        if len({prompt.sender for prompt in asked}) > 1:
+    def _decide(self, result: Any = None) -> None:
+        """Settle whose turn it was, now that it has ended or nothing more will come."""
+        if not self._undecided:
+            return
+        injected = _is_injected(result)
+        listed = self._listed_prompts()
+        if listed or injected:
+            asked = listed + [prompt for prompt in self._unanswered if not prompt.uuid]
+        else:
+            asked = self._unanswered
+        owners = [prompt.owner for prompt in asked]
+        can_be_injected = self._has_tasks and not listed and (result is None or not _RESULT_HAS_ORIGIN)
+        if self._owner and (self._known_before or injected or can_be_injected or not owners):
+            owners.insert(0, self._owner)
+
+        if len({owner.key for owner in owners}) == 1:
+            self._owner = owners[-1]
+            prompts = self._take(asked)
+        else:
             # It can answer any of them, so it gets only the IDs that they share, and
             # the context of no request. Without a conversation it goes in that of
             # the agent session.
-            conversations, users = map(set, zip(*(prompt.sender for prompt in asked)))
-            conversation = conversations.pop() if len(conversations) == 1 else None
-            user = users.pop() if len(users) == 1 else None
-            self._owner = _Owner(contextvars.Context(), conversation, user, may_send)
-            self._record_prompts(prompts)
-            return []
-        last = asked[-1]
-        self._owner = _Owner(last.context, last.conversation, last.user, may_send)
-        return prompts
+            conversations = {owner.conversation for owner in owners}
+            users = {owner.user for owner in owners}
+            self._owner = _Owner(
+                contextvars.Context(),
+                conversations.pop() if len(conversations) == 1 else None,
+                users.pop() if len(users) == 1 else None,
+                all(owner.may_send for owner in owners),
+            )
+            prompts = []
+            if not injected:
+                self._record_prompts(self._take(asked))
+
+        self._first_undecided.prompts = prompts
+        self._first_undecided = None
+        self._undecided = False
+        for place in self._unplaced:
+            self._settle(place, self._owner)
+        waiting, self._unplaced, self._waiting = self._waiting, [], []
+        for write in waiting:
+            write()
+
+    def _take(self, asked: list[_Prompt]) -> list[_Prompt]:
+        """Those of them that are not on a span yet."""
+        taken = [prompt for prompt in self._pending if prompt in asked]
+        self._pending = [prompt for prompt in self._pending if prompt not in asked]
+        return taken
 
     def _record_prompts(self, prompts: list[_Prompt], failure=None, with_usage: bool = False) -> None:
-        """Prompts that are on no reply, each sender's on a span of their own."""
-        for _, group in groupby(prompts, key=lambda prompt: prompt.sender):
+        """Prompts that are on no reply, each owner's on a span of their own."""
+        for _, group in groupby(prompts, key=lambda prompt: prompt.owner.key):
             own = list(group)
-            reply = _Reply(prompts=own, end=self._tick())
+            reply = _Reply(prompts=own, end=self._tick(), place=_Place(None))
             reply.start = reply.end - _MS
-            may_send = all(prompt.may_send for prompt in own)
-            reply.owner = _Owner(own[-1].context, own[-1].conversation, own[-1].user, may_send)
-            reply.attributes = self._attributes(None, reply.owner)
+            self._settle(reply.place, own[-1].owner)
             self._write(reply, failure, {}, last=True, with_usage=with_usage)
 
     def _finish(self, failure: Optional[tuple[str, str]] = None, extra: Optional[dict] = None) -> bool:
@@ -452,22 +506,30 @@ class Recorder:
             self._count(reply)
         if reply.text:
             reply.blocks.append({"type": "text", "text": reply.text})
-        # Moda would show a span without any message as a tool call.
-        if reply.blocks or reply.prompts or failure:
-            self._write(reply, failure or (reply.error and (str(reply.error), "")), extra or {}, last)
+        self._write(reply, failure or (reply.error and (str(reply.error), "")), extra or {}, last)
 
     def _write(self, reply: _Reply, failure, extra: dict, last: bool, with_usage: bool = True) -> None:
-        model = reply.model or _option_model(self._options)
-        attributes = {
-            "gen_ai.system": "Anthropic",
-            "llm.request.type": "chat",
-            # A subagent, a fallback or `set_model()` can use another model than the options.
-            "gen_ai.request.model": model,
-            "gen_ai.response.model": reply.model,
-            **reply.attributes,
-        }
+        # Counted now, in the order of the replies, even if the span has to wait.
+        usage = {}
+        # Moda would show a span without any message as a tool call.
+        if reply.place.lane is None and with_usage and (reply.blocks or reply.prompts or failure):
+            usage = self._take_usage(last or reply.usage_is_final)
 
         def write():
+            place = reply.place
+            if not (reply.blocks or reply.prompts or failure):
+                return
+            send_content = place.owner.may_send
+            attributes = {
+                "gen_ai.system": "Anthropic",
+                # A subagent, a fallback or `set_model()` can use another model than the options.
+                "gen_ai.request.model": reply.model or _option_model(self._options),
+                "gen_ai.response.model": reply.model,
+                **place.attributes,
+            }
+            if send_content:
+                # Moda adds the variables of `set_prompt()` to a span that starts with this.
+                attributes["llm.request.type"] = "chat"
             span = self._tracer.start_span(
                 CHAT_SPAN,
                 kind=SpanKind.CLIENT,
@@ -475,20 +537,17 @@ class Recorder:
                 attributes={name: value for name, value in attributes.items() if value},
             )
             try:
-                send_content = reply.owner.may_send
+                span.set_attribute("llm.request.type", "chat")
                 _stamp_decisions(span, prompt_version=True)
                 _set(span, "gen_ai.response.id", reply.id)
                 if reply.stop_reason:
                     span.set_attribute("gen_ai.response.finish_reasons", [str(reply.stop_reason)])
-                if reply.lane is not None:
-                    # The name comes from the call that started the subagent.
-                    agent = self._agents.get(reply.lane) if send_content else None
-                    _set(span, "gen_ai.agent.name", agent or "subagent")
-                elif with_usage:
-                    self._write_usage(span, last or reply.usage_is_final)
+                if place.lane is not None:
+                    _set(span, "gen_ai.agent.name", self._agent_name(place.lane) if send_content else "subagent")
+                _write_usage(span, usage)
                 for name, value in extra.items():
                     _set(span, name, value)
-                for i, prompt in enumerate(prompt for prompt in reply.prompts if prompt.may_send):
+                for i, prompt in enumerate(prompt for prompt in reply.prompts if prompt.owner.may_send):
                     _set(span, f"llm.prompts.{i}.role", "user")
                     _set(span, f"llm.prompts.{i}.content", _content(prompt.content))
                 if send_content and reply.blocks:
@@ -496,14 +555,14 @@ class Recorder:
                     _set(span, "llm.completions.0.content", _content(reply.blocks))
                 if failure:
                     # An error message can repeat the prompt or the CLI's output.
-                    span.set_status(Status(StatusCode.ERROR, _clean(failure[1]) if send_content else None))
+                    span.set_status(Status(StatusCode.ERROR, _cut(failure[1], _MAX_ERROR) if send_content else None))
                     _set(span, "error.type", failure[0])
                 else:
                     span.set_status(Status(StatusCode.OK))
             finally:
                 span.end(end_time=max(reply.end, reply.start))
 
-        reply.owner.context.copy().run(write)
+        self._run(reply.place, write)
 
     # Tokens
 
@@ -521,53 +580,68 @@ class Recorder:
         if reply is not None:
             self._count(reply)
 
-    def _write_usage(self, span, output_is_known: bool) -> None:
+    def _take_usage(self, output_is_known: bool) -> dict:
+        """What was used and is on no span yet."""
         # Until a message is complete its output count is a placeholder.
         now = {name: self._owed[name] for name in _COUNTS if name != _OUTPUT or output_is_known}
         for name, count in now.items():
             self._owed[name] -= count
             self._sent[name] += count
-        if not any(now.values()):
-            return
-        # Moda's input count includes the cached tokens, which are also sent apart.
-        total_input = now[_INPUT] + now[_CACHE_READ] + now[_CACHE_WRITE]
-        span.set_attribute("gen_ai.usage.input_tokens", total_input)
-        span.set_attribute("gen_ai.usage.cache_read.input_tokens", now[_CACHE_READ])
-        span.set_attribute("gen_ai.usage.cache_creation.input_tokens", now[_CACHE_WRITE])
-        if _OUTPUT in now:
-            span.set_attribute("gen_ai.usage.output_tokens", now[_OUTPUT])
-        span.set_attribute("llm.usage.total_tokens", total_input + now.get(_OUTPUT, 0))
+        return now
 
     # Who and when
 
-    def _current_owner(self) -> _Owner:
-        """The sender of the prompts that are being answered.
+    def _place(self, lane: Optional[str]) -> _Place:
+        """Where a span that starts now belongs."""
+        place = _Place(lane)
+        # A subagent can go on after its turn, and still belongs to who started it.
+        owner = self._agents[lane][1].owner if lane in self._agents else None
+        if owner is None and self._undecided:
+            self._unplaced.append(place)
+        else:
+            # The reader's own context is used only if no prompt was seen, because the
+            # client was connected before Moda started.
+            reader = _Owner(contextvars.copy_context(), *_current_ids(), self._may_send())
+            self._settle(place, owner or self._owner or reader)
+        return place
 
-        Their context has the app's span and experiment decisions, also when another
-        task reads the reply. The reader's own is used only if no prompt was seen,
-        because the client was connected before Moda started.
-        """
-        return self._owner or _Owner(contextvars.copy_context(), *_current_ids(), self._may_send())
-
-    def _attributes(self, lane: Optional[str], owner: _Owner) -> dict:
-        """What says where a span belongs."""
+    def _settle(self, place: _Place, owner: _Owner) -> None:
         conversation = owner.conversation or self._session
         attributes = {
             "moda.conversation_id": conversation,
             "moda.user_id": owner.user,
             "moda.message_order": _next_order(conversation or f"recorder-{id(self)}"),
             "claude_agent.session_id": self._session,
-            "claude_agent.parent_tool_use_id": lane,
+            "claude_agent.parent_tool_use_id": place.lane,
         }
-        return {name: value for name, value in attributes.items() if value}
+        place.owner = owner
+        place.attributes = {name: value for name, value in attributes.items() if value}
+
+    def _run(self, place: _Place, write: Callable) -> None:
+        """Write a span in the context of its owner, which has the app's span and
+        experiment decisions, once that is known."""
+
+        def run():
+            place.owner.context.copy().run(write)
+
+        if place.owner is None:
+            self._waiting.append(run)
+        else:
+            run()
+
+    def _agent_name(self, lane: str) -> str:
+        return self._agents.get(lane, (None,))[0] or "subagent"
 
     def _may_send(self) -> bool:
         """Whether text may be sent for the current request."""
 
+        if content_is_on():
+            return True
+
         def check():
-            if not should_send_content() and context_api.get_value("association_properties"):
-                # Moda applies its content allowlist when a span starts. This one is
-                # never ended, so it is never sent.
+            if context_api.get_value("association_properties"):
+                # Moda applies its content allowlist when a span starts, also over what
+                # an earlier one left. This one is never ended, so it is never sent.
                 self._tracer.start_span(CHAT_SPAN)
             return should_send_content()
 
@@ -597,6 +671,16 @@ def _prompt_uuids(message: Any) -> set[str]:
     return {uuid for uuid in uuids if isinstance(uuid, str)}
 
 
+# Whether a result says that the CLI started the turn by itself.
+_RESULT_HAS_ORIGIN = "origin" in getattr(getattr(claude_agent_sdk, "ResultMessage", None), "__dataclass_fields__", ())
+
+
+def _is_injected(result: Any) -> bool:
+    """Whether the CLI started this turn by itself, as when a background task ends."""
+    origin = getattr(result, "origin", None)
+    return isinstance(origin, dict) and origin.get("kind") not in (None, "human")
+
+
 def _model(message: Any) -> Optional[str]:
     model = getattr(message, "model", None)
     # The CLI writes its own messages, such as an API error, as "<synthetic>".
@@ -612,6 +696,19 @@ def _counts(usage: Any) -> dict:
     if not isinstance(usage, dict):
         return {}
     return {name: usage[name] for name in _COUNTS if isinstance(usage.get(name), int)}
+
+
+def _write_usage(span, usage: dict) -> None:
+    if not any(usage.values()):
+        return
+    # Moda's input count includes the cached tokens, which are also sent apart.
+    total_input = usage[_INPUT] + usage[_CACHE_READ] + usage[_CACHE_WRITE]
+    span.set_attribute("gen_ai.usage.input_tokens", total_input)
+    span.set_attribute("gen_ai.usage.cache_read.input_tokens", usage[_CACHE_READ])
+    span.set_attribute("gen_ai.usage.cache_creation.input_tokens", usage[_CACHE_WRITE])
+    if _OUTPUT in usage:
+        span.set_attribute("gen_ai.usage.output_tokens", usage[_OUTPUT])
+    span.set_attribute("llm.usage.total_tokens", total_input + usage.get(_OUTPUT, 0))
 
 
 _BLOCK_TYPES = {
@@ -656,9 +753,47 @@ def _content(content: Any) -> str:
     if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
         if content[0].get("type") == "text" and isinstance(content[0].get("text"), str):
             content = content[0]["text"]
-    if isinstance(content, str) and content.lstrip().startswith("["):
+    if isinstance(content, str):
+        content = _cut(content, _MAX_CONTENT)
+        if not content.lstrip().startswith("["):
+            return content
         content = [{"type": "text", "text": content}]  # or it could be read as a list of blocks
-    return content if isinstance(content, str) else _json(content)
+    encoded = _json(content)
+    # Cut the texts inside, so that what is left is still valid.
+    for limit in (_MAX_CONTENT // 4, _MAX_CONTENT // 40, _MAX_CONTENT // 400):
+        if _size(encoded) <= _MAX_CONTENT:
+            return encoded
+        encoded = _json(_shorten(content, limit))
+    if _size(encoded) > _MAX_CONTENT:
+        encoded = _json([{"type": "text", "text": _cut(encoded, _MAX_CONTENT // 4)}])
+    return encoded
+
+
+def _shorten(value: Any, limit: int) -> Any:
+    if isinstance(value, str):
+        return _cut(value, limit)
+    if isinstance(value, list):
+        return [_shorten(item, limit) for item in value]
+    if isinstance(value, dict):
+        source = value.get("source")
+        data = source.get("data") if isinstance(source, dict) else None
+        if isinstance(data, str) and _size(data) > limit:  # part of a file is of no use
+            kind = source.get("media_type") or value.get("type")
+            return {"type": "text", "text": f"[{kind} left out: {_size(data):,} bytes]"}
+        return {name: _shorten(item, limit) for name, item in value.items()}
+    return value
+
+
+def _cut(text: str, limit: int) -> str:
+    size = _size(text)
+    if size <= limit:
+        return text
+    kept = text.encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
+    return f"{kept}… [{size - limit:,} more bytes left out]"
+
+
+def _size(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8", "replace"))
 
 
 def _json(value: Any) -> str:

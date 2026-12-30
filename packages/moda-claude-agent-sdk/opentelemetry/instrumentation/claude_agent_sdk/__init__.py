@@ -72,18 +72,21 @@ def _recorder(tracer, client) -> Recorder:
     if recorder is None:
         recorder = client._moda_recorder = Recorder(tracer, getattr(client, "options", None))
         # For an app that stops reading and never disconnects.
-        weakref.finalize(client, recorder.close)
+        client._moda_close = weakref.finalize(client, recorder.close)
     return recorder
+
+
+def _close_recorder(client) -> None:
+    if getattr(client, "_moda_recorder", None) is not None:
+        client._moda_recorder = None
+        client._moda_close()  # which also makes it forget the recorder
 
 
 def _wrap_connect(tracer):
     async def wrapper(wrapped, instance, args, kwargs):
         if not is_instrumentation_enabled():
             return await wrapped(*args, **kwargs)
-        previous = getattr(instance, "_moda_recorder", None)
-        if previous is not None:
-            previous.close()
-            instance._moda_recorder = None
+        _close_recorder(instance)
         return await _send(_recorder(tracer, instance), wrapped, args, kwargs)
 
     return wrapper
@@ -101,7 +104,9 @@ def _wrap_client_query(tracer):
 async def _send(recorder, wrapped, args, kwargs):
     prompt, stream, args, kwargs = _record_prompt(recorder, args, kwargs)
     try:
-        return await wrapped(*args, **kwargs)
+        result = await wrapped(*args, **kwargs)
+        recorder.sent(prompt)
+        return result
     except BaseException:
         recorder.not_sent(prompt)
         if stream is not None:
@@ -134,9 +139,7 @@ def _wrap_receive(tracer, until_the_end):
 
 
 async def _wrap_disconnect(wrapped, instance, args, kwargs):
-    recorder = getattr(instance, "_moda_recorder", None)
-    if recorder is not None:
-        recorder.close()
+    _close_recorder(instance)
     return await wrapped(*args, **kwargs)
 
 
@@ -145,7 +148,8 @@ def _wrap_query(tracer):
         recorder = None
         if is_instrumentation_enabled():
             recorder = Recorder(tracer, kwargs.get("options") or (args[1] if len(args) > 1 else None))
-            _, _, args, kwargs = _record_prompt(recorder, args, kwargs)
+            prompt, _, args, kwargs = _record_prompt(recorder, args, kwargs)
+            recorder.sent(prompt)  # recorded also if the CLI does not start, with the error
         stream = wrapped(*args, **kwargs)
         try:
             async for message in stream:
@@ -183,14 +187,13 @@ async def _record_prompt_stream(recorder, prompts):
     async for prompt in prompts:
         recorded = None
         if isinstance(prompt, dict) and prompt.get("type") == "user" and isinstance(prompt.get("message"), dict):
-            recorded = recorder.prompt(prompt["message"].get("content"), prompt.get("uuid"), sent=False)
+            recorded = recorder.prompt(prompt["message"].get("content"), prompt.get("uuid"))
         try:
             yield prompt
         except GeneratorExit:
             recorder.not_sent(recorded)
             raise
-        if recorded:
-            recorded.sent = True  # the SDK asks for the next one after that
+        recorder.sent(recorded)  # the SDK asks for the next one after that
 
 
 async def _close_stream(stream) -> None:
