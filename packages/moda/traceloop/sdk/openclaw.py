@@ -10,6 +10,7 @@ from opentelemetry.trace import Status, StatusCode, Span, Tracer
 
 from traceloop.sdk.conversation import get_conversation_id, get_user_id
 from traceloop.sdk.tracing.context_manager import get_tracer
+from traceloop.sdk.utils import record_exception
 
 OpenClawAttrValue = Union[str, int, float, bool]
 DEFAULT_MODA_ENDPOINT = "https://moda-ingest.modas.workers.dev/v1/traces"
@@ -185,7 +186,7 @@ def trace_openclaw_operation(
             yield span
             span.set_status(Status(StatusCode.OK))
         except Exception as exc:
-            span.record_exception(exc)
+            record_exception(span, exc)
             span.set_status(Status(StatusCode.ERROR, str(exc)))
             raise
         finally:

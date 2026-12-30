@@ -9,7 +9,10 @@ from uuid import uuid4
 import anthropic
 import openai
 import pytest
+from moda.experiments._options import _running
+from opentelemetry import trace
 from traceloop.sdk.decorators import task
+from traceloop.sdk.openclaw import trace_openclaw_operation
 
 SECRET = "FAKE-CREDENTIAL"
 HELLO = [{"role": "user", "content": "Hi"}]
@@ -115,18 +118,22 @@ async def test_no_credential_is_exported(host, exporter, name, how, is_async):
 
 
 @pytest.mark.parametrize("related", ["cause", "member"])
-def test_decorated_function_records_only_its_own_error(exporter, related):
+@pytest.mark.parametrize("wrapper", [
+    task(name="failing"),
+    trace_openclaw_operation("failing"),
+    lambda run: _running(trace.get_tracer("test").start_span("option"))(run),
+], ids=["task", "openclaw", "option"])
+def test_moda_span_records_only_its_own_error(exporter, wrapper, related):
     if related == "member" and sys.version_info < (3, 11):
         pytest.skip("no exception groups")
 
-    @task(name="failing")
     def failing():
         if related == "member":
             raise ExceptionGroup("Failed", [ValueError(SECRET)])  # noqa: F821
         raise RuntimeError("Failed") from ValueError(SECRET)
 
     with pytest.raises(Exception, match="Failed"):
-        failing()
+        wrapper(failing)()
     (span,) = exporter.get_finished_spans()
     assert SECRET not in span.to_json()
     assert "Failed" in span.events[0].attributes["exception.stacktrace"].splitlines()[-1]

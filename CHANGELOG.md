@@ -5,9 +5,10 @@
 - **Moda no longer records request headers on OpenAI spans.** The `llm.headers`
   attribute is gone.
 - The base URL on OpenAI spans and metrics no longer includes a login or a query.
-- The stack trace of a failed OpenAI or Anthropic call, or of a function decorated
-  with `@task`, `@workflow` or similar, no longer includes the errors that caused
-  it or that it groups. The error itself is recorded as before.
+- The stack trace on a Moda span no longer includes the errors that caused the
+  recorded one or that it groups. This covers OpenAI and Anthropic calls,
+  functions decorated with `@task`, `@workflow` or similar, experiment options and
+  OpenClaw operations. The error itself is recorded as before.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.
