@@ -97,8 +97,8 @@ def test_a_reply_to_a_tool_result_can_have_a_latency_of_its_own(marks):
 
     assert timings(first, after_tool, last) == [None, first, after_tool, last]
     assert timings(first, last) == [None, first, None, last]
-    only_total = {"turnLatency": 30}
-    assert timings(first, only_total) == [None, first, None, only_total]
+    for unmarked in ({"turnLatency": 30}, {"turnLatency": 30, "endpointingLatency": False}):
+        assert timings(first, unmarked) == [None, first, None, unmarked]
 
 
 @pytest.mark.parametrize("cost", [2**63, -(2**63) - 1])
