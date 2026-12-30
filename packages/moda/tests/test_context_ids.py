@@ -396,6 +396,20 @@ def test_propagate_context_does_not_bring_back_a_finished_span(exporter):
     assert (call.parent, ids(call)) == (None, ("conv-alice", "alice"))
 
 
+def test_work_that_waited_in_a_pool_stays_in_the_trace_it_was_submitted_in(exporter):
+    """Also when the request has ended before the work starts."""
+    become("alice")
+    ended = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with trace.get_tracer("app").start_as_current_span("request") as request:
+            pool.submit(ended.wait, 5)
+            work = pool.submit(moda.propagate_context(record))
+        ended.set()
+        work.result()
+    call = exporter.get_finished_spans()[-1]
+    assert (call.name, call.parent.span_id) == ("call", request.get_span_context().span_id)
+
+
 def test_propagate_context_in_a_thread_that_already_ran(exporter):
     """Such as the consumer of a queue. OpenTelemetry carried nothing about this request to it."""
     become("alice")
