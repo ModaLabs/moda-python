@@ -13,6 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import openai
 import pytest
 from openai import AsyncOpenAI, OpenAI
+from opentelemetry import context as context_api
+from opentelemetry.instrumentation.openai.shared.config import Config
 from opentelemetry.instrumentation.openai.utils import TRACELOOP_TRACE_CONTENT
 from opentelemetry.instrumentation.openai.v1 import responses_wrappers
 from opentelemetry.trace import StatusCode
@@ -223,6 +225,46 @@ async def test_failure_message_is_left_out_with_content_tracing_off(api, only_sp
     assert "it broke" not in str(dict(only_span().attributes))
 
 
+async def test_exception_message_is_left_out_with_content_tracing_off(api, only_span, monkeypatch):
+    monkeypatch.setenv(TRACELOOP_TRACE_CONTENT, "false")
+    with pytest.raises(openai.BadRequestError, match="it broke"):
+        await api.create((400, {"error": {"message": "it broke"}}))
+    span = only_span()
+    assert span.status.description == span.attributes["error.type"] == "BadRequestError"
+    assert span.events == ()
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_content_policy_is_the_one_of_the_request(api, only_span, monkeypatch, allowed):
+    monkeypatch.setenv(TRACELOOP_TRACE_CONTENT, "false")
+
+    async def with_override(value, call):
+        token = context_api.attach(context_api.set_value("override_enable_content_tracing", value))
+        try:
+            return await call
+        finally:
+            context_api.detach(token)
+
+    await with_override(allowed, api.create(QUEUED, **BACKGROUND))
+    await with_override(not allowed, api.retrieve(FAILED))
+    assert only_span().attributes.get("gen_ai.prompt.0.content") == ("Hello" if allowed else None)
+    assert only_span().status.description == ("it broke" if allowed else "server_error")
+
+
+async def test_same_response_id_at_two_providers(api, server, span_exporter):
+    other = Api(server, api.is_async)
+    other.client = other.client.with_options(base_url=f"{api.client.base_url}other/")
+    await api.create(QUEUED, input="First", **BACKGROUND)
+    await other.create(QUEUED, input="Second", **BACKGROUND)
+    await other.retrieve(reply("completed", "Answer 2"))
+    await api.retrieve(reply("completed", "Answer 1"))
+    seen = [
+        (s.attributes["gen_ai.prompt.0.content"], s.attributes["gen_ai.completion.0.content"])
+        for s in span_exporter.get_finished_spans()
+    ]
+    assert seen == [("Second", "Answer 2"), ("First", "Answer 1")]
+
+
 async def test_cancel_is_recorded_once(api, only_span):
     await api.create(QUEUED, **BACKGROUND)
     assert (await api.cancel(IN_PROGRESS)).status == "in_progress"  # accepted, not cancelled yet
@@ -254,6 +296,59 @@ async def test_background_stream_can_be_left_and_collected_later(api, only_span)
     await api.retrieve(COMPLETED)
     assert only_span().attributes["gen_ai.prompt.0.content"] == "Hello"
     assert only_span().attributes["gen_ai.completion.0.content"] == "Hi there"
+
+
+async def first_events(api, stream, count):
+    if api.is_async:
+        return [await stream.__anext__() for _ in range(count)]
+    return [next(stream) for _ in range(count)]
+
+
+async def test_background_response_collected_while_its_stream_is_open(api, only_span):
+    stream = await api.create(streamed(COMPLETED, "Hi", background=True), stream=True, **BACKGROUND)
+    await first_events(api, stream, 1)
+    await api.retrieve(COMPLETED)
+    assert only_span().attributes["gen_ai.completion.0.content"] == "Hi there"
+    await api.read(stream)  # sees it end too, too late
+    only_span()
+
+
+async def test_broken_background_stream_that_is_never_collected(api, only_span, monkeypatch):
+    start = streamed(COMPLETED, "Hi", background=True)[:2]
+    broken = Events(start + [{"type": "response.broken", "error": {"message": "cut"}}])
+    stream = await api.create(broken, stream=True, **BACKGROUND)
+    with pytest.raises(openai.APIError, match="cut"):
+        await api.read(stream)
+    monkeypatch.setattr(responses_wrappers, "MAX_PENDING_RESPONSES", 1)
+    await api.create(reply("queued", response_id="resp_2"), **BACKGROUND)
+    responses_wrappers.responses.clear()
+    assert only_span().status.status_code is StatusCode.ERROR
+    assert only_span().status.description == "cut"
+    assert only_span().attributes["gen_ai.completion.0.content"] == "Hi"
+
+
+async def test_stream_is_recorded_at_its_last_event(api, only_span):
+    stream = await api.create(streamed(COMPLETED, "Hi there"), stream=True)
+    await first_events(api, stream, 3)
+    assert only_span().attributes["gen_ai.completion.0.content"] == "Hi there"
+    await api.read(stream)
+    only_span()
+
+
+async def test_stream_that_stops_without_an_ending(api, only_span):
+    await api.read(await api.create(Events(streamed(COMPLETED, "Hi")[:2]), stream=True))
+    assert only_span().attributes["gen_ai.completion.0.content"] == "Hi"
+    assert only_span().attributes["llm.response.finish_reason"] == "in_progress"
+    assert only_span().attributes["error.type"] == "stream_interrupted"
+    assert only_span().status.status_code is StatusCode.ERROR
+
+
+async def test_stream_that_the_app_closes_early(api, only_span):
+    stream = await api.create(streamed(COMPLETED, "Hi"), stream=True)
+    await first_events(api, stream, 2)
+    await api.result(stream.close())
+    assert only_span().attributes["gen_ai.completion.0.content"] == "Hi"
+    assert "llm.response.finish_reason" not in only_span().attributes
 
 
 async def test_background_response_collected_by_stream(api, only_span):
@@ -293,7 +388,7 @@ async def test_uncollected_background_responses_are_bounded(api, span_exporter, 
     monkeypatch.setattr(responses_wrappers, "MAX_PENDING_RESPONSES", 2)
     for i in range(5):
         await api.create(reply("queued", response_id=f"resp_{i}"), input=f"Question {i}", **BACKGROUND)
-    assert list(responses_wrappers.responses) == ["resp_3", "resp_4"]
+    assert [response_id for _, response_id in responses_wrappers.responses] == ["resp_3", "resp_4"]
 
     spans = span_exporter.get_finished_spans()
     assert [s.attributes["gen_ai.prompt.0.content"] for s in spans] == ["Question 0", "Question 1", "Question 2"]
@@ -322,12 +417,16 @@ async def test_previous_response_id_chain(api, span_exporter):
 
 async def test_tool_calls_and_results_in_the_input(api, only_span):
     image = {"type": "input_image", "image_url": "https://example.com/a.png"}
+    file = {"type": "input_file", "file_url": "https://example.com/a.pdf"}
     items = [
         {"role": "user", "content": "Weather?"},
         FUNCTION_CALL,
         {"type": "function_call_output", "call_id": "call_1", "output": "18C"},
         {"type": "function_call_output", "call_id": "call_2", "output": ""},
-        {"type": "function_call_output", "call_id": "call_3", "output": [{"type": "input_text", "text": "map"}, image]},
+        {
+            "type": "function_call_output", "call_id": "call_3",
+            "output": [{"type": "input_text", "text": "map"}, image, file],
+        },
     ]
     sent = copy.deepcopy(items)
     await api.create(COMPLETED, input=sent)
@@ -349,6 +448,7 @@ async def test_tool_calls_and_results_in_the_input(api, only_span):
     assert block["tool_use_id"] == "call_3"
     assert block["content"][0] == {"type": "text", "text": "map"}
     assert block["content"][1]["image_url"] == image["image_url"]
+    assert block["content"][2]["file_url"] == file["file_url"]
 
 
 async def test_output_items_without_ids_are_all_recorded(api, only_span):
@@ -399,6 +499,13 @@ async def test_body_that_is_not_a_response(api, only_span):
     assert only_span().attributes["gen_ai.prompt.0.content"] == "Hello"
 
 
+async def test_request_that_does_not_fit_the_types_is_still_recorded(api, only_span):
+    with pytest.raises(openai.BadRequestError):
+        await api.create((400, {"error": {"message": "bad"}}), instructions=[{"role": "user"}])
+    assert only_span().attributes["error.type"] == "BadRequestError"
+    assert only_span().attributes["gen_ai.prompt.0.content"] == "Hello"
+
+
 @pytest.mark.parametrize(
     "broken",
     ["_capture_conversation_ids", "_set_request_attributes", "_traced_request", "_add_response", "set_data_attributes",
@@ -408,6 +515,7 @@ async def test_instrumentation_never_raises_into_the_app(api, monkeypatch, broke
     def fail(*args, **kwargs):
         raise RuntimeError("instrumentation bug")
 
+    monkeypatch.setattr(Config, "exception_logger", fail)  # the app's own, and no safer
     monkeypatch.setattr(responses_wrappers, broken, fail)
     assert (await api.create(COMPLETED)).output_text == "Hi there"
     assert len(await api.read(await api.create(streamed(COMPLETED, "Hi there"), stream=True))) == 3

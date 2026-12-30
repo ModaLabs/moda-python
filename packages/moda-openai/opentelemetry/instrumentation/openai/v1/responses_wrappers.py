@@ -28,6 +28,7 @@ from opentelemetry.instrumentation.openai.shared.inline_files import (
 )
 from opentelemetry.instrumentation.openai.shared import (
     _extract_model_name_from_provider_format,
+    _get_openai_base_url,
     _set_request_attributes,
     _set_span_attribute,
     model_as_dict,
@@ -98,6 +99,8 @@ SPAN_NAME = "openai.response"
 
 # What a background response reports until it ends. Any other status is final.
 PENDING_STATUSES = ("queued", "in_progress")
+
+FINAL_EVENTS = ("response.completed", "response.failed", "response.incomplete", "response.cancelled")
 
 # How many background responses to wait for at once. The app may never collect
 # one, for example when a webhook tells another process that it is done.
@@ -218,11 +221,18 @@ class TracedData(pydantic.BaseModel):
     request_service_tier: Optional[str] = pydantic.Field(default=None)
     response_service_tier: Optional[str] = pydantic.Field(default=None)
 
-    conversation_ids: dict[str, Optional[str]] = pydantic.Field(default_factory=_capture_conversation_ids)
+    conversation_ids: dict[str, Any] = pydantic.Field(default_factory=_capture_conversation_ids)
 
     # How the response ended, once it has
     status: Optional[str] = pydantic.Field(default=None)
     error: Optional[dict[str, Any]] = pydantic.Field(default=None)
+
+    # Whether the request allows its content to be recorded. The response can
+    # arrive where another answer applies.
+    trace_content: bool = pydantic.Field(default_factory=lambda: bool(should_send_prompts()))
+
+    # The API that made the response, whose IDs mean nothing to another one
+    base_url: str = pydantic.Field(default="")
 
     # Started with the request, so it belongs to the request's trace whoever
     # collects the response.
@@ -231,9 +241,13 @@ class TracedData(pydantic.BaseModel):
     class Config:
         arbitrary_types_allowed = True
 
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.base_url, self.response_id
 
-# Background responses that have not ended yet, by response ID.
-responses: dict[str, TracedData] = {}
+
+# Background responses that have not ended yet, by base URL and response ID.
+responses: dict[tuple[str, str], TracedData] = {}
 
 
 def get_tools_from_kwargs(kwargs: dict) -> list[ToolParam]:
@@ -267,12 +281,15 @@ def process_content_block(
             "file_id": block.get("file_id"),
         }
     elif block.get("type") in ["file", "input_file", "output_file"]:
-        return {
+        file = {
             "type": "file",
             "file_id": block.get("file_id"),
             "filename": block.get("filename"),
             "file_data": block.get("file_data"),
         }
+        if block.get("file_url"):
+            file["file_url"] = block["file_url"]
+        return file
     return block
 
 
@@ -405,7 +422,7 @@ def set_data_attributes(traced_response: TracedData, span: Span):
         traced_response.response_reasoning_effort or (),
     )
 
-    if should_send_prompts():
+    if traced_response.trace_content:
         prompt_index = 0
         if traced_response.tools:
             for i, tool_param in enumerate(traced_response.tools):
@@ -624,32 +641,36 @@ def set_data_attributes(traced_response: TracedData, span: Span):
             # TODO: handle other block types, in particular other calls
 
 
-def _traced_request(
-    kwargs: dict, start_time: int, conversation_ids: dict[str, Optional[str]], span: Optional[Span]
-) -> TracedData:
-    reasoning = kwargs.get("reasoning") or {}
-    return TracedData(
-        conversation_ids=conversation_ids,
-        start_time=start_time,
-        response_id="",
-        input=process_input(kwargs.get("input")),
-        instructions=kwargs.get("instructions"),
-        tools=get_tools_from_kwargs(kwargs),
-        output_blocks={},
-        request_model=kwargs.get("model"),
-        request_reasoning_summary=_field(reasoning, "summary"),
-        request_reasoning_effort=_field(reasoning, "effort"),
-        request_service_tier=kwargs.get("service_tier"),
-        span=span,
-    )
+def _traced_request(kwargs: dict, call: dict, span: Optional[Span]) -> TracedData:
+    """The request. `call` is what `_begin_call` returned."""
+    known = dict(call, span=span, response_id="", output_blocks={}, input=process_input(kwargs.get("input")))
+    try:
+        reasoning = kwargs.get("reasoning") or {}
+        return TracedData(
+            **known,
+            instructions=kwargs.get("instructions"),
+            tools=get_tools_from_kwargs(kwargs),
+            request_model=kwargs.get("model"),
+            request_reasoning_summary=_field(reasoning, "summary"),
+            request_reasoning_effort=_field(reasoning, "effort"),
+            request_service_tier=kwargs.get("service_tier"),
+        )
+    except Exception:
+        # The app can send anything, and the API's answer to it still counts.
+        logger.debug("Could not read all of a request", exc_info=True)
+        return TracedData(**known)
 
 
-def _start(tracer: Tracer, instance, kwargs: dict, call: tuple) -> TracedData:
+def _start(tracer: Tracer, instance, kwargs: dict, call: dict) -> TracedData:
     """The request, on a span that starts when the call did."""
-    start_time, conversation_ids = call
-    span = tracer.start_span(SPAN_NAME, kind=SpanKind.CLIENT, start_time=start_time)
-    _set_request_attributes(span, prepare_kwargs_for_shared_attributes(kwargs), instance)
-    return _traced_request(kwargs, start_time, conversation_ids, span)
+    span = tracer.start_span(SPAN_NAME, kind=SpanKind.CLIENT, start_time=call["start_time"])
+    try:
+        _set_request_attributes(span, prepare_kwargs_for_shared_attributes(kwargs), instance)
+    except Exception:
+        logger.debug("Could not record all of a request", exc_info=True)
+    traced = _traced_request(kwargs, call, span)
+    traced.base_url = _get_openai_base_url(instance)
+    return traced
 
 
 def _read(response: Any, streams: Any = False) -> Optional[Response]:
@@ -677,6 +698,8 @@ def _add_response(traced: TracedData, response: Response, streamed_text: str) ->
         traced.status = _field(response, "status")
     if error := _field(response, "error"):
         traced.error = {"code": _field(error, "code"), "message": _field(error, "message")}
+    elif _field(response, "status") not in (*PENDING_STATUSES, "failed"):
+        traced.error = None  # what broke a stream did not stop the response
     traced.output_text = streamed_text
     traced.output_text = _field(response, "output_text") or streamed_text
 
@@ -694,7 +717,7 @@ def _record(
         if response is not None:
             _add_response(traced, response, streamed_text)
         else:
-            traced.output_text = streamed_text
+            traced.output_text = streamed_text or traced.output_text
     except Exception:
         logger.debug("Could not read a response", exc_info=True)
     try:
@@ -711,14 +734,16 @@ def _set_outcome(traced: TracedData, span: Span, exception: Optional[BaseExcepti
     if traced.status and traced.status != "completed":
         _set_span_attribute(span, SpanAttributes.LLM_RESPONSE_FINISH_REASON, traced.status)
     if exception is not None:
-        span.set_attribute(ERROR_TYPE, exception.__class__.__name__)
-        span.record_exception(exception)
-        span.set_status(StatusCode.ERROR, str(exception))
+        name = exception.__class__.__name__
+        span.set_attribute(ERROR_TYPE, name)
+        # The message can repeat the prompt.
+        if traced.trace_content:
+            span.record_exception(exception)
+        span.set_status(StatusCode.ERROR, str(exception) if traced.trace_content else name)
     elif traced.error or traced.status == "failed":
         error = traced.error or {}
         code = error.get("code") or "response_failed"
-        # The message can repeat the prompt.
-        message = (error.get("message") if should_send_prompts() else None) or code
+        message = (error.get("message") if traced.trace_content else None) or code
         span.set_attribute(ERROR_TYPE, code)
         span.set_attribute("llm.response.error", json.dumps({"code": code, "message": message}))
         span.set_status(StatusCode.ERROR, message)
@@ -730,26 +755,30 @@ def _wait_for(traced: TracedData, response: Response) -> None:
     """Keep a background response's request until the app sees how it ended."""
     traced.response_id = response.id
     traced.status = response.status
-    responses[response.id] = traced
-    # Over the limit, record the oldest as it is, without an output.
-    for response_id in list(responses)[:-MAX_PENDING_RESPONSES]:
-        oldest = responses.pop(response_id, None)
+    responses[traced.key] = traced
+    # Over the limit, record the oldest as it is, without its final output.
+    for key in list(responses)[:-MAX_PENDING_RESPONSES]:
+        oldest = responses.pop(key, None)
         if oldest is not None:
             _record(oldest)
 
 
 @dont_throw
-def _begin_call() -> tuple:
-    return time.time_ns(), _capture_conversation_ids()
+def _begin_call() -> dict:
+    return {
+        "start_time": time.time_ns(),
+        "conversation_ids": _capture_conversation_ids(),
+        "trace_content": bool(should_send_prompts()),
+    }
 
 
 @dont_throw
-def _on_create_error(tracer: Tracer, instance, kwargs: dict, call: tuple, exception: Exception) -> None:
+def _on_create_error(tracer: Tracer, instance, kwargs: dict, call: dict, exception: Exception) -> None:
     _record(_start(tracer, instance, _sanitize_sentinel_values(kwargs), call), exception=exception)
 
 
 @dont_throw
-def _on_create(tracer: Tracer, instance, kwargs: dict, call: tuple, response: Any) -> Optional["ResponseStream"]:
+def _on_create(tracer: Tracer, instance, kwargs: dict, call: dict, response: Any) -> Optional["ResponseStream"]:
     """Record a new response, or return the stream that will."""
     # Without OpenAI's sentinel values (NOT_GIVEN, Omit), which stand for unset parameters
     kwargs = _sanitize_sentinel_values(kwargs)
@@ -767,13 +796,14 @@ def _on_create(tracer: Tracer, instance, kwargs: dict, call: tuple, response: An
 
 
 @dont_throw
-def _on_collect(args: tuple, kwargs: dict, response: Any) -> Optional["ResponseStream"]:
+def _on_collect(instance, args: tuple, kwargs: dict, response: Any) -> Optional["ResponseStream"]:
     """Record a background response that has ended, or return the stream that
     will. `retrieve()` and `cancel()` start no model call themselves, so they
     record nothing for a response that is already recorded or that this process
     did not create."""
     response_id = kwargs["response_id"] if "response_id" in kwargs else args[0]
-    traced = responses.get(response_id)
+    key = (_get_openai_base_url(instance), response_id)
+    traced = responses.get(key)
     if traced is None:
         return
     if isinstance(response, (Stream, AsyncStream)):
@@ -783,8 +813,8 @@ def _on_collect(args: tuple, kwargs: dict, response: Any) -> Optional["ResponseS
         return
     status = _field(parsed, "status")
     if status in PENDING_STATUSES:
-        traced.status = status
-    elif responses.pop(response_id, None) is not None:  # else another thread got here first
+        traced.status, traced.error = status, None
+    elif responses.pop(key, None) is not None:  # else another thread got here first
         _record(traced, parsed)
 
 
@@ -822,7 +852,7 @@ def responses_collect_wrapper(tracer: Tracer, wrapped, instance, args, kwargs):
     response = wrapped(*args, **kwargs)
     if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY):
         return response
-    stream = _on_collect(args, kwargs, response)
+    stream = _on_collect(instance, args, kwargs, response)
     return response if stream is None else stream
 
 
@@ -832,7 +862,7 @@ async def async_responses_collect_wrapper(tracer: Tracer, wrapped, instance, arg
     response = await wrapped(*args, **kwargs)
     if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY):
         return response
-    stream = _on_collect(args, kwargs, response)
+    stream = _on_collect(instance, args, kwargs, response)
     return response if stream is None else stream
 
 
@@ -847,6 +877,7 @@ class ResponseStream(ObjectProxy):
     _last_response = None
     _output_text = ""
     _stream_error = None
+    _ended = False
     _cleanup_lock = None
     _cleanup_completed = True
 
@@ -865,12 +896,12 @@ class ResponseStream(ObjectProxy):
         super().__init__(response)
         # Filter sentinel values (defensive, in case called directly without prior filtering)
         self._request_kwargs = _sanitize_sentinel_values(request_kwargs or {})
-        self._traced_data = traced_data or _traced_request(
-            self._request_kwargs,
-            start_time,
-            conversation_ids if conversation_ids is not None else _capture_conversation_ids(),
-            span,
-        )
+        if traced_data is None:
+            call = {"start_time": start_time}
+            if conversation_ids is not None:
+                call["conversation_ids"] = conversation_ids
+            traced_data = _traced_request(self._request_kwargs, call, span)
+        self._traced_data = traced_data
         self._pending = pending
         self._cleanup_lock = threading.Lock()
         self._cleanup_completed = False
@@ -941,7 +972,7 @@ class ResponseStream(ObjectProxy):
         try:
             chunk = self.__wrapped__.__next__()
         except StopIteration:
-            self._finish()
+            self._finish(exhausted=True)
             raise
         except Exception as e:
             self._finish(e)
@@ -959,7 +990,7 @@ class ResponseStream(ObjectProxy):
         try:
             chunk = await self.__wrapped__.__anext__()
         except StopAsyncIteration:
-            self._finish()
+            self._finish(exhausted=True)
             raise
         except Exception as e:
             self._finish(e)
@@ -977,28 +1008,42 @@ class ResponseStream(ObjectProxy):
         elif kind == "error":
             self._stream_error = {"code": _field(chunk, "code"), "message": _field(chunk, "message")}
 
-        if getattr(chunk, "response", None):
-            self._last_response = chunk.response
+        response = getattr(chunk, "response", None)
+        if not response:
+            return
+        self._last_response = response
+        if kind in FINAL_EVENTS:
+            # Now, because the app may stop here and keep the stream.
+            self._ended = True
+            self._finish()
+        elif not self._pending and (self._request_kwargs.get("background") or _field(response, "background")):
+            # The app can already collect it elsewhere. Whichever sees it end first records it.
+            self._pending = True
+            _wait_for(self._traced_data, response)
 
     @dont_throw
-    def _finish(self, exception=None):
-        """Record the response once: when the stream ends, breaks or is let go of"""
+    def _finish(self, exception=None, exhausted=False):
+        """Record the response once: when it ends, or the stream breaks or is let go of"""
         with self._cleanup_lock:
             if self._cleanup_completed:
                 return
             self._cleanup_completed = True
 
-        traced, response = self._traced_data, self._last_response
-        ended = response is not None and _field(response, "status") not in PENDING_STATUSES
-        if self._pending:
-            if ended and responses.pop(traced.response_id, None) is not None:
-                _record(traced, response, streamed_text=self._output_text)
-        elif response is not None and not ended and (
-            self._request_kwargs.get("background") or _field(response, "background")
-        ):
-            # It goes on without this stream, and the app can still collect it.
-            _wait_for(traced, response)
-        else:
-            if not ended:
-                traced.error = self._stream_error
-            _record(traced, response, exception, self._output_text)
+        traced = self._traced_data
+        if self._stream_error:
+            traced.error = self._stream_error
+        if self._pending and not self._ended:
+            # It goes on without this stream. Keep what there is, in case the app never collects it.
+            if exception is not None:
+                traced.error = {"code": exception.__class__.__name__, "message": str(exception)}
+            traced.output_text = self._output_text or traced.output_text
+            return
+        if self._pending and responses.pop(traced.key, None) is None:
+            return
+        if exhausted and not self._ended:
+            traced.status = _field(self._last_response, "status")
+            if traced.status in PENDING_STATUSES:
+                traced.error = traced.error or {
+                    "code": "stream_interrupted", "message": "The stream stopped before the response ended"
+                }
+        _record(traced, self._last_response, exception, self._output_text)

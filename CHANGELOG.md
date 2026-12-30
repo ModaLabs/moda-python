@@ -19,9 +19,14 @@
   function call is now recorded with its `call_id` instead of the ID of its item.
 - **Finished responses are no longer kept in memory.** At most 1,000 background
   responses are kept while they are pending. Past that, the oldest is recorded
-  without its output.
+  with what is known so far.
 - A stream that breaks or that the app stops reading early keeps its prompt and the
   text received so far.
+- A stream that the server stops before the response ends is recorded as an error,
+  `stream_interrupted`.
+- When content tracing is off for a request, a failed Responses API call records only
+  the type of the error, because its message can repeat the prompt.
+- An `exception_logger` that raises no longer affects the app's OpenAI calls.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
