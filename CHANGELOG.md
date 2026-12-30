@@ -13,6 +13,29 @@
   these libraries under the wrong package names, so it never turned them on.
   The watsonx instrumentation needs `ibm-watson-machine-learning` installed next to
   `ibm-watsonx-ai`.
+- **Claude Agent SDK traces have the agent's replies, thinking, tool calls and tool
+  results.** Only the prompt and the tokens were recorded.
+- `query()` and `ClaudeSDKClient.receive_messages()` are recorded. Only
+  `receive_response()` was.
+- With `TRACELOOP_TRACE_CONTENT=false`, the Claude Agent SDK instrumentation no longer
+  sends the prompt or the message of an exception.
+- Prompts given as an async iterable are recorded, instead of the name of the generator.
+  Prompts were cut at 4,000 characters and replies at 8,000. Now only a message of more
+  than 500,000 bytes is made smaller, so that Moda accepts it.
+- An agent run that ends in an error result, such as an API error or the turn limit, is
+  marked as an error.
+- Without a conversation ID, the turns of an agent session are one conversation.
+
+### Changed
+
+- **The Claude Agent SDK instrumentation sends a span for each prompt, each model message and
+  each message of tool results**, instead of one `claude_agent.chat` span for each
+  `receive_response()`. The tokens of a turn's spans add up to its `ResultMessage`, and
+  cached tokens are also sent separately. Each message has an ID of its own, so that Moda
+  can tell repeated ones apart. The
+  [package README](packages/moda-claude-agent-sdk/README.md) describes the spans.
+- These spans have the standard `llm.request.type` attribute in place of
+  `llm.request_type`, and no longer repeat the prompt in `gen_ai.prompt`.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 

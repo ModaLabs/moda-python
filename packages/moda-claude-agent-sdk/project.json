@@ -56,7 +56,11 @@
         "{workspaceRoot}/coverage/packages/moda-claude-agent-sdk"
       ],
       "options": {
-        "command": "uv run pytest tests/",
+        "commands": [
+          "uv run pytest tests/",
+          "uv run --with claude-agent-sdk==0.1.0 pytest tests/"
+        ],
+        "parallel": false,
         "cwd": "packages/moda-claude-agent-sdk"
       }
     },
