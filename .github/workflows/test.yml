@@ -71,7 +71,7 @@ jobs:
         working-directory: packages/moda
         run: >
           uv run --python 3.12 --all-groups --with anthropic==${{ matrix.anthropic }}
-          pytest tests/test_anthropic_native_spans.py -v
+          pytest tests/test_anthropic_native_spans.py tests/test_anthropic_thinking.py -v
 
   lint:
     runs-on: ubuntu-latest

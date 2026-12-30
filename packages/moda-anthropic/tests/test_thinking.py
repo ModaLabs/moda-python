@@ -1,10 +1,37 @@
+import json
+
 import pytest
+from opentelemetry.instrumentation.anthropic.event_emitter import emit_input_events
 from opentelemetry.sdk._logs import ReadableLogRecord
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 
 from .utils import verify_metrics
+
+
+def assert_one_reply(span, thinking, text):
+    assert span.attributes["gen_ai.completion.0.role"] == "assistant"
+    assert json.loads(span.attributes["gen_ai.completion.0.content"]) == [
+        {"type": "thinking", "thinking": thinking},
+        {"type": "text", "text": text},
+    ]
+    assert not [key for key in span.attributes if key.startswith("gen_ai.completion.1.")]
+
+
+def test_input_events_leave_out_signatures_and_redacted_thinking(
+    instrument_with_content, logger_provider, log_exporter
+):
+    reply = [
+        {"type": "redacted_thinking", "data": "secret"},
+        {"type": "thinking", "thinking": "I add.", "signature": "secret"},
+        {"type": "text", "text": "It is 4."},
+    ]
+    emit_input_events(logger_provider.get_logger("test"), {"messages": [{"role": "assistant", "content": reply}]})
+    (log,) = log_exporter.get_finished_logs()
+    assert log.log_record.body == {
+        "content": [{"type": "thinking", "thinking": "I add."}, {"type": "text", "text": "It is 4."}]
+    }
 
 
 @pytest.mark.vcr
@@ -47,17 +74,7 @@ def test_anthropic_thinking_legacy(
     assert anthropic_span.attributes["gen_ai.prompt.0.role"] == "user"
     assert anthropic_span.attributes["gen_ai.prompt.0.content"] == prompt
 
-    assert anthropic_span.attributes["gen_ai.completion.0.role"] == "thinking"
-    assert (
-        anthropic_span.attributes["gen_ai.completion.0.content"]
-        == response.content[0].thinking
-    )
-
-    assert anthropic_span.attributes["gen_ai.completion.1.role"] == "assistant"
-    assert (
-        anthropic_span.attributes["gen_ai.completion.1.content"]
-        == response.content[1].text
-    )
+    assert_one_reply(anthropic_span, response.content[0].thinking, response.content[1].text)
 
     metrics_data = reader.get_metrics_data()
     resource_metrics = metrics_data.resource_metrics
@@ -250,17 +267,7 @@ async def test_async_anthropic_thinking_legacy(
     assert anthropic_span.attributes["gen_ai.prompt.0.role"] == "user"
     assert anthropic_span.attributes["gen_ai.prompt.0.content"] == prompt
 
-    assert anthropic_span.attributes["gen_ai.completion.0.role"] == "thinking"
-    assert (
-        anthropic_span.attributes["gen_ai.completion.0.content"]
-        == response.content[0].thinking
-    )
-
-    assert anthropic_span.attributes["gen_ai.completion.1.role"] == "assistant"
-    assert (
-        anthropic_span.attributes["gen_ai.completion.1.content"]
-        == response.content[1].text
-    )
+    assert_one_reply(anthropic_span, response.content[0].thinking, response.content[1].text)
 
     metrics_data = reader.get_metrics_data()
     resource_metrics = metrics_data.resource_metrics
@@ -469,10 +476,7 @@ def test_anthropic_thinking_streaming_legacy(
     assert anthropic_span.attributes["gen_ai.prompt.0.role"] == "user"
     assert anthropic_span.attributes["gen_ai.prompt.0.content"] == prompt
 
-    assert anthropic_span.attributes["gen_ai.completion.0.role"] == "thinking"
-
-    assert anthropic_span.attributes["gen_ai.completion.1.role"] == "assistant"
-    assert anthropic_span.attributes["gen_ai.completion.1.content"] == text
+    assert_one_reply(anthropic_span, thinking, text)
 
     metrics_data = reader.get_metrics_data()
     resource_metrics = metrics_data.resource_metrics
@@ -707,10 +711,7 @@ async def test_async_anthropic_thinking_streaming_legacy(
     assert anthropic_span.attributes["gen_ai.prompt.0.role"] == "user"
     assert anthropic_span.attributes["gen_ai.prompt.0.content"] == prompt
 
-    assert anthropic_span.attributes["gen_ai.completion.0.role"] == "thinking"
-
-    assert anthropic_span.attributes["gen_ai.completion.1.role"] == "assistant"
-    assert anthropic_span.attributes["gen_ai.completion.1.content"] == text
+    assert_one_reply(anthropic_span, thinking, text)
 
     metrics_data = reader.get_metrics_data()
     resource_metrics = metrics_data.resource_metrics
