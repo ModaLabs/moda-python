@@ -45,7 +45,34 @@ def test_upload_media_refuses_what_cannot_be_sent(make, ingest, errors):
     assert snapshots.upload_media(bytes(16 * 1024 * 1024 + 1), "video/mp4") is None
     assert snapshots.upload_media(b"x", "") is None
     assert snapshots.upload_media(b"x", "image/png\r\nX: y") is None
-    assert len(errors) == 5 and snapshots.flush() and ingest.requests == []
+    assert snapshots.upload_media(b"x", "not a type") is None
+    assert snapshots.upload_media(b"x", "image/") is None
+    assert len(errors) == 7 and snapshots.flush() and ingest.requests == []
+
+
+def test_upload_media_leaves_out_type_parameters(make, ingest, errors):
+    """Ingest refuses a reference whose type has any."""
+    snapshots = make()
+    assert snapshots.upload_media(b"text", "Text/Plain; charset=utf-8")["mime_type"] == "text/plain"
+    assert snapshots.flush() and errors == [] and ingest.requests[0][2]["Content-Type"] == "text/plain"
+
+
+def test_an_uploaded_file_in_a_recorded_message(make, ingest, exporter):
+    """The README example: the block reaches the span as ingest reads it."""
+    from opentelemetry import trace
+    from traceloop.sdk.tracing.manual import LLMMessage, track_llm_call
+
+    moda.conversation_id = "c"
+    block = make().upload_media(b"image", "image/png", file_name="chart.png")
+    content = [{"type": "text", "text": "What does this chart show?"}, block]
+    with track_llm_call(vendor="my-provider", type="chat") as span:
+        trace.get_current_span().set_attribute("moda.conversation_id", moda.conversation_id)
+        span.report_request(model="my-model", messages=[LLMMessage(role="user", content=json.dumps(content))])
+        span.report_response(model="my-model", completions=["Rising sales."])
+    (span,) = exporter.get_finished_spans()
+    assert json.loads(span.attributes["gen_ai.prompt.0.content"]) == content
+    assert span.attributes["gen_ai.completion.0.content"] == "Rising sales."
+    assert span.attributes["moda.conversation_id"] == "c"
 
 
 def test_files_are_sent_once_across_turns_and_recorders(make, ingest, errors):

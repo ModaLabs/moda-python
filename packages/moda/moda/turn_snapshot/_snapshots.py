@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import uuid
@@ -41,6 +42,8 @@ MAX_STATE_DEPTH = 64
 #: Recalls waiting for their conversation's next capture, at most.
 MAX_WAITING_RECALLS = 1000
 _JSON = "application/json"
+#: The types ingest accepts in an `artifact_ref`, which have no parameters.
+_MIME_TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}")
 
 # Shared by every recorder and tool list, so that a forked child can replace them:
 # a thread that does not exist there may have held one.
@@ -294,8 +297,8 @@ class TurnSnapshots:
             content = bytes(data)
             if not 0 < len(content) <= MAX_FILE_BYTES:
                 raise _Skipped(f"{len(content)} bytes is outside the limit of 1 to {MAX_FILE_BYTES}")
-            kind = content_type.strip().lower() if isinstance(content_type, str) else ""
-            if not kind or not kind.isascii() or not kind.isprintable():
+            kind = content_type.partition(";")[0].strip().lower() if isinstance(content_type, str) else ""
+            if not _MIME_TYPE.fullmatch(kind):
                 raise _Skipped("it needs a content type such as image/png")
             sha256 = sha256_hex(content)
             if not target.upload(sha256, content, kind, self._report_error, self._timeout):
@@ -426,13 +429,12 @@ class TurnSnapshots:
         except Exception as error:
             self._report(f"Moda turn snapshot failed: {_upload._describe(error)}", error)
 
-    def _file(self, target: _upload.Ingest, sha256: str, content: bytes) -> Dict[str, str]:
-        """Upload content a snapshot refers to, and return the reference."""
+    def _file(self, target: _upload.Ingest, sha256: str, content: bytes) -> None:
+        """Upload content a snapshot refers to."""
         if len(content) > MAX_FILE_BYTES:
             self._report(f"Moda snapshot file exceeds {MAX_FILE_BYTES} bytes; recording only its sha256")
         else:
             target.upload(sha256, content, _JSON, self._report_error, self._timeout)
-        return {"sha256": sha256}
 
     def _build(self, turn: _Turn, target: _upload.Ingest) -> Optional[str]:
         tools = [
@@ -441,10 +443,11 @@ class TurnSnapshots:
         ]
         offered = {tool["name"] for tool in tools}
         lists = []
+        list_files: Dict[str, bytes] = {}
         for tool_list in turn.tool_lists:
             sha256, content, listed = tool_list.read()
-            reference = self._file(target, sha256, content)
-            lists.append({"provider": tool_list.provider, "name": tool_list.name, **reference})
+            list_files[sha256] = content
+            lists.append({"provider": tool_list.provider, "name": tool_list.name, "sha256": sha256})
             for name, schema_hash in listed:
                 if name not in offered:
                     offered.add(name)
@@ -481,9 +484,12 @@ class TurnSnapshots:
         # compares the two. Only when that cannot be sent do the small fields stay where they are.
         smaller = [field for field in inline if field[0] > len(canonical_json(_reference(field[2])))]
         for movable in (inline, smaller):
-            body, moved = _fit(turn, tools, lists, state, movable)
+            body, kept_lists, moved = _fit(turn, tools, lists, state, movable)
             if body is not None:
-                for key, content in {**files, **moved}.items():
+                # Only what the snapshot refers to in the end is uploaded.
+                for sha256 in dict.fromkeys(item["sha256"] for item in kept_lists):
+                    self._file(target, sha256, list_files[sha256])
+                for content in {**files, **moved}.values():
                     self._file(target, sha256_hex(content), content)
                 return body
         self._report(f"Moda turn snapshot exceeds {MAX_SNAPSHOT_BYTES} bytes even when shortened; not sent")
@@ -500,8 +506,8 @@ def _fit(
     lists: List[Dict[str, Any]],
     fields: Mapping[str, Any],
     movable: List[Tuple[int, str, bytes]],
-) -> Tuple[Optional[str], Dict[str, bytes]]:
-    """The snapshot's text within the size limit, or None, and the state fields that became files.
+) -> Tuple[Optional[str], List[Dict[str, Any]], Dict[str, bytes]]:
+    """The snapshot's text within the size limit, or None, the tool lists it kept, and the fields made files.
 
     Over the limit, in this order: drop memory, move state fields to files
     (`movable`, largest first), then shorten the tools, then the tool lists.
@@ -553,7 +559,7 @@ def _fit(
             if excess <= 0 or kept == 0:
                 break
             kept -= 1
-    return (text if excess <= 0 else None), moved
+    return (text if excess <= 0 else None), body["toolLists"], moved
 
 
 def flush(timeout: float = _upload.FLUSH_SECONDS) -> bool:

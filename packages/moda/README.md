@@ -311,14 +311,27 @@ snapshots.record_recall("user goals", ids=["mem_1"], scores=[0.82])
 ```
 
 With content tracing on, files sent inline (as base64) in a traced OpenAI or
-Anthropic call are uploaded for you. To store any other file, upload it and add
-the returned block to the message you record in Moda. Don't send the block to
-the model provider, which doesn't accept it.
+Anthropic call are uploaded for you. For a model call you record yourself,
+upload the file and put the returned block in the recorded message. Don't send
+the block to the model provider, which doesn't accept it.
 
 ```python
+import json
+
+from opentelemetry import trace
+from traceloop.sdk.tracing.manual import LLMMessage, track_llm_call
+
+content = [{"type": "text", "text": "What does this chart show?"}]
 block = snapshots.upload_media(image_bytes, "image/png", file_name="chart.png")
 if block:
-    recorded_message["content"].append(block)  # the copy you record, not the provider request
+    content.append(block)
+
+with track_llm_call(vendor="my-provider", type="chat") as span:
+    # Links the message to the turn. Automatic only for traced provider calls.
+    trace.get_current_span().set_attribute("moda.conversation_id", moda.conversation_id)
+    span.report_request(model="my-model", messages=[LLMMessage(role="user", content=json.dumps(content))])
+    answer = call_my_model(image_bytes)  # your own call, with the image itself
+    span.report_response(model="my-model", completions=[answer])
 ```
 
 - **Your app is not affected.** Inputs are copied, never changed, and sent from
@@ -327,6 +340,8 @@ if block:
 - **Flush before a short-lived process exits.** `moda.flush()` waits up to 30
   seconds and tries failed files once more. It blocks, so in asyncio use
   `await asyncio.to_thread(moda.flush)`. Without it, exit waits up to 5 seconds.
+  `snapshots.flush()` returns `True` when nothing is left to send or retry. What
+  was lost goes to `on_error`.
 - **Large content is sent once.** Tool lists, `state` fields over 8 KB and those
   named in `state_artifact_keys` are uploaded as files, once per content, and
   referenced by hash.
@@ -336,15 +351,19 @@ if block:
 - **State must have a JSON form.** Dataclasses, pydantic models, dates, enums,
   UUIDs and sets work. Any other field is replaced by an error marker and
   reported. Send integers beyond 2^53 as text to keep them exact.
+- **A tool list nested over 200 levels is refused** and reported. The list
+  recorded before it stays in use.
 - **Failed requests are tried once more.** A file that still fails is kept in
   memory for up to 24 hours and sent by a later `capture`, `retry_pending()` or
   flush. A snapshot that still fails is lost.
 - **Nothing is sent when Moda is disabled**, with `moda.init(enabled=False)` or
   `TRACELOOP_TRACING_ENABLED=false`.
 
-`TurnSnapshots` also takes `api_key` and `endpoint` (by default the ones
-`moda.init` uses), `timeout` in seconds, and `tool_source`, a function that names
-where an offered tool comes from.
+`TurnSnapshots` also takes `timeout` in seconds, `tool_source`, a function that
+names where an offered tool comes from, and `api_key` and `endpoint`. Those two
+default to what the traces use: the `headers` given to `moda.init` or
+`MODA_HEADERS`, else the API key. An `endpoint` on another ingest doesn't get
+those headers, so give it its own `api_key`.
 
 ## OpenClaw Integration
 

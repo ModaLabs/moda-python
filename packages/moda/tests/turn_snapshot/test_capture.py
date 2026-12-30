@@ -322,6 +322,26 @@ def test_small_fields_stay_inline_when_references_would_not_fit(make, ingest, er
     assert len(ingest.files) == 1  # nothing is uploaded for the attempt that did not fit
 
 
+def test_tool_lists_left_out_are_not_uploaded(make, ingest, errors):
+    snapshots = make()
+    for number in range(_snapshots.MAX_TOOL_LISTS + 1):
+        snapshots.record_tool_list("mcp", f"server-{number}", [{"name": f"tool-{number}"}])
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and errors == []
+    kept = {listed["sha256"] for listed in ingest.snapshots[0]["toolLists"]}
+    assert len(kept) == 500 and {sha256 for sha256, _ in ingest.files} == kept
+
+
+def test_tool_lists_dropped_for_size_are_not_uploaded(make, ingest, errors):
+    snapshots = make()
+    for number in range(400):
+        snapshots.record_tool_list("mcp", f"{number}-" + "x" * 200, [{"name": f"tool-{number}"}])
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and errors == []
+    kept = {listed["sha256"] for listed in ingest.snapshots[0]["toolLists"]}
+    assert 0 < len(kept) < 400 and {sha256 for sha256, _ in ingest.files} == kept
+
+
 def test_everything_a_waiting_snapshot_holds_counts(make, ingest, errors, monkeypatch):
     monkeypatch.setattr(_upload, "MAX_WAITING_BYTES", 4000)
     long = "x" * 5000
