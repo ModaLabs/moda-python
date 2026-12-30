@@ -715,6 +715,14 @@ def _traced_request(kwargs: dict, call: dict, span: Optional[Span]) -> TracedDat
         return TracedData(**known)
 
 
+def _in_background(kwargs: dict) -> bool:
+    """Whether the request sent asks for it. `extra_body` overrides the arguments."""
+    extra = kwargs.get("extra_body")
+    if isinstance(extra, dict) and "background" in extra:
+        return bool(extra["background"])
+    return bool(kwargs.get("background"))
+
+
 def _start(tracer: Tracer, instance, kwargs: dict, call: dict) -> TracedData:
     """The request, on a span that starts when the call did."""
     span = tracer.start_span(SPAN_NAME, kind=SpanKind.CLIENT, start_time=call["start_time"])
@@ -1076,7 +1084,7 @@ class ResponseStream(ObjectProxy):
             # Now, because the app may stop here and keep the stream.
             self._ended = True
             self._finish()
-        elif not self._pending and (self._request_kwargs.get("background") or _field(response, "background")):
+        elif not self._pending and (_in_background(self._request_kwargs) or _field(response, "background")):
             # The app can already collect it elsewhere. Whichever sees it end first records it.
             self._pending = True
             if self._output_text:
