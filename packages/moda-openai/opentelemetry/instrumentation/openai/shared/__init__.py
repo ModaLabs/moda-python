@@ -4,6 +4,7 @@ import types
 import openai
 import pydantic
 from importlib.metadata import version
+from urllib.parse import urlsplit, urlunsplit
 
 from opentelemetry.instrumentation.openai.shared.config import Config
 from opentelemetry.instrumentation.openai.utils import (
@@ -48,7 +49,7 @@ def _set_client_attributes(span, instance):
     client = instance._client  # pylint: disable=protected-access
     if isinstance(client, (openai.AsyncOpenAI, openai.OpenAI)):
         _set_span_attribute(
-            span, SpanAttributes.LLM_OPENAI_API_BASE, str(client.base_url)
+            span, SpanAttributes.LLM_OPENAI_API_BASE, _get_openai_base_url(instance)
         )
     if isinstance(client, (openai.AsyncAzureOpenAI, openai.AzureOpenAI)):
         _set_span_attribute(
@@ -65,7 +66,7 @@ def _set_api_attributes(span):
 
     base_url = openai.base_url if hasattr(openai, "base_url") else openai.api_base
 
-    _set_span_attribute(span, SpanAttributes.LLM_OPENAI_API_BASE, base_url)
+    _set_span_attribute(span, SpanAttributes.LLM_OPENAI_API_BASE, _without_login(base_url))
     _set_span_attribute(span, SpanAttributes.LLM_OPENAI_API_TYPE, openai.api_type)
     _set_span_attribute(span, SpanAttributes.LLM_OPENAI_API_VERSION, openai.api_version)
 
@@ -133,12 +134,6 @@ def _set_request_attributes(span, kwargs, instance=None):
         span, SpanAttributes.LLM_PRESENCE_PENALTY, kwargs.get("presence_penalty")
     )
     _set_span_attribute(span, SpanAttributes.LLM_USER, kwargs.get("user"))
-    _set_span_attribute(span, SpanAttributes.LLM_HEADERS, str(kwargs.get("headers")))
-    # The new OpenAI SDK removed the `headers` and create new field called `extra_headers`
-    if kwargs.get("extra_headers") is not None:
-        _set_span_attribute(
-            span, SpanAttributes.LLM_HEADERS, str(kwargs.get("extra_headers"))
-        )
     _set_span_attribute(
         span, SpanAttributes.LLM_IS_STREAMING, kwargs.get("stream") or False
     )
@@ -281,11 +276,17 @@ def _set_span_stream_usage(span, prompt_tokens, completion_tokens):
         )
 
 
+def _without_login(url):
+    """The URL without a login or query."""
+    parts = urlsplit(str(url))
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
 def _get_openai_base_url(instance):
     if hasattr(instance, "_client"):
         client = instance._client  # pylint: disable=protected-access
         if isinstance(client, (openai.AsyncOpenAI, openai.OpenAI)):
-            return str(client.base_url)
+            return _without_login(client.base_url)
 
     return ""
 
