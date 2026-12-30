@@ -240,18 +240,24 @@ def test_embedding_metrics_follow_the_same_switch(run_app):
     assert b"embed-test" in chosen
 
 
+def bedrock_as_one_name(app):
+    """Span IDs by name. The names of Bedrock's spans depend on the version of its instrumentation."""
+    return sorted(("bedrock" if "bedrock" in span.scope else span.name, span.span_id) for span in app.spans)
+
+
 def test_bedrock_embeddings_leave_no_span_and_keep_the_trace(run_app):
     app = run_app("bedrock bedrock_chat", "instruments={Instruments.BEDROCK, Instruments.URLLIB3}")
-    assert app.names == ["POST"] * 3 + ["app", "bedrock.completion"]
+    spans = bedrock_as_one_name(app)
+    assert [name for name, _ in spans] == ["POST"] * 3 + ["app", "bedrock"]
     assert b"S3CRET" not in app.sent
-    ids = {span.name: span.span_id for span in app.spans}
+    ids = dict(spans)
     assert sorted(span.parent for span in app.spans if span.name == "POST") == sorted(
-        [ids["app"], ids["app"], ids["bedrock.completion"]])
+        [ids["app"], ids["app"], ids["bedrock"]])
 
 
 def test_bedrock_embeddings_can_be_recorded(run_app):
     app = run_app("bedrock", "instruments={Instruments.BEDROCK, Instruments.EMBEDDINGS}")
-    assert app.names == ["app", "bedrock.completion", "bedrock.completion"]
+    assert [name for name, _ in bedrock_as_one_name(app)] == ["app", "bedrock", "bedrock"]
 
 
 @pytest.mark.parametrize("extra,recorded", [("", False), (", Instruments.EMBEDDINGS", True)])
