@@ -207,7 +207,9 @@ async def test_every_outcome_is_recorded_once_and_the_same(api, only_span, how, 
 
     span = only_span()
     assert span.status.status_code is status
-    assert span.attributes["gen_ai.prompt.0.content"] == "Hello"
+    # The app's next call repeats the input of a response that did not complete.
+    records_input = ended is COMPLETED or how == "streamed"
+    assert span.attributes.get("gen_ai.prompt.0.content") == ("Hello" if records_input else None)
     assert span.attributes.get("gen_ai.completion.0.content") == text
     assert span.attributes.get("gen_ai.usage.total_tokens", span.attributes.get("llm.usage.total_tokens")) == (
         15 if text else None
@@ -248,8 +250,17 @@ async def test_content_policy_is_the_one_of_the_request(api, only_span, monkeypa
             context_api.detach(token)
 
     await with_override(allowed, api.create(QUEUED, **BACKGROUND))
-    await with_override(not allowed, api.retrieve(FAILED))
+    await with_override(not allowed, api.retrieve(COMPLETED))
     assert only_span().attributes.get("gen_ai.prompt.0.content") == ("Hello" if allowed else None)
+    assert only_span().attributes.get("gen_ai.completion.0.content") == ("Hi there" if allowed else None)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_failure_message_follows_the_policy_of_the_request(api, only_span, monkeypatch, allowed):
+    monkeypatch.setenv(TRACELOOP_TRACE_CONTENT, str(allowed).lower())
+    await api.create(QUEUED, **BACKGROUND)
+    monkeypatch.setenv(TRACELOOP_TRACE_CONTENT, str(not allowed).lower())
+    await api.retrieve(FAILED)
     assert only_span().status.description == ("it broke" if allowed else "server_error")
 
 
@@ -293,7 +304,8 @@ async def test_content_policy_decided_when_the_span_starts(
 
     span = only_span()
     exported = str([dict(span.attributes), span.status.description, [dict(e.attributes) for e in span.events]])
-    assert ("Hello" in exported) is allowed
+    if how in ("streamed", "raises"):
+        assert ("Hello" in exported) is allowed
     assert ("it broke" in exported) is allowed
     if how != "raises":
         assert ("Secret" in exported) is allowed
@@ -362,7 +374,6 @@ async def test_cancel_is_recorded_once(api, only_span):
     assert (await api.cancel(CANCELLED)).status == "cancelled"
     await api.retrieve(CANCELLED)
     assert only_span().attributes["llm.response.finish_reason"] == "cancelled"
-    assert only_span().attributes["gen_ai.prompt.0.content"] == "Hello"
     assert isinstance(only_span().start_time, int)
 
 
@@ -563,7 +574,7 @@ async def test_uncollected_background_responses_are_bounded(api, span_exporter, 
     assert [response_id for _, response_id in responses_wrappers.responses] == ["resp_3", "resp_4"]
 
     spans = span_exporter.get_finished_spans()
-    assert [s.attributes["gen_ai.prompt.0.content"] for s in spans] == ["Question 0", "Question 1", "Question 2"]
+    assert [s.attributes["gen_ai.response.id"] for s in spans] == ["resp_0", "resp_1", "resp_2"]
     assert {s.attributes["llm.response.finish_reason"] for s in spans} == {"queued"}
 
     for i in (0, 3, 4):

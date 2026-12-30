@@ -18,6 +18,8 @@
 - A function call in a response is recorded with its `call_id`, which its result
   refers to, instead of the ID of its item. Function calls and results in the
   input are still not recorded.
+- The input of a response that failed, was cancelled or is incomplete is recorded
+  only if the response was streamed, as before.
 - **Finished responses are no longer kept in memory.** At most 1,000 background
   responses are kept while they are pending. Past that, the oldest is recorded
   with what is known so far.

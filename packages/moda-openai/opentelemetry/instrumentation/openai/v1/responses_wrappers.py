@@ -63,11 +63,6 @@ def _get_openai_sentinel_types() -> tuple:
     return tuple(sentinel_types)
 
 
-# Tool calls and results that the app sends back in `input` are not recorded. Moda
-# cannot tell repeated tool messages apart yet, so a conversation with them would
-# lose its processed view. Empty this once repeated messages get their own IDs.
-UNRECORDED_INPUT_TYPES = ("function_call", "function_call_output")
-
 # Tuple of OpenAI sentinel types for isinstance() checks (empty if none available)
 _OPENAI_SENTINEL_TYPES: tuple = _get_openai_sentinel_types()
 
@@ -232,6 +227,7 @@ class TracedData(pydantic.BaseModel):
     # How the response ended, once it has
     status: Optional[str] = pydantic.Field(default=None)
     error: Optional[dict[str, Any]] = pydantic.Field(default=None)
+    streamed: bool = pydantic.Field(default=False)
 
     # Whether the request allows its content to be recorded. The response can
     # arrive where another answer applies.
@@ -439,6 +435,19 @@ def _set_tool_output(span: Span, prefix: str, call_id: Optional[str], output: An
     _set_span_attribute(span, f"{prefix}.content", json.dumps([result], default=str))
 
 
+# Moda cannot tell repeated messages apart yet, and a conversation with a repeat
+# loses its processed view. So two parts of a request are left out. Both can be
+# recorded once repeated messages get their own IDs.
+# 1. Tool calls and results that the app sends back in `input`.
+UNRECORDED_INPUT_TYPES = ("function_call", "function_call_output")
+
+
+# 2. The input of a response that did not complete, because the app's next call
+#    sends it again. Streams and requests that raised have always recorded it.
+def _records_input(traced: TracedData) -> bool:
+    return traced.streamed or traced.status in (None, "completed")
+
+
 def set_data_attributes(traced_response: TracedData, span: Span):
     _set_span_attribute(span, GenAIAttributes.GEN_AI_RESPONSE_ID, traced_response.response_id)
     _set_conversation_attributes(traced_response, span)
@@ -503,23 +512,26 @@ def set_data_attributes(traced_response: TracedData, span: Span):
                     f"{SpanAttributes.LLM_REQUEST_FUNCTIONS}.{i}.name",
                     name,
                 )
-        if traced_response.instructions:
+        instructions, model_input = traced_response.instructions, traced_response.input
+        if not _records_input(traced_response):
+            instructions = model_input = None
+        if instructions:
             _set_span_attribute(
                 span,
                 f"{GenAIAttributes.GEN_AI_PROMPT}.{prompt_index}.content",
-                traced_response.instructions,
+                instructions,
             )
             _set_span_attribute(span, f"{GenAIAttributes.GEN_AI_PROMPT}.{prompt_index}.role", "system")
             prompt_index += 1
 
-        if isinstance(traced_response.input, str):
+        if isinstance(model_input, str):
             _set_span_attribute(
-                span, f"{GenAIAttributes.GEN_AI_PROMPT}.{prompt_index}.content", traced_response.input
+                span, f"{GenAIAttributes.GEN_AI_PROMPT}.{prompt_index}.content", model_input
             )
             _set_span_attribute(span, f"{GenAIAttributes.GEN_AI_PROMPT}.{prompt_index}.role", "user")
             prompt_index += 1
         else:
-            for block in traced_response.input or []:
+            for block in model_input or []:
                 block_dict = model_as_dict(block)
                 if block_dict.get("type") in UNRECORDED_INPUT_TYPES:
                     continue
@@ -974,6 +986,7 @@ class ResponseStream(ObjectProxy):
             if conversation_ids is not None:
                 call["conversation_ids"] = conversation_ids
             traced_data = _traced_request(self._request_kwargs, call, span)
+        traced_data.streamed = True
         self._traced_data = traced_data
         self._pending = pending
         self._cleanup_lock = threading.Lock()
