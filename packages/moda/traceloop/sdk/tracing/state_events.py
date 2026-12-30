@@ -30,8 +30,8 @@ class Route(NamedTuple):
 
     #: Whether to send it still, asked when the span ends.
     wanted: Callable[[], bool]
-    #: Sends events that their span turned out to have no room for another way. Must not raise.
-    instead: Callable[[Sequence[Event], ReadableSpan], None]
+    #: Sends an event that its span turned out to have no room for another way. Must not raise.
+    instead: Callable[[Event, ReadableSpan], None]
 
 
 class _Waiting(NamedTuple):
@@ -40,6 +40,8 @@ class _Waiting(NamedTuple):
     route: Route
 
 
+#: Set on the event of a state write, where a copy of the event keeps it.
+_ROUTE = "_moda_route"
 #: Set on a copy that carries state writes: what it was given.
 _ADDED = "_moda_state_writes"
 
@@ -104,7 +106,9 @@ class SpanStateEvents:
         size = len(text.encode())
         if size + sum(other.size for other in list(waiting)) > MAX_SPAN_STATE_BYTES:
             return False
-        added = _Waiting(Event(name, {attribute: text}), size, route)
+        event = Event(name, {attribute: text})
+        setattr(event, _ROUTE, route)
+        added = _Waiting(event, size, route)
         waiting.append(added)
         if span.is_recording():
             return True
@@ -163,11 +167,12 @@ class SpanStateEvents:
 
 
 def _without_writes(carrying: ReadableSpan) -> ReadableSpan:
-    # Every writer of a span has the key and endpoint of its processor, so the first can send for all.
-    route: Route = getattr(carrying, _ADDED)[0].route
     writes, others = _separate(carrying, ())
     bare = copy.copy(carrying)
     delattr(bare, _ADDED)
     _set_events(bare, others, carrying.dropped_events)
-    route.instead(writes, bare)
+    for event in writes:
+        # An event that a callback made anew names no writer. All have the span's key and endpoint, so any can send it.
+        route: Route = getattr(event, _ROUTE, getattr(carrying, _ADDED)[0].route)
+        route.instead(event, bare)
     return bare

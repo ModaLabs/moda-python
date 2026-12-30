@@ -293,19 +293,22 @@ are ignored without a warning, even though the trace itself arrives.
   writes queued for HTTP. In asyncio code, use `await
   asyncio.to_thread(moda.flush)`, which does not block the event loop.
   `moda.state.flush_state_writes_async()` waits only for the HTTP queue, not for
-  spans. A normal interpreter exit flushes too, waiting about 10 seconds at
-  most for queued writes, or longer if the server answers very slowly; `os._exit`, a `multiprocessing` worker that ends and a killed
-  sandbox do not.
+  spans. A normal interpreter exit flushes too, waiting about 10 seconds at most
+  for queued writes, or longer if the server answers very slowly. `os._exit`, a
+  `multiprocessing` worker that ends and a killed sandbox do not flush.
 - **Inside a span that Moda exports**, the write is sent with that span, when
   it ends, as a `moda.state_write` event. Only Moda gets the event: it is not on
-  the span that your other exporters see. If the write names no user or
-  conversation, it gets those of the span. To report shared state from a span
-  that has a user, use a writer with `span_events=False`. Under any other span,
-  with a custom `exporter`, or when the span is too large to carry it, the write
-  goes over HTTP with the span's trace ID.
+  the span that your other exporters see. Under any other span, with a custom
+  `exporter`, or when the span is too large to carry it, the write goes over HTTP
+  with the span's trace ID. If OpenTelemetry drops a span because its export queue
+  is full, the span's writes are lost without a report. With `span_events=False`,
+  every write goes over HTTP, where a loss is reported.
   `span_events=True` also puts writes on such spans: only use it if they reach
   Moda. Every exporter of the span then gets them, and a span that fills up with
   later events can lose them.
+- **A write that names no user or conversation gets those of the current span**,
+  if it has them. To report shared state from a span that has a user, use a
+  writer with `span_events=False`.
 - **Fields named like credentials are never sent.** A field is removed, at any
   depth, if its name contains `token`, `secret`, `password`, `passwd`, `api_key`,
   `authorization`, `cookie`, `refresh`, `access_key`, `private_key`,

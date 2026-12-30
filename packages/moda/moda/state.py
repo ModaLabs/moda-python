@@ -56,7 +56,6 @@ from typing import (
     Mapping,
     Optional,
     Pattern,
-    Sequence,
     TypedDict,
     Union,
 )
@@ -445,7 +444,10 @@ def _would_be_stored(wire: Mapping[str, Any]) -> bool:
 
 
 def _give_owner(wire: Dict[str, Any], span: Any) -> None:
-    """Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner."""
+    """Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner.
+
+    Without one, a user's row would be stored as state that all users share.
+    """
     attributes = getattr(span, "attributes", None) or {}
     for name, attribute in (("userId", "moda.user_id"), ("conversationId", "moda.conversation_id")):
         inherited = attributes.get(attribute)
@@ -611,6 +613,8 @@ class StateWriter:
             if context.is_valid:
                 if span.is_recording() and self._add_event(span, wire):
                     return
+                if self._span_events is not False:
+                    _give_owner(wire, span)
                 wire["traceId"] = trace.format_trace_id(context.trace_id)
         self._enqueue(wire)
 
@@ -648,19 +652,17 @@ class StateWriter:
             elif _has_room(span, len(text.encode())):
                 span.add_event(STATE_WRITE_EVENT, {STATE_WRITE_ATTRIBUTE: text})
                 return True
-        _give_owner(wire, span)
         return False
 
-    def _send_instead(self, events: Sequence[Event], span: ReadableSpan) -> None:
-        """Queue for HTTP the writes of a span that is too large to carry them. Runs as the span is exported."""
-        for event in events:
-            try:
-                wire = json.loads(str((event.attributes or {})[STATE_WRITE_ATTRIBUTE]))
-                _give_owner(wire, span)
-                wire["traceId"] = trace.format_trace_id(span.get_span_context().trace_id)
-                self._enqueue(wire)
-            except Exception as error:
-                self._report(error, "Moda state write could not leave its span")
+    def _send_instead(self, event: Event, span: ReadableSpan) -> None:
+        """Queue for HTTP a write whose span is too large to carry it. Runs as the span is exported."""
+        try:
+            wire = json.loads(str((event.attributes or {})[STATE_WRITE_ATTRIBUTE]))
+            _give_owner(wire, span)
+            wire["traceId"] = trace.format_trace_id(span.get_span_context().trace_id)
+            self._enqueue(wire)
+        except Exception as error:
+            self._report(error, "Moda state write could not leave its span")
 
     def _stamp(self, text: str) -> str:
         """Add the write's place among this writer's writes: it orders those of one millisecond."""

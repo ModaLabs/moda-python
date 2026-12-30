@@ -389,6 +389,43 @@ def test_a_span_that_is_too_large_leaves_its_writes_to_http(ingest, make_writer)
     processor.shutdown()
 
 
+@pytest.mark.parametrize("own_first", [True, False])
+def test_each_writer_sends_its_own_writes_of_a_span_that_is_too_large(ingest, monkeypatch, own_first):
+    state._use_init_settings("test-key", ingest.url, True)
+    follows, own = state.StateWriter(), state.StateWriter(api_key="test-key")
+
+    def copies(span):
+        span._events = [copy.copy(event) for event in span.events]
+
+    processor = tracing.get_default_span_processor(
+        api_endpoint=ingest.url, headers={"Authorization": "Bearer test-key"}, before_end=copies
+    )
+    ingest.respond = lambda n: (200, "") if ingest.requests[n - 1][0] == "/v1/traces" else 202
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    with provider.get_tracer("t").start_as_current_span("turn", attributes={"ordinary": "o" * 4_900_000}):
+        for writer in (own, follows) if own_first else (follows, own):
+            writer.record_state_write(**ROW, key="own" if writer is own else "follows", value="x" * 60_000)
+    monkeypatch.setenv("TRACELOOP_TRACING_ENABLED", "false")
+    processor.force_flush()
+    assert own.flush(10) and follows.flush(10)
+    sent = [json.loads(body)["writes"] for path, _, body in ingest.requests if path != "/v1/traces"]
+    assert [write["key"] for writes in sent for write in writes] == ["own"]
+    processor.shutdown()
+
+
+@pytest.mark.parametrize("choice,owner", [(None, "u1"), (failing_choice, "u1"), (False, None)])
+def test_a_write_has_the_owner_of_its_span_wherever_the_span_goes(turn, ingest, make_writer, choice, owner):
+    writer = make_writer(span_events=choice)
+    with turn(processors=[custom_exporter()], attributes={"moda.user_id": "u1"}) as span:
+        writer.record_state_write(**ROW, key="inside", value=1)
+        writer.record_state_write(**ROW, key="named", value=1, user_id="u2")
+        span.end()
+        writer.record_state_write(**ROW, key="ended", value=1)
+    assert writer.flush(10)
+    assert [write.get("userId") for write in ingest.writes] == [owner, "u2", owner]
+
+
 def test_a_write_taken_back_while_its_span_ends_does_not_raise(ingest):
     """`add`, on another thread, can empty the queue between any two steps of `attach`."""
 
@@ -452,7 +489,7 @@ def test_a_write_that_comes_as_the_span_ends_does_not_remove_earlier_ones(turn, 
             # What a thread does that saw the span still recording a moment ago.
             assert events_.add(live, state.STATE_WRITE_EVENT, state.STATE_WRITE_ATTRIBUTE, "{}", route) is False
 
-    route = Route(lambda: True, lambda events, span: None)
+    route = Route(lambda: True, lambda event, span: None)
     processor = moda_processor(ingest.url)
     with turn(processors=[LateWrite(), processor]) as live:
         writer.record_state_write(**ROW, key="earlier", value=1)
