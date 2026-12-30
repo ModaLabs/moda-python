@@ -40,16 +40,23 @@ def end_with_error(span: Span, error: BaseException) -> None:
 
 
 @contextmanager
+def unrecorded_call() -> Iterator[None]:
+    """Keeps the native spans of the requests sent inside, even during a call that is recorded."""
+    token = context_api.attach(context_api.set_value(RECORDED_CALL_KEY, None))
+    try:
+        yield
+    finally:
+        context_api.detach(token)
+
+
+@contextmanager
 def recorded_call(span: Span) -> Iterator[None]:
     """Marks the requests sent inside as recorded by `span`, and ends `span` if sending fails."""
     span_context = span.get_span_context()
     if not (span.is_recording() and span_context.trace_flags.sampled):
-        # Moda does not receive `span`, so it keeps the native one, even inside another recorded call.
-        token = context_api.attach(context_api.set_value(RECORDED_CALL_KEY, None))
-        try:
+        # Moda does not receive `span`, so it keeps the native one.
+        with unrecorded_call():
             yield
-        finally:
-            context_api.detach(token)
         return
     call = RecordedCall(span)
     # `span` is current, so that the native span, and the trace headers sent with the request, are in its trace.

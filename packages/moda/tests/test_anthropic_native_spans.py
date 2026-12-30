@@ -6,6 +6,7 @@ From 1.14.0 the Anthropic SDK also traces its own calls. The lockfile has an old
 
 import asyncio
 import gc
+import importlib
 import importlib.util
 import json
 import threading
@@ -26,6 +27,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+from opentelemetry.semconv_ai import SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
 from opentelemetry.trace import StatusCode
 from traceloop.sdk import Moda
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
@@ -48,11 +50,26 @@ EVENTS = [
      "usage": {"output_tokens": 2}},
     {"type": "message_stop"},
 ]
+# Some versions use httpx2, and only the newest wrap its errors.
+HTTPX = importlib.import_module("httpx2" if importlib.util.find_spec("httpx2") else "httpx")
+READ_ERRORS = (httpx.HTTPError, HTTPX.HTTPError, anthropic.APIConnectionError)
 # Clients this old pass httpx an argument that newer httpx versions removed, unless they are given a client.
 NEEDS_HTTP_CLIENT = tuple(map(int, anthropic.__version__.split(".")[:2])) < (0, 40)
 FINAL_USAGE = {"input_tokens": 30, "output_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10}
 USAGE_EVENTS = [*EVENTS[:4], {**EVENTS[4], "usage": FINAL_USAGE}, EVENTS[5]]
 CUT_EVENTS = EVENTS[:4]
+ITERATION = {"cache_read_input_tokens": 2, "cache_creation_input_tokens": 1, "output_tokens": 4}
+# Two samplings and a compaction, which the top-level counts leave out.
+ITERATIONS_USAGE = {"input_tokens": 10, "output_tokens": 4, "iterations": [
+    {"type": "message", "input_tokens": 10, **ITERATION},
+    {"type": "compaction", "input_tokens": 50, **ITERATION},
+    {"type": "message", "input_tokens": 20, **ITERATION},
+]}
+ITERATIONS_EVENTS = [
+    {**EVENTS[0], "message": {**EVENTS[0]["message"], "usage": {
+        **ITERATIONS_USAGE, "iterations": ITERATIONS_USAGE["iterations"][:1]}}},
+    *EVENTS[1:4], {**EVENTS[4], "usage": ITERATIONS_USAGE}, EVENTS[5],
+]
 TOOL_EVENTS = [
     EVENTS[0],
     {"type": "content_block_start", "index": 0,
@@ -76,13 +93,18 @@ class FakeAnthropic(BaseHTTPRequestHandler):
             body = json.dumps({"type": "error", "error": {"type": "overloaded_error", "message": "busy: Say hello"}})
         elif request.get("stream"):
             content_type = "text/event-stream"
-            events = {"tool": TOOL_EVENTS, "usage": USAGE_EVENTS, "cut": CUT_EVENTS}.get(request["model"], EVENTS)
+            events = {"tool": TOOL_EVENTS, "usage": USAGE_EVENTS, "cut": CUT_EVENTS,
+                      "iterations": ITERATIONS_EVENTS}.get(request["model"], EVENTS)
             body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
         self.send_response(status)
         self.send_header("content-type", content_type)
         stalls = request["model"] == "stalls"
-        self.send_header("content-length", str(len(body)))
+        # A body shorter than its content-length is a connection that broke.
+        self.send_header("content-length", str(len(body) + (request["model"] == "breaks")))
         self.end_headers()
+        if request["model"] == "slow":
+            self.wfile.flush()
+            time.sleep(0.5)
         self.wfile.write(body.encode()[:body.index("event: message_delta") if stalls else None])
         if stalls:
             self.wfile.flush()
@@ -263,6 +285,93 @@ def test_streaming_response_without_a_stream(exporter, client, async_client):
 
     asyncio.run(call())
     assert_one_complete_span(exporter)
+
+
+def test_streaming_response_is_left_for_the_caller_to_read(exporter, client, async_client):
+    params = {**PARAMS, "model": "slow"}
+    with client.messages.with_streaming_response.create(**params) as response:
+        assert not response.http_response.is_closed
+        assert not exporter.get_finished_spans()
+        assert b"".join(response.iter_bytes()) == json.dumps(MESSAGE).encode()
+    assert_one_complete_span(exporter)
+    exporter.clear()
+
+    async def call(read):
+        async with async_client.messages.with_streaming_response.create(**params) as response:
+            assert not response.http_response.is_closed
+            assert not exporter.get_finished_spans()
+            if read:
+                assert (await response.json())["id"] == "msg_1"
+
+    asyncio.run(call(read=True))
+    assert_one_complete_span(exporter)
+    exporter.clear()
+    asyncio.run(call(read=False))
+    assert_one_complete_span(exporter, output=None)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_failed_read_of_a_raw_response(exporter, client, async_client, stream):
+    params = {**PARAMS, "model": "breaks", "stream": stream}
+    with pytest.raises(READ_ERRORS):
+        with client.messages.with_streaming_response.create(**params) as response:
+            list(response.iter_bytes())
+
+    async def call():
+        async with async_client.messages.with_streaming_response.create(**params) as response:
+            async for _ in response.iter_lines():
+                pass
+
+    with pytest.raises(READ_ERRORS):
+        asyncio.run(call())
+    if stream:  # the response itself is dropped while its lines are read
+        with pytest.raises(READ_ERRORS):
+            for _ in client.messages.with_raw_response.create(**params).http_response.iter_lines():
+                pass
+    spans = exporter.get_finished_spans()
+    assert [span.status.status_code for span in spans] == [StatusCode.ERROR] * (3 if stream else 2)
+
+
+def test_usage_of_a_beta_call_that_samples_more_than_once(exporter, client, async_client, monkeypatch):
+    monkeypatch.setitem(MESSAGE, "usage", ITERATIONS_USAGE)
+    params = {**PARAMS, "model": "iterations"}
+    messages = resource(client, "beta.messages")
+    messages.create(**params)
+    list(messages.create(**params, stream=True))
+    asyncio.run(async_client.beta.messages.create(**params))
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 3
+    for span in spans:
+        assert span.attributes["gen_ai.usage.input_tokens"] == 36
+        assert span.attributes["gen_ai.usage.output_tokens"] == 8
+        assert span.attributes["gen_ai.usage.cache_read_input_tokens"] == 4
+        assert span.attributes["anthropic.usage.compaction.input_tokens"] == 53
+        assert span.attributes["anthropic.usage.compaction.output_tokens"] == 4
+
+
+@pytest.mark.skipif(not SDK_TRACES_ITSELF, reason="this anthropic version has no spans of its own")
+def test_native_span_of_a_suppressed_call_inside_another_is_kept(exporter, client, async_client):
+    """The outer native span may not reach Moda, as when it is not sampled, and then the inner one is the first."""
+    outer = trace.get_tracer("moda").start_span("anthropic.chat")
+
+    def suppressed(call):
+        with recorded_call(outer):
+            token = attach(set_value(SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY, True))
+            try:
+                call()
+            finally:
+                detach(token)
+
+    def stream():
+        with client.messages.stream(**PARAMS) as events:
+            assert events.get_final_text() == "Hello"
+
+    for call in (lambda: client.messages.create(**PARAMS), stream,
+                 lambda: asyncio.run(async_client.messages.create(**PARAMS))):
+        exporter.clear()
+        suppressed(call)
+        assert [span.name for span in exporter.get_finished_spans()] == ["anthropic.messages.create"]
+    outer.end()
 
 
 def test_a_raw_stream_has_no_final_message_helpers(client, async_client):

@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 import traceback
+from typing import Dict
 from importlib.metadata import version
 
 from opentelemetry import context as context_api
@@ -28,6 +29,9 @@ def set_span_attribute(span, name, value):
 # Named differently, or missing, across versions of opentelemetry-semantic-conventions-ai.
 CACHE_READ_INPUT_TOKENS = "gen_ai.usage.cache_read_input_tokens"
 CACHE_CREATION_INPUT_TOKENS = "gen_ai.usage.cache_creation_input_tokens"
+# The names Anthropic's SDK uses on its own span.
+COMPACTION_INPUT_TOKENS = "anthropic.usage.compaction.input_tokens"
+COMPACTION_OUTPUT_TOKENS = "anthropic.usage.compaction.output_tokens"
 
 
 def should_send_prompts():
@@ -215,6 +219,36 @@ def shared_metrics_attributes(response):
         GenAIAttributes.GEN_AI_SYSTEM: GEN_AI_SYSTEM_ANTHROPIC,
         GenAIAttributes.GEN_AI_RESPONSE_MODEL: model,
     }
+
+
+def usage_totals(usage) -> Dict[str, int]:
+    """The token counts of a `usage`, and those of the compactions, which are not part of the others.
+
+    A beta call can sample more than once. Its `iterations` then have the tokens of each.
+    """
+
+    def total(entries, field):
+        return sum(_get(entry, field) or 0 for entry in entries)
+
+    iterations = _get(usage, "iterations") or []
+    sampled = [entry for entry in iterations if _get(entry, "type") in ("message", "fallback_message")] or [usage]
+    compactions = [entry for entry in iterations if _get(entry, "type") == "compaction"]
+    input_fields = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    return {
+        **{field: total(sampled, field) for field in (*input_fields, "output_tokens")},
+        "compaction_input_tokens": sum(total(compactions, field) for field in input_fields),
+        "compaction_output_tokens": total(compactions, "output_tokens"),
+    }
+
+
+def _get(value, name):
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
+def set_compaction_attributes(span, totals: Dict[str, int]) -> None:
+    if totals["compaction_input_tokens"] or totals["compaction_output_tokens"]:
+        set_span_attribute(span, COMPACTION_INPUT_TOKENS, totals["compaction_input_tokens"])
+        set_span_attribute(span, COMPACTION_OUTPUT_TOKENS, totals["compaction_output_tokens"])
 
 
 @dont_throw

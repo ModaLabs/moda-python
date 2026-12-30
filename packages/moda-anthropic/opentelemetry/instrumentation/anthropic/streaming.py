@@ -12,6 +12,7 @@ from opentelemetry.instrumentation.anthropic.event_emitter import (
 from opentelemetry.instrumentation.anthropic.recorded_call import (
     end_with_error,
     recorded_call,
+    unrecorded_call,
 )
 from opentelemetry.instrumentation.anthropic.span_utils import (
     set_streaming_response_attributes,
@@ -22,9 +23,11 @@ from opentelemetry.instrumentation.anthropic.utils import (
     count_prompt_tokens_from_request,
     dont_throw,
     error_metrics_attributes,
+    set_compaction_attributes,
     set_span_attribute,
     shared_metrics_attributes,
     should_emit_events,
+    usage_totals,
 )
 from opentelemetry.metrics import Counter, Histogram
 from opentelemetry.semconv._incubating.attributes import (
@@ -69,7 +72,8 @@ def _process_response_item(item, complete_response):
         if item.usage:
             # Totals so far, which replace those in message_start. One that is left out has not changed.
             totals = {name: value for name, value in dict(item.usage).items() if value is not None}
-            complete_response["usage"] = {**complete_response.get("usage", {}), **totals}
+            # The iterations of message_start would not have the tokens sampled since.
+            complete_response["usage"] = {**complete_response.get("usage", {}), "iterations": None, **totals}
     elif item.type == "message_stop":
         complete_response["finished"] = True
 
@@ -83,12 +87,9 @@ def _set_token_usage(
     token_histogram: Histogram = None,
     choice_counter: Counter = None,
 ):
-    cache_read_tokens = (
-        complete_response.get("usage", {}).get("cache_read_input_tokens", 0) or 0
-    )
-    cache_creation_tokens = (
-        complete_response.get("usage", {}).get("cache_creation_input_tokens", 0) or 0
-    )
+    totals = usage_totals(complete_response.get("usage", {}))
+    cache_read_tokens = totals["cache_read_input_tokens"]
+    cache_creation_tokens = totals["cache_creation_input_tokens"]
 
     input_tokens = prompt_tokens + cache_read_tokens + cache_creation_tokens
     total_tokens = input_tokens + completion_tokens
@@ -100,6 +101,7 @@ def _set_token_usage(
     set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
     set_span_attribute(span, CACHE_READ_INPUT_TOKENS, cache_read_tokens)
     set_span_attribute(span, CACHE_CREATION_INPUT_TOKENS, cache_creation_tokens)
+    set_compaction_attributes(span, totals)
 
     set_span_attribute(
         span, GenAIAttributes.GEN_AI_RESPONSE_MODEL, complete_response.get("model")
@@ -186,12 +188,12 @@ class _RecordedStream(ObjectProxy):
         if self._complete_response.get("usage") or Config.enrich_token_usage:
             try:
                 if usage := self._complete_response.get("usage"):
-                    prompt_tokens = usage.get("input_tokens", 0) or 0
+                    prompt_tokens = usage_totals(usage)["input_tokens"]
                 else:
                     prompt_tokens = count_prompt_tokens_from_request(self._instance, self._kwargs)
 
                 if usage := self._complete_response.get("usage"):
-                    completion_tokens = usage.get("output_tokens", 0) or 0
+                    completion_tokens = usage_totals(usage)["output_tokens"]
                 else:
                     completion_content = ""
                     if self._complete_response.get("events"):
@@ -446,15 +448,112 @@ class AnthropicAsyncStream(_RecordedStream):
             return item
 
 
+class UnreadCall:
+    """A call whose response the caller has not read. Its span ends as the body is read, fails or is closed.
+
+    It has no reference to the response, so a response that is dropped ends the span too.
+    """
+
+    def __init__(self, span, http_response, exception_counter, record=None):
+        self._span = span
+        self._exception_counter = exception_counter
+        # Records the decoded JSON body, when the response is not a stream.
+        self._record = record
+        self._response_type, self._headers = type(http_response), http_response.headers
+        self._chunks = []
+        # Set when the caller parses a stream, which then ends the span.
+        self.parsed = False
+        self.error = None
+        self._ended = False
+        http_response.stream = _RecordedBody(http_response.stream, self)
+
+    def received(self, chunk):
+        if self._record is not None:
+            self._chunks.append(chunk)
+
+    def failed(self, error):
+        self.error = error
+        self.end()
+
+    def end(self):
+        if self.parsed or self._ended:
+            return
+        self._ended = True
+        if self.error is not None:
+            if self._exception_counter:
+                self._exception_counter.add(1, attributes=error_metrics_attributes(self.error))
+            end_with_error(self._span, self.error)
+            return
+        if self._chunks:
+            try:
+                # A response decompresses its content.
+                body = self._response_type(200, headers=self._headers, content=b"".join(self._chunks))
+                self._record(body.json())
+            except Exception as e:  # the caller can close it halfway
+                logger.debug("Failed to record a response body, error: %s", e)
+        if self._span.is_recording():
+            self._span.set_status(Status(StatusCode.OK))
+            self._span.end()
+
+    def __del__(self):
+        try:
+            self.end()
+        except Exception:
+            pass  # not fully constructed
+
+
+class _RecordedBody(ObjectProxy):
+    """The body of a response, which every way to read the response goes through"""
+
+    def __init__(self, body, call):
+        super().__init__(body)
+        self._self_call = call
+
+    def __iter__(self):
+        try:
+            for chunk in self.__wrapped__:
+                self._self_call.received(chunk)
+                yield chunk
+        except GeneratorExit:  # the caller stops reading
+            raise
+        except BaseException as e:
+            self._self_call.failed(e)
+            raise
+
+    async def __aiter__(self):
+        body = self.__wrapped__.__aiter__()
+        try:
+            async for chunk in body:
+                self._self_call.received(chunk)
+                yield chunk
+        except GeneratorExit:  # the caller stops reading
+            raise
+        except BaseException as e:  # a cancelled read is a failed one too
+            self._self_call.failed(e)
+            raise
+        finally:
+            if hasattr(body, "aclose"):
+                await body.aclose()
+
+    def close(self):
+        self._self_call.end()
+        return self.__wrapped__.close()
+
+    async def aclose(self):
+        self._self_call.end()
+        return await self.__wrapped__.aclose()
+
+
 class DeferredStreamResponse(ObjectProxy):
     """The response of `with_raw_response` or `with_streaming_response`, whose `parse()` returns the stream
 
-    The span ends with that stream, or with the response when the caller reads the bytes itself.
+    The span ends with that stream, or with the body when the caller reads the bytes itself.
     """
 
-    def __init__(self, span, response, *stream_args):
+    def __init__(self, span, response, call, *stream_args):
         super().__init__(response)
         self._self_span = span
+        self._self_call = call
         self._self_stream_args = stream_args
         self._self_stream = None
 
@@ -476,6 +575,7 @@ class DeferredStreamResponse(ObjectProxy):
             self._self_stream = AnthropicStream(self._self_span, parsed, *self._self_stream_args)
         else:
             return parsed
+        self._self_call.parsed = True
         return self._self_stream
 
     def __getattr__(self, name):
@@ -484,24 +584,29 @@ class DeferredStreamResponse(ObjectProxy):
             return value
 
         def close():
-            self._finish()
+            if self._self_stream is not None:
+                self._self_stream._complete_instrumentation(self._self_call.error)
             return value()
 
         return close
 
-    def _finish(self):
-        if self._self_stream is not None:
-            self._self_stream._complete_instrumentation()
-        elif self._self_span.is_recording():
-            self._self_span.set_status(Status(StatusCode.OK))
-            self._self_span.end()
 
-    def __del__(self):
-        try:
-            if self._self_stream is None:  # a stream can outlive its response
-                self._finish()
-        except Exception:
-            pass  # not fully constructed
+class UnrecordedStreamManager(ObjectProxy):
+    """What `messages.stream()` returns when Moda is told not to record it: it sends the request when entered"""
+
+    def __enter__(self):
+        with unrecorded_call():
+            return self.__wrapped__.__enter__()
+
+    async def __aenter__(self):
+        with unrecorded_call():
+            return await self.__wrapped__.__aenter__()
+
+    def __exit__(self, *exc_info):
+        return self.__wrapped__.__exit__(*exc_info)
+
+    async def __aexit__(self, *exc_info):
+        return await self.__wrapped__.__aexit__(*exc_info)
 
 
 class WrappedMessageStreamManager:
