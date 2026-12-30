@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
+import moda
 from moda.vapi.parser import extract_turns, normalize_payload
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 PAYLOAD = json.loads((Path(__file__).parent / "end_of_call_report.json").read_text())["payload"]
 
@@ -48,3 +54,72 @@ def test_older_latencies_belong_to_turns_and_documented_ones_to_replies():
 def test_the_first_entry_that_names_a_turn_is_used():
     first, second = {"turnIndex": 1, "modelLatency": 5}, {"turnIndex": 1, "modelLatency": 6}
     assert _timings([{}, first, second]) == [None, first]
+
+
+def test_older_latencies_without_a_total_belong_to_turns_too():
+    older = [{"modelLatency": 10}, {"modelLatency": 20}]
+    assert _timings(older) == older
+    assert _timings([{"modelLatency": 10}]) == [None, {"modelLatency": 10}]
+
+
+@pytest.mark.parametrize("junk", ["junk", 7, {"junk": 1}, ["junk"], []])
+def test_unreadable_latencies_in_the_call_do_not_hide_those_beside_it(junk):
+    payload = copy.deepcopy(PAYLOAD)
+    report = payload["message"]
+    report["call"]["artifact"] = {"performanceMetrics": {"turnLatencies": junk, "modelLatencyAverage": 9}}
+    before = copy.deepcopy(payload)
+
+    metrics = normalize_payload(payload)["call"]["artifact"]["performanceMetrics"]
+    assert metrics["turnLatencies"] == report["artifact"]["performanceMetrics"]["turnLatencies"]
+    assert metrics["modelLatencyAverage"] == 9
+    assert payload == before
+
+
+@pytest.fixture
+def record(monkeypatch):
+    def run(report):
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+        moda.process_vapi_end_of_call_report({"message": {"type": "end-of-call-report", **report}})
+        return {span.name: span for span in exporter.get_finished_spans()}
+
+    return run
+
+
+@pytest.mark.parametrize("messages", [None, [], ["junk"], "junk"])
+def test_openai_formatted_messages_are_used_when_there_are_no_others(record, messages):
+    formatted = [
+        {"role": "system", "content": "Be brief"},
+        {"role": "assistant", "content": "Hello"},
+        {"role": "user", "content": "Hi"},
+    ]
+    report = {
+        "artifact": {"messages": messages, "messagesOpenAIFormatted": formatted},
+        "transcript": [{"role": "user", "message": "Not this"}],
+    }
+    spans = record(report)
+    assert spans["vapi.turn.0"].attributes["llm.completions.0.content"] == "Hello"
+    assert spans["vapi.user.0"].attributes["llm.prompts.0.content"] == "Hi"
+    assert len(spans) == 3
+
+
+@pytest.mark.parametrize("unusable", [[], ["junk"], None])
+def test_the_latency_of_an_empty_turn_is_not_given_to_a_later_tool(record, unusable):
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "", "tool_calls": unusable},
+        {"role": "user", "content": "Hello?"},
+        {"role": "assistant", "content": "Looking", "tool_calls": [{"id": "1", "function": {"name": "lookup"}}]},
+    ]
+    latencies = [{"turnIndex": 0, "modelLatency": 10}, {"turnIndex": 1, "modelLatency": 20}]
+    spans = record({"artifact": {"messages": messages, "performanceMetrics": {"turnLatencies": latencies}}})
+    assert spans["vapi.turn.1"].attributes["vapi.turn.model_latency_ms"] == 20
+    assert "vapi.turn.model_latency_ms" not in spans["vapi.tool.lookup"].attributes
+
+
+def test_a_cost_type_that_cannot_be_encoded_does_not_lose_the_export(record):
+    spans = record({"call": {"id": "c", "costs": [{"type": "od\ud83dd\n", "cost": 1}]}})
+    assert spans["vapi.call"].attributes["vapi.cost.od?d?"] == 1
+    assert encode_spans(list(spans.values())).SerializeToString()

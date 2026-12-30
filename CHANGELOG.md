@@ -13,6 +13,7 @@
   tool results, the last thing a caller says, and words said more than once.
 - `TRACELOOP_TRACE_CONTENT=false` now applies to Vapi calls too.
 - Vapi latencies are no longer shifted by one when the assistant speaks first.
+- A Vapi report whose only messages are in `artifact.messagesOpenAIFormatted` keeps them.
 - Vapi's charge for voicemail detection is no longer added to the voice cost.
 
 ### Changed

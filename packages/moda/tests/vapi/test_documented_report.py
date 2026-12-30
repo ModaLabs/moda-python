@@ -203,7 +203,8 @@ class TestMalformedReports:
                 # What is left names where the call went.
                 assert spans == ["vapi.call", "vapi.transfer"], path
             elif path == ("message", "artifact", "messages"):
-                assert spans == ["vapi.call", "vapi.transfer", "vapi.transfer"], path
+                # The OpenAI-formatted copy, which in the fixture is only the greeting.
+                assert spans == ["vapi.call", "vapi.turn.0", "vapi.transfer", "vapi.transfer"], path
             elif path == ("message", "artifact", "transfers"):
                 assert spans == baseline[:-1], path
             else:

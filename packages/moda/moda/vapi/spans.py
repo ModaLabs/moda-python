@@ -58,7 +58,7 @@ _CLOCK_SKEW_MS = 300_000
 
 # Moda stores a message at this instant plus its `moda.message_order` in seconds.
 _ORDER_EPOCH_MS = 1_577_836_800_000  # 2020-01-01
-_MAX_SPAN_NAME = 128
+_MAX_NAME = 128
 
 
 def is_end_of_call_report(payload: dict[str, Any]) -> bool:
@@ -197,7 +197,7 @@ class _CallRecorder:
             attributes["moda.external_message_id"] = f"vapi:{self._report_id}:{self._messages}"
             self._messages += 1
         span = self._tracer.start_span(
-            _span_name(name), context=self._parent_context, kind=SpanKind.INTERNAL, start_time=start_ns
+            _one_line(name), context=self._parent_context, kind=SpanKind.INTERNAL, start_time=start_ns
         )
         _set_attributes(span, {**self._identity, **attributes})
         span.set_status(StatusCode.OK)
@@ -211,7 +211,8 @@ class _CallRecorder:
         if kind == "turn":
             if not entry["content"]:
                 # An assistant message that is only tool calls: they have spans of their own.
-                self._pending_latency = _latency_attributes(entry["turn"])
+                if any(isinstance(call, dict) for call in entry["turn"]["assistantMessage"].get("tool_calls") or []):
+                    self._pending_latency = _latency_attributes(entry["turn"])
                 return
             turn = entry["turn"]
             name = f"vapi.turn.{turn['index']}"
@@ -256,9 +257,9 @@ def _encodable(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
-def _span_name(name: str) -> str:
-    """A tool's name can be any text. Its span's name is one short line."""
-    return "".join(char if char.isprintable() else "?" for char in name[:_MAX_SPAN_NAME])
+def _one_line(name: str) -> str:
+    """A name of a span or an attribute, as one short line. The report's part of it can be any text."""
+    return "".join(char if char.isprintable() else "?" for char in name[:_MAX_NAME])
 
 
 def _set_attributes(span: Span, attributes: dict[str, Any]) -> None:
@@ -278,7 +279,7 @@ def _set_call_attributes(span: Span, call: dict[str, Any], send_content: bool) -
         "vapi.call.ended_at": as_identifier(call.get("endedAt")),
     }
     for cost_type, amount in extract_costs(call.get("costs")).items():
-        attributes[f"vapi.cost.{cost_type}"] = amount
+        attributes[_one_line(f"vapi.cost.{cost_type}")] = amount
 
     analysis = as_dict(extract_analysis(call))
     if send_content:

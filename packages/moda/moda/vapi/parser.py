@@ -76,6 +76,8 @@ def _records(value: Any) -> list[Any]:
 # How the fields that can be in two places are read. Any other field is used as it is.
 _READERS: dict[str, Callable[[Any], Any]] = {
     "messages": _records,
+    "messagesOpenAIFormatted": _records,
+    "turnLatencies": _records,
     "transfers": _records,
     "costs": _records,
     "performanceMetrics": as_dict,
@@ -123,11 +125,17 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
     call = _with_defaults(report.get("call"), {key: report.get(key) for key in _CALL_FIELDS})
     customer = _with_defaults(call.get("customer"), report.get("customer"))
     artifact = _with_defaults(call.get("artifact"), report.get("artifact"))
+    metrics = [as_dict(owner.get("artifact")).get("performanceMetrics") for owner in (call, report)]
+    if any(as_dict(item) for item in metrics):
+        artifact["performanceMetrics"] = _with_defaults(*metrics)
     analysis = _with_defaults(call.get("analysis"), report.get("analysis"))
     analysis = _with_defaults(analysis, {key: report.get(key) for key in ("summary", "structuredData")})
 
-    # If the artifact has no messages, use a transcript of {role, message} entries.
-    if not as_list(artifact.get("messages")):
+    # If the artifact has no messages, use its copy of them without times, or else
+    # a transcript of {role, message} entries.
+    if not _records(artifact.get("messages")) and _records(artifact.get("messagesOpenAIFormatted")):
+        artifact["messages"] = artifact["messagesOpenAIFormatted"]
+    if not _records(artifact.get("messages")):
         transcript = [entry for entry in as_list(report.get("transcript")) if as_dict(entry).get("role")]
         if transcript:
             artifact["messages"] = [
@@ -193,15 +201,29 @@ def _normalize_messages(artifact: Any) -> list[dict[str, Any]]:
     return [_normalize_message(message) for message in messages if isinstance(message, dict)]
 
 
+def _count_replies(messages: list[dict[str, Any]]) -> int:
+    """How many times the assistant answered the caller."""
+    replies = 0
+    waiting = False
+    for message in messages:
+        if message["role"] == "user":
+            waiting = True
+        elif message["role"] == "assistant" and message["content"] and waiting:
+            replies += 1
+            waiting = False
+    return replies
+
+
 class _Latencies:
     """Finds the latency of each assistant turn.
 
     An entry can name its turn. Vapi's documented entries do not: there is one
     for each reply to the caller, so an opening greeting has none. The older
-    shape, which has `totalLatency`, has one for each assistant turn.
+    shape has one for each assistant turn. It has `totalLatency`, or else shows
+    by having more entries than there are replies.
     """
 
-    def __init__(self, artifact: Any) -> None:
+    def __init__(self, artifact: Any, messages: list[dict[str, Any]]) -> None:
         entries = as_dict(as_dict(artifact).get("performanceMetrics")).get("turnLatencies")
         self._entries: list[Any] = [as_dict(entry) for entry in as_list(entries)]
         self._by_turn: dict[float, VapiTurnLatency] = {}
@@ -209,9 +231,14 @@ class _Latencies:
             named_turn = as_number(entry.get("turnIndex"))
             if named_turn is not None:
                 self._by_turn.setdefault(named_turn, entry)
-        self._one_per_turn = bool(self._by_turn) or any(
-            as_number(entry.get("totalLatency")) is not None for entry in self._entries
+        self._one_per_turn = (
+            bool(self._by_turn)
+            or self._has("totalLatency")
+            or (not self._has("turnLatency") and len(self._entries) > _count_replies(messages))
         )
+
+    def _has(self, field: str) -> bool:
+        return any(as_number(entry.get(field)) is not None for entry in self._entries)
 
     def find(self, turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
         if turn_index in self._by_turn:
@@ -255,7 +282,7 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
         result. System messages are left out.
     """
     messages = _normalize_messages(artifact)
-    latencies = _Latencies(artifact)
+    latencies = _Latencies(artifact, messages)
     results: dict[str, str] = {
         message["tool_call_id"]: message["content"]
         for message in messages
@@ -424,4 +451,4 @@ def get_turn_timing(
     turns = extract_turns(artifact)
     if 0 <= turn_index < len(turns):
         return turns[turn_index].get("timing")
-    return _Latencies(artifact).find(turn_index, turn_index)
+    return _Latencies(artifact, _normalize_messages(artifact)).find(turn_index, turn_index)
