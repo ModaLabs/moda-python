@@ -343,6 +343,24 @@ async def test_stream_that_stops_without_an_ending(api, only_span):
     assert only_span().status.status_code is StatusCode.ERROR
 
 
+async def test_stream_that_stops_before_its_first_event(api, only_span):
+    assert await api.read(await api.create(Events(), stream=True)) == []
+    assert only_span().attributes["gen_ai.prompt.0.content"] == "Hello"
+    assert only_span().attributes["error.type"] == "stream_interrupted"
+    assert only_span().status.status_code is StatusCode.ERROR
+
+
+@pytest.mark.parametrize("still_open", [False, True])
+async def test_streamed_text_is_kept_when_the_response_fails_later(api, only_span, still_open):
+    stream = await api.create(streamed(COMPLETED, "Hi", background=True), stream=True, **BACKGROUND)
+    await first_events(api, stream, 2)
+    if not still_open:
+        await api.result(stream.close())
+    await api.retrieve(FAILED)
+    assert only_span().status.status_code is StatusCode.ERROR
+    assert only_span().attributes["gen_ai.completion.0.content"] == "Hi"
+
+
 async def test_stream_that_the_app_closes_early(api, only_span):
     stream = await api.create(streamed(COMPLETED, "Hi"), stream=True)
     await first_events(api, stream, 2)
@@ -382,6 +400,34 @@ async def test_polls_from_many_threads_record_one_span(server, api, only_span):
     with ThreadPoolExecutor(8) as pool:
         assert len(list(pool.map(client.responses.retrieve, ["resp_1"] * 16))) == 16
     only_span()
+
+
+async def test_late_answer_to_a_poll_does_not_change_the_outcome(server, api, only_span, monkeypatch):
+    await api.create(QUEUED, **BACKGROUND)
+    client = OpenAI(api_key="test", base_url=str(api.client.base_url), max_retries=0)
+    waiting, go_on = threading.Event(), threading.Event()
+    read, set_data_attributes = responses_wrappers._read, responses_wrappers.set_data_attributes
+
+    def slow_read(response, *args):
+        if response.status == "queued":
+            waiting.set()
+            assert go_on.wait(10)
+        return read(response, *args)
+
+    def let_the_other_poll_finish(*args):
+        go_on.set()
+        late.result(10)
+        set_data_attributes(*args)
+
+    monkeypatch.setattr(responses_wrappers, "_read", slow_read)
+    monkeypatch.setattr(responses_wrappers, "set_data_attributes", let_the_other_poll_finish)
+    with ThreadPoolExecutor(1) as pool:
+        server.replies.append(QUEUED)
+        late = pool.submit(client.responses.retrieve, "resp_1")
+        assert waiting.wait(10)
+        await api.retrieve(FAILED)
+    assert only_span().status.description == "it broke"
+    assert only_span().attributes["llm.response.finish_reason"] == "failed"
 
 
 async def test_uncollected_background_responses_are_bounded(api, span_exporter, monkeypatch):

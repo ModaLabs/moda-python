@@ -248,6 +248,27 @@ class TracedData(pydantic.BaseModel):
 
 # Background responses that have not ended yet, by base URL and response ID.
 responses: dict[tuple[str, str], TracedData] = {}
+# Held to add, change or take out an entry. Whoever takes one out owns it, and
+# nobody else may change it. Reentrant, because a stream that is garbage
+# collected can need it in a thread that already holds it.
+_responses_lock = threading.RLock()
+
+
+def _update_pending(traced: TracedData, **fields: Any) -> None:
+    """Change a pending response, unless it has been taken out to be recorded."""
+    with _responses_lock:
+        if responses.get(traced.key) is traced:
+            for name, value in fields.items():
+                setattr(traced, name, value)
+
+
+def _claim(traced: TracedData) -> bool:
+    """Take out a pending response to record it. Only one caller gets it."""
+    with _responses_lock:
+        if responses.get(traced.key) is not traced:
+            return False
+        del responses[traced.key]
+        return True
 
 
 def get_tools_from_kwargs(kwargs: dict) -> list[ToolParam]:
@@ -700,8 +721,9 @@ def _add_response(traced: TracedData, response: Response, streamed_text: str) ->
         traced.error = {"code": _field(error, "code"), "message": _field(error, "message")}
     elif _field(response, "status") not in (*PENDING_STATUSES, "failed"):
         traced.error = None  # what broke a stream did not stop the response
-    traced.output_text = streamed_text
-    traced.output_text = _field(response, "output_text") or streamed_text
+    # A response that failed can come without the text that a stream already gave.
+    traced.output_text = streamed_text or traced.output_text
+    traced.output_text = _field(response, "output_text") or traced.output_text
 
 
 def _record(
@@ -755,12 +777,12 @@ def _wait_for(traced: TracedData, response: Response) -> None:
     """Keep a background response's request until the app sees how it ended."""
     traced.response_id = response.id
     traced.status = response.status
-    responses[traced.key] = traced
-    # Over the limit, record the oldest as it is, without its final output.
-    for key in list(responses)[:-MAX_PENDING_RESPONSES]:
-        oldest = responses.pop(key, None)
-        if oldest is not None:
-            _record(oldest)
+    with _responses_lock:
+        responses[traced.key] = traced
+        oldest = [responses.pop(key) for key in list(responses)[:-MAX_PENDING_RESPONSES]]
+    # Over the limit, record the oldest as they are, without their final output.
+    for entry in oldest:
+        _record(entry)
 
 
 @dont_throw
@@ -813,8 +835,8 @@ def _on_collect(instance, args: tuple, kwargs: dict, response: Any) -> Optional[
         return
     status = _field(parsed, "status")
     if status in PENDING_STATUSES:
-        traced.status, traced.error = status, None
-    elif responses.pop(key, None) is not None:  # else another thread got here first
+        _update_pending(traced, status=status, error=None)
+    elif _claim(traced):  # else another thread got here first
         _record(traced, parsed)
 
 
@@ -1005,6 +1027,8 @@ class ResponseStream(ObjectProxy):
         kind = getattr(chunk, "type", None)
         if kind == "response.output_text.delta":
             self._output_text += chunk.delta or ""
+            if self._pending:
+                self._save_text()
         elif kind == "error":
             self._stream_error = {"code": _field(chunk, "code"), "message": _field(chunk, "message")}
 
@@ -1021,6 +1045,13 @@ class ResponseStream(ObjectProxy):
             self._pending = True
             _wait_for(self._traced_data, response)
 
+    def _save_text(self):
+        """Keep the text with the pending response, for whoever records it. A
+        stream that was resumed has only the rest of it, so the longest stays."""
+        _update_pending(
+            self._traced_data, output_text=max(self._output_text, self._traced_data.output_text or "", key=len)
+        )
+
     @dont_throw
     def _finish(self, exception=None, exhausted=False):
         """Record the response once: when it ends, or the stream breaks or is let go of"""
@@ -1030,19 +1061,21 @@ class ResponseStream(ObjectProxy):
             self._cleanup_completed = True
 
         traced = self._traced_data
-        if self._stream_error:
-            traced.error = self._stream_error
         if self._pending and not self._ended:
             # It goes on without this stream. Keep what there is, in case the app never collects it.
+            error = self._stream_error
             if exception is not None:
-                traced.error = {"code": exception.__class__.__name__, "message": str(exception)}
-            traced.output_text = self._output_text or traced.output_text
+                error = {"code": exception.__class__.__name__, "message": str(exception)}
+            if error:
+                _update_pending(traced, error=error)
             return
-        if self._pending and responses.pop(traced.key, None) is None:
+        if self._pending and not _claim(traced):
             return
+        if self._stream_error:
+            traced.error = self._stream_error
         if exhausted and not self._ended:
             traced.status = _field(self._last_response, "status")
-            if traced.status in PENDING_STATUSES:
+            if traced.status is None or traced.status in PENDING_STATUSES:
                 traced.error = traced.error or {
                     "code": "stream_interrupted", "message": "The stream stopped before the response ended"
                 }
