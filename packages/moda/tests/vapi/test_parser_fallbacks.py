@@ -15,9 +15,10 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 PAYLOAD = json.loads((Path(__file__).parent / "end_of_call_report.json").read_text())["payload"]
+SYSTEM_ONLY = [{"role": "system", "message": "Be brief"}]
 
 
-@pytest.mark.parametrize("junk", ["junk", 7, True, {"junk": 1}, ["junk"], 10**400])
+@pytest.mark.parametrize("junk", ["junk", 7, True, {"junk": 1}, ["junk"], [{"junk": 1}], SYSTEM_ONLY, 10**400])
 def test_a_wrong_type_in_the_call_does_not_hide_the_field_beside_it(junk):
     payload = copy.deepcopy(PAYLOAD)
     report = payload["message"]
@@ -59,10 +60,10 @@ def test_the_first_entry_that_names_a_turn_is_used():
 def test_older_latencies_without_a_total_belong_to_turns_too():
     older = [{"modelLatency": 10}, {"modelLatency": 20}]
     assert _timings(older) == older
-    assert _timings([{"modelLatency": 10}]) == [None, {"modelLatency": 10}]
+    assert _timings([{"modelLatency": 10}]) == [{"modelLatency": 10}, None]
 
 
-@pytest.mark.parametrize("junk", ["junk", 7, {"junk": 1}, ["junk"], []])
+@pytest.mark.parametrize("junk", ["junk", 7, {"junk": 1}, ["junk"], [{"junk": 1}], []])
 def test_unreadable_latencies_in_the_call_do_not_hide_those_beside_it(junk):
     payload = copy.deepcopy(PAYLOAD)
     report = payload["message"]
@@ -88,7 +89,7 @@ def record(monkeypatch):
     return run
 
 
-@pytest.mark.parametrize("messages", [None, [], ["junk"], "junk"])
+@pytest.mark.parametrize("messages", [None, [], ["junk"], "junk", [{"junk": 1}], SYSTEM_ONLY])
 def test_openai_formatted_messages_are_used_when_there_are_no_others(record, messages):
     formatted = [
         {"role": "system", "content": "Be brief"},
@@ -117,6 +118,18 @@ def test_the_latency_of_an_empty_turn_is_not_given_to_a_later_tool(record, unusa
     spans = record({"artifact": {"messages": messages, "performanceMetrics": {"turnLatencies": latencies}}})
     assert spans["vapi.turn.1"].attributes["vapi.turn.model_latency_ms"] == 20
     assert "vapi.turn.model_latency_ms" not in spans["vapi.tool.lookup"].attributes
+
+
+@pytest.mark.parametrize("result", [{"result": ""}, {"content": ""}])
+def test_an_empty_tool_result_still_answers_its_call(record, result):
+    """Moda stores no message without content."""
+    call = {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "function": {"name": "hold"}}]}
+    spans = record({"artifact": {"messages": [call, {"role": "tool", "toolCallId": "1", **result}]}})
+    attributes = spans["vapi.tool_result.hold"].attributes
+    assert (attributes["llm.prompts.0.content"], attributes["llm.prompts.0.tool_call_id"]) == ('""', "1")
+
+    missing = record({"artifact": {"messages": [call, {"role": "tool", "toolCallId": "1", "result": None}]}})
+    assert "vapi.tool_result.hold" not in missing
 
 
 def test_a_cost_type_that_cannot_be_encoded_does_not_lose_the_export(record):

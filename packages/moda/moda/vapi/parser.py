@@ -22,6 +22,15 @@ from moda.vapi.types import (
 # Vapi says "bot"; the OpenAI-style shape says "assistant".
 _ASSISTANT_ROLES = ("assistant", "bot")
 _TOOL_RESULT_ROLES = ("tool", "function", "tool_call_result")
+_LATENCIES = (
+    "modelLatency",
+    "voiceLatency",
+    "transcriberLatency",
+    "endpointingLatency",
+    "turnLatency",
+    "totalLatency",
+)
+_TRANSFER_FIELDS = ("destination", "fromAssistant", "toAssistant", "mode", "status", "transcript")
 
 # Fields Vapi puts beside `call` that belong to the call.
 _CALL_FIELDS = ("startedAt", "endedAt", "endedReason", "cost", "costs")
@@ -69,17 +78,37 @@ def as_json(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, default=str)
 
 
-def _records(value: Any) -> list[Any]:
-    return [item for item in as_list(value) if as_dict(item)]
+# A list is only as good as its records: one that Moda can read nothing from must
+# not hide a copy that it can.
+def _messages(value: Any) -> list[Any]:
+    found = [_normalize_message(item) for item in as_list(value) if isinstance(item, dict)]
+    return [
+        message
+        for message in found
+        if message["role"] in ("user", "assistant", "tool", "tool_calls")
+        and (message["content"] or message.get("is_empty_result") or any(map(as_dict, message["tool_calls"])))
+    ]
+
+
+def _latencies(value: Any) -> list[Any]:
+    return [item for item in as_list(value) if any(as_number(as_dict(item).get(key)) is not None for key in _LATENCIES)]
+
+
+def _transfers(value: Any) -> list[Any]:
+    return [item for item in as_list(value) if any(as_dict(item).get(key) for key in _TRANSFER_FIELDS)]
+
+
+def _costs(value: Any) -> list[Any]:
+    return [item for item in as_list(value) if as_number(as_dict(item).get("cost")) is not None]
 
 
 # How the fields that can be in two places are read. Any other field is used as it is.
 _READERS: dict[str, Callable[[Any], Any]] = {
-    "messages": _records,
-    "messagesOpenAIFormatted": _records,
-    "turnLatencies": _records,
-    "transfers": _records,
-    "costs": _records,
+    "messages": _messages,
+    "messagesOpenAIFormatted": _messages,
+    "turnLatencies": _latencies,
+    "transfers": _transfers,
+    "costs": _costs,
     "performanceMetrics": as_dict,
     "cost": as_number,
     "startedAt": as_identifier,
@@ -133,9 +162,9 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     # If the artifact has no messages, use its copy of them without times, or else
     # a transcript of {role, message} entries.
-    if not _records(artifact.get("messages")) and _records(artifact.get("messagesOpenAIFormatted")):
+    if not _messages(artifact.get("messages")) and _messages(artifact.get("messagesOpenAIFormatted")):
         artifact["messages"] = artifact["messagesOpenAIFormatted"]
-    if not _records(artifact.get("messages")):
+    if not _messages(artifact.get("messages")):
         transcript = [entry for entry in as_list(report.get("transcript")) if as_dict(entry).get("role")]
         if transcript:
             artifact["messages"] = [
@@ -145,7 +174,7 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     # The report names where the call went even when it has no transfer records.
     destination = as_dict(report.get("destination")) or as_dict(call.get("destination"))
-    if destination and not as_list(artifact.get("transfers")):
+    if destination and not _transfers(artifact.get("transfers")):
         artifact["transfers"] = [{"destination": destination}]
 
     for key, value in (("customer", customer), ("artifact", artifact), ("analysis", analysis)):
@@ -191,6 +220,7 @@ def _normalize_message(raw: dict[str, Any]) -> dict[str, Any]:
     elif role in _TOOL_RESULT_ROLES or tool_call_id:
         role = "tool"
         text = as_json(raw.get("result")) or text or as_json(raw.get("content"))
+        message["is_empty_result"] = not text and "" in (raw.get("result"), raw.get("content"))
 
     message.update(role=role, content=text, tool_calls=tool_calls, tool_call_id=tool_call_id)
     return message
@@ -201,29 +231,15 @@ def _normalize_messages(artifact: Any) -> list[dict[str, Any]]:
     return [_normalize_message(message) for message in messages if isinstance(message, dict)]
 
 
-def _count_replies(messages: list[dict[str, Any]]) -> int:
-    """How many times the assistant answered the caller."""
-    replies = 0
-    waiting = False
-    for message in messages:
-        if message["role"] == "user":
-            waiting = True
-        elif message["role"] == "assistant" and message["content"] and waiting:
-            replies += 1
-            waiting = False
-    return replies
-
-
 class _Latencies:
     """Finds the latency of each assistant turn.
 
     An entry can name its turn. Vapi's documented entries do not: there is one
-    for each reply to the caller, so an opening greeting has none. The older
-    shape has one for each assistant turn. It has `totalLatency`, or else shows
-    by having more entries than there are replies.
+    for each reply to the caller, so an opening greeting has none. They have a
+    `turnLatency`. Without it they are the older shape, one for each assistant turn.
     """
 
-    def __init__(self, artifact: Any, messages: list[dict[str, Any]]) -> None:
+    def __init__(self, artifact: Any) -> None:
         entries = as_dict(as_dict(artifact).get("performanceMetrics")).get("turnLatencies")
         self._entries: list[Any] = [as_dict(entry) for entry in as_list(entries)]
         self._by_turn: dict[float, VapiTurnLatency] = {}
@@ -231,14 +247,8 @@ class _Latencies:
             named_turn = as_number(entry.get("turnIndex"))
             if named_turn is not None:
                 self._by_turn.setdefault(named_turn, entry)
-        self._one_per_turn = (
-            bool(self._by_turn)
-            or self._has("totalLatency")
-            or (not self._has("turnLatency") and len(self._entries) > _count_replies(messages))
-        )
-
-    def _has(self, field: str) -> bool:
-        return any(as_number(entry.get(field)) is not None for entry in self._entries)
+        documented = any(as_number(entry.get("turnLatency")) is not None for entry in self._entries)
+        self._one_per_turn = bool(self._by_turn) or not documented
 
     def find(self, turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
         if turn_index in self._by_turn:
@@ -282,7 +292,7 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
         result. System messages are left out.
     """
     messages = _normalize_messages(artifact)
-    latencies = _Latencies(artifact, messages)
+    latencies = _Latencies(artifact)
     results: dict[str, str] = {
         message["tool_call_id"]: message["content"]
         for message in messages
@@ -332,6 +342,9 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
                 result["name"] = name
             if message["tool_call_id"]:
                 result["tool_call_id"] = message["tool_call_id"]
+                if message["is_empty_result"]:
+                    # Moda stores no message without content, and the call would look unanswered.
+                    result["content"] = '""'
             timeline.append(result)
 
         if role in ("assistant", "tool_calls"):
@@ -451,4 +464,4 @@ def get_turn_timing(
     turns = extract_turns(artifact)
     if 0 <= turn_index < len(turns):
         return turns[turn_index].get("timing")
-    return _Latencies(artifact, _normalize_messages(artifact)).find(turn_index, turn_index)
+    return _Latencies(artifact).find(turn_index, turn_index)

@@ -354,9 +354,9 @@ class TestShapes:
     def test_latencies_belong_to_replies(self):
         """Vapi has no latency for a greeting, unless an entry names its turn."""
         turns = [{"role": role, "message": "Hello"} for role in ("bot", "user", "bot")]
-        documented = {"messages": turns, "performanceMetrics": {"turnLatencies": [{"modelLatency": 5}]}}
+        documented = {"messages": turns, "performanceMetrics": {"turnLatencies": [{"turnLatency": 5}]}}
         assert get_turn_timing(documented, 0) is None
-        assert get_turn_timing(documented, 1) == {"modelLatency": 5}
+        assert get_turn_timing(documented, 1) == {"turnLatency": 5}
 
         named = {"messages": turns, "performanceMetrics": {"turnLatencies": [{"turnIndex": 0, "modelLatency": 5}]}}
         assert get_turn_timing(named, 0) == {"turnIndex": 0, "modelLatency": 5}
@@ -381,7 +381,7 @@ class TestShapes:
             return {span.name: span.attributes.get("vapi.turn.model_latency_ms") for span in messages(spans)}
 
         tool = {"vapi.user.0": None, "vapi.tool.lookup": None, "vapi.tool_result.lookup": None}
-        spans = record(report({"content": None}, {"modelLatency": 5}))
+        spans = record(report({"content": None}, {"modelLatency": 5, "turnLatency": 5}))
         assert latencies(spans) == {**tool, "vapi.turn.1": 5}
         spans = record(report({"content": None}, {"turnIndex": 0, "modelLatency": 5}))
         assert latencies(spans) == {**tool, "vapi.tool.lookup": 5, "vapi.turn.1": None}
