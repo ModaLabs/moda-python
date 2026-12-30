@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import httpx
@@ -220,6 +221,106 @@ def test_the_key_comes_from_the_argument_then_the_environment(make, ingest, erro
     assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
 
 
+@pytest.fixture
+def init(ingest, exporter, monkeypatch):
+    """What moda.init leaves behind for the trace exporter, without starting a second tracer."""
+    from traceloop.sdk.tracing.tracing import TracerWrapper
+
+    def configure(headers, endpoint=None):
+        monkeypatch.setattr(TracerWrapper, "headers", headers)
+        monkeypatch.setattr(TracerWrapper, "endpoint", endpoint or f"{ingest.url}/v1/traces")
+
+    return configure
+
+
+def test_snapshots_and_files_use_the_headers_of_the_traces(make, ingest, errors, init, monkeypatch):
+    monkeypatch.setenv("MODA_API_KEY", "another-tenant")
+    init({"authorization": "Bearer test-key", "X-Route": "eu", "content-type": "x"})
+    snapshots = make(api_key=None, endpoint=None)
+    snapshots.capture("t", conversation_id="c", state=PAGE)
+    assert snapshots.flush() and errors == [] and len(ingest.requests) == 2
+    for _, _, headers, _ in ingest.requests:
+        headers = {name.lower(): value for name, value in headers.items()}
+        assert headers["x-route"] == "eu" and headers["content-type"] == "application/json"
+    # The same ingest given explicitly is still the traces' own.
+    make(api_key=None).capture("u", conversation_id="c")
+    assert snapshots.flush() and errors == []
+
+
+def test_an_explicit_key_wins_over_the_headers_of_the_traces(make, ingest, errors, init):
+    init({"Authorization": "Bearer another-tenant"})
+    snapshots = make()
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and errors == []
+
+
+def test_another_endpoint_does_not_get_the_headers_of_the_traces(make, ingest, errors, init, monkeypatch):
+    init({"Authorization": "Bearer secret-header"}, "https://elsewhere.invalid/v1/traces")
+    monkeypatch.setattr("moda.turn_snapshot._snapshots._client", lambda: None)
+    snapshots = make(api_key=None)
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and ingest.requests == []
+    assert "API key" in errors[0] and "secret-header" not in errors[0]
+
+
+def test_headers_from_the_environment(make, ingest, errors, monkeypatch):
+    monkeypatch.setenv("MODA_API_KEY", "another-tenant")
+    monkeypatch.setenv("MODA_BASE_URL", f"{ingest.url}/v1/traces")
+    monkeypatch.setenv("MODA_HEADERS", "authorization=Bearer%20test-key")
+    snapshots = make(api_key=None, endpoint=None)  # before moda.init, which would use the same ones
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and errors == [] and len(ingest.snapshots) == 1
+
+
+def test_unusable_headers_are_reported_without_their_values(make, ingest, errors, init):
+    init({"Authorization": "Bearer secret\nheader"})
+    snapshots = make(api_key=None, endpoint=None)
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() and ingest.requests == []
+    assert "headers of moda.init" in errors[0] and "secret" not in errors[0]
+
+
+def test_flush_is_true_when_ingest_refused_the_snapshot(make, ingest, errors):
+    ingest.answer = lambda method, path: 400
+    snapshots = make()
+    snapshots.capture("t", conversation_id="c")
+    assert snapshots.flush() is True and "HTTP 400" in errors[0]
+
+
+def test_racing_uploads_of_one_file_send_it_once(make, ingest, errors):
+    ingest.delay = 0.02
+    snapshots = make()
+    for number in range(20):
+        data = f"image-{number}".encode()
+        barrier = threading.Barrier(8)
+
+        def upload():
+            barrier.wait()
+            snapshots.upload_media(data, "image/png")
+
+        threads = [threading.Thread(target=upload) for _ in range(8)]
+        [thread.start() for thread in threads]
+        [thread.join() for thread in threads]
+    assert snapshots.flush() and errors == [] and len(ingest.files) == 20
+
+
+def test_a_file_is_claimed_where_it_is_found_unsent(make, ingest, errors, monkeypatch):
+    """A second upload that starts and finishes before the first is queued does not repeat it."""
+    snapshots = make()
+    start, nested = _upload.Ingest._start, []
+
+    def paused(self, sha256, file):
+        if not nested:
+            nested.append(True)
+            snapshots.upload_media(b"image", "image/png")
+            assert _upload.background.flush(5)
+        return start(self, sha256, file)
+
+    monkeypatch.setattr(_upload.Ingest, "_start", paused)
+    snapshots.upload_media(b"image", "image/png")
+    assert snapshots.flush() and len(ingest.files) == 1
+
+
 def test_failures_are_logged_without_a_callback(make, ingest, caplog):
     ingest.answer = lambda method, path: 400
     snapshots = make(on_error=None)
@@ -238,8 +339,6 @@ def test_flush_waits_only_for_what_came_before_it(make, ingest):
     def keep_going(error=None):
         if time.monotonic() < stop:
             _upload.background.submit(lambda: time.sleep(0.01), 0)
-
-    import threading
 
     def busy():
         while time.monotonic() < stop:
@@ -333,14 +432,18 @@ def test_a_forked_child_sends_its_own_and_not_its_parents(ingest):
         ingest,
         """
         import os, moda
-        from moda.turn_snapshot import _upload
+        from moda.turn_snapshot import _snapshots, _upload
         snapshots = moda.TurnSnapshots("server")
         snapshots.capture("warm", conversation_id="c")
         moda.flush()
-        _upload.background._changed.acquire()  # as if a worker held it at the fork
+        snapshots.record_tool_list("mcp", "server", [{"name": "listed"}])
+        locks = [_upload.background._changed, _snapshots._lock, _snapshots._hashing]
+        for lock in locks:
+            lock.acquire()  # as if other threads held them at the fork
         child = os.fork()
         if child:
-            _upload.background._changed.release()
+            for lock in locks:
+                lock.release()
         snapshots.capture("child" if child == 0 else "parent", conversation_id="c")
         moda.flush()
         if child == 0:

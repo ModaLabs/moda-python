@@ -27,6 +27,11 @@ def canonical_json(value: Any) -> str:
     return "".join(out)
 
 
+def utf16_length(text: str) -> int:
+    """The length JavaScript gives a string, which is how ingest counts its limits."""
+    return len(_utf16(text)) // 2
+
+
 def sha256_hex(data: str | bytes) -> str:
     return hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()
 

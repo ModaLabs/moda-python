@@ -12,6 +12,7 @@ import decimal
 import enum
 import json
 import pathlib
+import re
 import uuid
 from typing import Any, Callable, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
@@ -30,6 +31,11 @@ def json_text(value: Any, *, tool_list: bool = False) -> str:
 def why(error: BaseException) -> str:
     """What went wrong, without repeating anything a customer's own serializer put in its message."""
     return str(error) if isinstance(error, NotJson) else type(error).__name__
+
+
+def one_line(text: Any) -> str:
+    """Text from outside, safe to put in a message: a line break in it could forge a log line."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", " ", str(text))[:256]
 
 
 def _default(value: Any) -> Any:
@@ -121,7 +127,7 @@ def direct_tools(tools: Any, report: Callable[[str], None]) -> List[DirectTool]:
         try:
             text = json_text(schema)
         except Exception as error:
-            report(f'Moda turn snapshot recorded tool "{name}" without its schema: {why(error)}')
+            report(f'Moda turn snapshot recorded tool "{one_line(name)}" without its schema: {why(error)}')
             text = "{}"
         found.append(DirectTool(name, description if isinstance(description, str) else None, text))
     return found

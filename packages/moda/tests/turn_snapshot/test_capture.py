@@ -308,6 +308,98 @@ def test_nothing_is_sent_when_moda_is_disabled(make, ingest, errors, monkeypatch
     assert ingest.requests == [] and errors == []
 
 
+def test_small_fields_stay_inline_when_references_would_not_fit(make, ingest, errors):
+    flags = {f"flag_{number}": True for number in range(1000)}
+    tools = [{"name": f"tool_{number}"} for number in range(500)]
+    snapshots = make()
+    snapshots.capture("t", conversation_id="c", tools=tools, state={**flags, "page": "x" * 5000})
+    assert snapshots.flush() and errors == []
+    (body,) = ingest.snapshots
+    truncated = body["state"].pop("$truncated")
+    assert body["state"].pop("page") == {"$artifact": {"sha256": sha256_hex(canonical_json("x" * 5000))}}
+    assert body["state"] == flags
+    assert truncated == {"tools": {"total": 500, "kept": len(body["tools"])}} and len(body["tools"]) > 200
+    assert len(ingest.files) == 1  # nothing is uploaded for the attempt that did not fit
+
+
+def test_everything_a_waiting_snapshot_holds_counts(make, ingest, errors, monkeypatch):
+    monkeypatch.setattr(_upload, "MAX_WAITING_BYTES", 4000)
+    long = "x" * 5000
+    snapshots = make(tool_source=lambda name: long if name == "sourced" else None)
+    snapshots.capture("1", conversation_id="c", tools=[{"name": "t", "description": long}])
+    snapshots.capture("2", conversation_id="c", tools=[{"name": long}])
+    snapshots.capture("3", conversation_id="c", tools=[{"name": "sourced"}])
+    snapshots.capture("4", conversation_id="c", state={long: 1})
+    snapshots.record_recall(long, ["m"], [1], conversation_id="c")
+    snapshots.capture("5", conversation_id="c")
+    snapshots.record_recall("q", [long], [1], conversation_id="c")
+    snapshots.capture("6", conversation_id="c")
+    assert snapshots.flush() and ingest.requests == []
+    assert len(errors) == 6 and all("too much is waiting" in error for error in errors)
+
+
+def test_a_tool_list_counts_once_and_its_old_versions_too(make, ingest, errors, monkeypatch):
+    monkeypatch.setattr(_upload, "MAX_WAITING_BYTES", 20_000)
+    monkeypatch.setattr(_upload.Ingest, "upload", lambda *args: True)  # files have a limit of their own
+    ingest.delay = 0.3
+    snapshots = make()
+
+    def listed(version):
+        return [{"name": f"v{version}", "description": "x" * 6000}]
+
+    snapshots.record_tool_list("mcp", "large", [{"name": "large", "description": "x" * 30_000}])
+    for turn in range(5):
+        snapshots.capture(f"large-{turn}", conversation_id="c")
+    assert errors == []  # over the limit on its own, and shared by all five
+    snapshots.record_tool_list("mcp", "large", listed(1))
+    snapshots.capture("replaced", conversation_id="c")
+    assert len(errors) == 1 and "too much is waiting" in errors[0]
+    _upload.background.flush(10)
+    assert _upload.background._shared == {} and _upload.background._bytes == 0
+    snapshots.capture("later", conversation_id="c")
+    assert len(errors) == 1
+    snapshots.flush()
+
+
+def test_a_tool_list_nested_too_deep_keeps_the_previous_one(make, ingest, errors):
+    deep = {}
+    for _ in range(250):
+        deep = {"properties": deep}
+    snapshots = make()
+    snapshots.record_tool_list("mcp", "s", [{"name": "good"}])
+    snapshots.record_tool_list("mcp", "s", [{"name": "bad", "inputSchema": deep}])
+    snapshots.record_tool_list("mcp", "other", [{"name": "bad", "inputSchema": deep}])
+    assert len(errors) == 2 and all("nested deeper than 200" in error for error in errors)
+    snapshots.capture("1", conversation_id="c")
+    snapshots.capture("2", conversation_id="c")
+    assert snapshots.flush() and len(errors) == 2
+    assert [[tool["name"] for tool in body["tools"]] for body in ingest.snapshots] == [["good"], ["good"]]
+
+
+def test_limits_on_text_count_as_ingest_does(make, ingest, errors):
+    fits, too_long = "\U0001f600" * 256, "\U0001f600" * 257
+    make(fits, commit=fits[:32]).capture(fits, conversation_id=fits, trace_id=fits)
+    assert _upload.flush() and errors == [] and len(ingest.snapshots) == 1
+    make().capture("t", conversation_id=too_long)
+    make(too_long)
+    make(commit=fits[:33])
+    assert len(errors) == 3
+
+
+def test_names_in_errors_cannot_forge_a_log_line(make, ingest, errors):
+    name = "user\r\n2026-01-01 ERROR\u2028approved"
+    snapshots = make()
+    deep = "leaf"
+    for _ in range(300):
+        deep = [deep]
+    tools = [{"name": name, "parameters": object()}]
+    for value in (object(), deep, 2**60):
+        snapshots.capture("t", conversation_id="c", tools=tools, state={name: value})
+    snapshots.flush()
+    assert len(errors) == 6 and not any(set(error) & set("\r\n\u2028") for error in errors)
+    assert name in ingest.snapshots[0]["state"]
+
+
 def test_mcp_tool_lists_leave_out_unset_fields(make, ingest, errors):
     class McpTool(pydantic.BaseModel):
         name: str

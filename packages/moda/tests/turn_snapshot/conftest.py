@@ -11,13 +11,17 @@ import pytest
 
 from moda.turn_snapshot import _upload
 from traceloop.sdk.context import set_conversation_id_value
+from traceloop.sdk.tracing.tracing import TracerWrapper
 
 
 def rejection(body):
     """Why ingest would refuse a snapshot, or None. The wire format's field rules."""
 
+    def units(value):
+        return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
     def text(value, limit=512):
-        return isinstance(value, str) and 0 < len(value) <= limit
+        return isinstance(value, str) and 0 < units(value) <= limit
 
     if len(body) > 64 * 1024:
         return "too_large"
@@ -29,7 +33,7 @@ def rejection(body):
             return f"invalid_{field}"
     if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", snapshot["occurredAt"]):
         return "invalid_occurredAt"
-    if len(snapshot["commit"]) > 64 or not isinstance(snapshot["continuation"], bool):
+    if units(snapshot["commit"]) > 64 or not isinstance(snapshot["continuation"], bool):
         return "invalid_commit"
     for tool in snapshot["tools"]:
         if not text(tool["name"], 10**6) or not re.fullmatch("[0-9a-f]{64}", tool["schemaHash"]):
@@ -146,8 +150,12 @@ def ingest():
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    for name in ("MODA_API_KEY", "TRACELOOP_API_KEY", "MODA_BASE_URL", "TRACELOOP_BASE_URL"):
-        monkeypatch.delenv(name, raising=False)
+    for name in ("API_KEY", "BASE_URL", "HEADERS"):
+        monkeypatch.delenv(f"MODA_{name}", raising=False)
+        monkeypatch.delenv(f"TRACELOOP_{name}", raising=False)
+    # What an earlier test's moda.init left behind.
+    monkeypatch.setattr(TracerWrapper, "headers", {})
+    monkeypatch.setattr(TracerWrapper, "endpoint", None)
     monkeypatch.setattr(_upload, "RETRY_DELAY_SECONDS", 0.0)
     set_conversation_id_value(None)
     _upload._ingests.clear()

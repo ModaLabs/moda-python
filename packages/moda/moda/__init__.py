@@ -208,7 +208,7 @@ def _rules_headers(headers: Any) -> dict[str, str] | None:
 
 
 def flush() -> None:
-    """Flush all pending telemetry data."""
+    """Flush all pending telemetry data. Turn snapshots that are lost are reported to their `on_error`."""
     try:
         if _moda_instance:
             _moda_instance.flush()

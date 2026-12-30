@@ -3,7 +3,7 @@
 Three parts, each usable on its own:
 
 - `Background` runs jobs on a few daemon threads and can be flushed;
-- `Ingest` makes requests to one endpoint with one API key;
+- `Ingest` makes requests to one endpoint with one set of credentials;
 - `Ingest.upload` stores a file once per SHA-256 (`PUT /v1/files/<sha256>`) and
   keeps what failed so it can be sent again.
 
@@ -17,16 +17,16 @@ import atexit
 import json
 import logging
 import os
-import re
 import threading
 import time
 from collections import OrderedDict, deque
-from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 import httpx
 
 from moda.experiments._rules import USER_AGENT, _suppress_instrumentation
+from moda.turn_snapshot._inputs import one_line
 
 Report = Callable[[Exception], None]
 
@@ -34,7 +34,7 @@ THREAD_NAME = "moda-turn-snapshot"
 WORKERS = 4
 #: An idle worker thread ends after this long; the next job starts another.
 IDLE_SECONDS = 10.0
-#: Content waiting to be sent, and separately content kept for a retry, at most.
+#: Content waiting to be sent, and separately content that waiting jobs share, and content kept for a retry, at most.
 MAX_WAITING_BYTES = 64 * 1024 * 1024
 MAX_WAITING_JOBS = 10_000
 #: How long a script that never calls flush may be held at exit.
@@ -57,10 +57,17 @@ MAX_RETRIES_PER_PASS = 20
 # ------------------------------------------------------------------ background
 
 
+class Shared:
+    """Content that many jobs can refer to. It is counted once while any of them waits."""
+
+    size = 0
+
+
 class _Job(NamedTuple):
     run: Callable[[], None]
     size: int
     ticket: int
+    shared: Sequence[Shared]
 
 
 class Background:
@@ -81,15 +88,23 @@ class Background:
         self._threads = 0
         self._idle = 0
         self._bytes = 0
+        self._shared: Dict[Shared, int] = {}  # -> jobs that refer to it
         self._last_ticket = 0
         self._open: Dict[int, int] = {}  # ticket -> jobs not finished
         self._current = threading.local()
 
-    def submit(self, run: Callable[[], None], size: int, *, urgent: bool = False) -> bool:
+    def submit(
+        self, run: Callable[[], None], size: int, *, urgent: bool = False, shared: Sequence[Shared] = ()
+    ) -> bool:
         """Queue a job. False when too much is waiting or no thread can be started."""
         with self._changed:
             waiting = len(self._urgent) + len(self._ordinary)
             if waiting >= MAX_WAITING_JOBS or self._bytes + size > MAX_WAITING_BYTES:
+                return False
+            # The first job always gets its shared content, or a large tool list would block every
+            # snapshot. The limit is on how much more is kept, such as replaced versions of a list.
+            added = sum(item.size for item in shared if item not in self._shared)
+            if added and self._shared and added + sum(item.size for item in self._shared) > MAX_WAITING_BYTES:
                 return False
             if self._idle <= waiting and self._threads < WORKERS:
                 try:
@@ -104,7 +119,9 @@ class Background:
                 ticket = self._last_ticket
             self._open[ticket] = self._open.get(ticket, 0) + 1
             self._bytes += size
-            (self._urgent if urgent else self._ordinary).append(_Job(run, size, ticket))
+            for item in shared:
+                self._shared[item] = self._shared.get(item, 0) + 1
+            (self._urgent if urgent else self._ordinary).append(_Job(run, size, ticket, shared))
             self._changed.notify_all()
             return True
 
@@ -134,13 +151,20 @@ class Background:
                     pass  # jobs report their own failures
                 finally:
                     self._current.ticket = None
-                    with self._changed:
-                        self._bytes -= job.size
-                        self._open[job.ticket] -= 1
-                        if not self._open[job.ticket]:
-                            del self._open[job.ticket]
-                        self._changed.notify_all()
+                    self._finish(job)
                     del job
+
+    def _finish(self, job: _Job) -> None:
+        with self._changed:
+            self._bytes -= job.size
+            for item in job.shared:
+                self._shared[item] -= 1
+                if not self._shared[item]:
+                    del self._shared[item]
+            self._open[job.ticket] -= 1
+            if not self._open[job.ticket]:
+                del self._open[job.ticket]
+            self._changed.notify_all()
 
 
 background = Background()
@@ -170,11 +194,11 @@ class _File(NamedTuple):
 
 
 class Ingest:
-    """One ingest endpoint with one API key, and the files sent to it."""
+    """One ingest endpoint with one set of credentials, and the files sent to it."""
 
-    def __init__(self, base: str, api_key: str) -> None:
+    def __init__(self, base: str, credentials: Mapping[str, str]) -> None:
         self._base = base
-        self._api_key = api_key
+        self._credentials = credentials
         self._sent: "OrderedDict[str, float]" = OrderedDict()
         self._reset()
 
@@ -193,15 +217,11 @@ class Ingest:
         """The status and Moda's reason. Tries once more after a 5xx or a network error, then raises."""
         with self._lock:
             if self._client is None:
-                # Redirects are not followed: one would carry the API key to another address.
+                # Redirects are not followed: one would carry the credentials to another address.
                 self._client = httpx.Client(follow_redirects=False)
             client = self._client
-        sent = {
-            **headers,
-            "Authorization": f"Bearer {self._api_key}",
-            "User-Agent": USER_AGENT,
-            "Accept-Encoding": "identity",
-        }
+        sent = httpx.Headers(dict(self._credentials))
+        sent.update({**headers, "User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
         for last_try in (False, True):
             try:
                 with client.stream(method, self._base + path, content=body, headers=sent, timeout=timeout) as response:
@@ -226,6 +246,7 @@ class Ingest:
             if failed is not None and now - failed.tried < RETRY_INTERVAL_SECONDS:
                 return failed.data is not None
             created = failed.created if failed is not None and failed.data is not None else now
+            self._claim(sha256)
         return self._start(sha256, _File(data, content_type, report, timeout, created, now))
 
     def retry(self, *, wait: bool = True) -> None:
@@ -241,6 +262,7 @@ class Ingest:
                     self._drop(sha256)
                 elif failed.data is not None and len(due) < MAX_RETRIES_PER_PASS:
                     if not wait or now - failed.tried >= RETRY_INTERVAL_SECONDS:
+                        self._claim(sha256)
                         due.append((sha256, failed))
         for sha256, failed in due:
             self._start(sha256, failed)
@@ -250,13 +272,13 @@ class Ingest:
         with self._lock:
             return any(failed.data is not None for failed in self._failed.values())
 
+    def _claim(self, sha256: str) -> None:
+        """Make a file this caller's to `_start`. Called under the lock that found it needs sending."""
+        self._sending.add(sha256)
+        self._drop(sha256)
+
     def _start(self, sha256: str, file: _File) -> bool:
         data = file.data or b""
-        with self._lock:
-            if sha256 in self._sending:
-                return True
-            self._sending.add(sha256)
-            self._drop(sha256)
         if background.submit(lambda: self._send(sha256, file), len(data)):
             return True
         file.report(RuntimeError("Moda has too many files waiting to upload; keeping this one for a retry"))
@@ -320,10 +342,9 @@ def _read_answer(response: httpx.Response, deadline: float) -> bytes:
 
 def _reason(answer: bytes) -> str:
     try:
-        reason: Any = json.loads(answer).get("reason") or ""
+        return one_line(json.loads(answer).get("reason") or "")
     except Exception:
         return ""
-    return re.sub(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", " ", str(reason))[:256]
 
 
 def _describe(error: Exception) -> str:
@@ -334,18 +355,22 @@ def _describe(error: Exception) -> str:
 
 # --------------------------------------------------------------- whole process
 
-_ingests: Dict[Tuple[str, str], Ingest] = {}
+_ingests: Dict[Tuple[str, frozenset[Tuple[str, str]]], Ingest] = {}
 _ingests_lock = threading.Lock()
 
 
-def ingest_for(base: str, api_key: str) -> Ingest:
-    """One `Ingest` per endpoint and key, so every snapshot recorder shares its uploads."""
+def ingest_for(base: str, credentials: Mapping[str, str]) -> Ingest:
+    """One `Ingest` per endpoint and credentials, so every snapshot recorder shares its uploads."""
     with _ingests_lock:
-        return _ingests.setdefault((base, api_key), Ingest(base, api_key))
+        return _ingests.setdefault((base, frozenset(credentials.items())), Ingest(base, credentials))
 
 
 def flush(timeout: float = FLUSH_SECONDS) -> bool:
-    """Wait for everything in progress, then try once more what failed. False when something was not sent."""
+    """Wait for everything in progress, then try failed files once more.
+
+    True means nothing is left to send or to retry, not that Moda accepted it
+    all: what it refused, and a snapshot that failed twice, went to `report`.
+    """
     deadline = time.monotonic() + timeout
     if not background.flush(timeout):
         return False
