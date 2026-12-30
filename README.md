@@ -272,14 +272,15 @@ A runnable walkthrough of all of this, offline, is in
 ### Anthropic calls without output or tokens
 
 For Anthropic calls through `with_streaming_response`, and for streamed calls
-through `with_raw_response`, Moda records the prompt and the conversation ID, but
-**no output and no tokens**. Your app reads those responses itself, so Moda leaves
-them alone. To record both, use `messages.create()` or `messages.stream()`.
-`with_raw_response` without `stream=True` records both too.
+through `with_raw_response`, Moda records the conversation ID and, when content
+tracing is enabled for the call, the prompt. It records **no output or tokens**.
+Your app reads those responses itself. To record token usage and capture output
+when content tracing is enabled, use `messages.create()`, `messages.stream()`,
+or `with_raw_response` without `stream=True`.
 
 The exception is a `with_streaming_response` call without `stream=True` whose body
 is already in memory when the call returns, for example from a custom HTTP
-transport that buffers it. Moda then records its output and tokens.
+transport that buffers it. Moda then records it like a `messages.create()` call.
 
 ## Environment Variables
 
