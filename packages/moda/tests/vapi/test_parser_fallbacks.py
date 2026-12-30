@@ -68,6 +68,38 @@ def test_older_latencies_belong_to_turns_and_documented_ones_to_replies():
     assert _timings([{"turnLatency": 10}]) == [None, {"turnLatency": 10}]
 
 
+@pytest.mark.parametrize(
+    "marks", [{}, {"endpointingLatency": 0}, {"endpointingLatency": 3, "unmeasured": ["endpointing"]}]
+)
+def test_a_reply_to_a_tool_result_can_have_a_latency_of_its_own(marks):
+    call = {"id": "1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    messages = [
+        {"role": "bot", "message": "Hello"},
+        {"role": "user", "message": "Is it ready?"},
+        {"role": "bot", "message": "One moment"},
+        {"role": "tool_calls", "toolCalls": [call]},
+        {"role": "tool_call_result", "toolCallId": "1", "result": "yes"},
+        {"role": "bot", "message": "It is"},
+        {"role": "user", "message": "Thanks"},
+        {"role": "bot", "message": "Bye"},
+    ]
+    first, last = ({"turnLatency": total, "endpointingLatency": 5} for total in (10, 30))
+    after_tool = {"turnLatency": 20, **marks}
+
+    def timings(*latencies):
+        artifact = {"messages": messages, "performanceMetrics": {"turnLatencies": list(latencies)}}
+        return [turn.get("timing") for turn in extract_turns(artifact)]
+
+    assert timings(first, after_tool, last) == [None, first, after_tool, last]
+    assert timings(first, last) == [None, first, None, last]
+
+
+@pytest.mark.parametrize("cost", [2**63, -(2**63) - 1])
+def test_a_cost_too_large_to_send_does_not_hide_the_one_beside_it(record, cost):
+    spans = record({"call": {"id": "c", "cost": cost}, "cost": 0.019})
+    assert spans["vapi.call"].attributes["vapi.call.cost"] == 0.019
+
+
 def test_the_first_entry_that_names_a_turn_is_used():
     first, second = {"turnIndex": 1, "modelLatency": 5}, {"turnIndex": 1, "modelLatency": 6}
     assert _timings([{}, first, second]) == [None, first]

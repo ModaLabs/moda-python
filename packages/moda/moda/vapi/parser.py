@@ -47,13 +47,12 @@ def as_list(value: Any) -> list[Any]:
 
 
 def as_number(value: Any) -> Optional[float]:
-    """The value if it is a finite number, else None."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    """The value if it is a finite number that OpenTelemetry can send, else None."""
+    if isinstance(value, bool):
         return None
-    try:
-        return value if math.isfinite(value) else None
-    except OverflowError:  # A whole number too large for a float
-        return None
+    if isinstance(value, int):
+        return value if -(2**63) <= value < 2**63 else None
+    return value if isinstance(value, float) and math.isfinite(value) else None
 
 
 def as_identifier(value: Any) -> Optional[str]:
@@ -243,6 +242,9 @@ class _Latencies:
     An entry can name its turn. Vapi's documented entries do not: there is one
     for each reply to the caller, so an opening greeting has none. They have a
     `turnLatency`. Without it they are the older shape, one for each assistant turn.
+
+    What the assistant says after a tool result can have an entry too. Nothing
+    the caller said led to it, so its endpointing is 0 or not measured.
     """
 
     def __init__(self, artifact: Any) -> None:
@@ -255,6 +257,13 @@ class _Latencies:
                 self._by_turn.setdefault(named_turn, entry)
         documented = any(as_number(entry.get("turnLatency")) is not None for entry in self._entries)
         self._one_per_turn = bool(self._by_turn) or not documented
+
+    def is_after_tool(self, reply_index: int) -> bool:
+        """Whether the entry at this position is for a reply to a tool result."""
+        if reply_index >= len(self._entries):
+            return False
+        entry = self._entries[reply_index]
+        return not as_number(entry.get("endpointingLatency")) or "endpointing" in as_list(entry.get("unmeasured"))
 
     def find(self, turn_index: int, reply_index: Optional[int]) -> Optional[VapiTurnLatency]:
         if turn_index in self._by_turn:
@@ -309,6 +318,7 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
     timeline: list[TimelineEntry] = []
     turn_index = tool_index = reply_index = 0
     user_message: Any = None
+    has_new_result = False
 
     for message in messages:
         role = message["role"]
@@ -323,7 +333,9 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
             if user_message is not None:
                 turn["userMessage"] = user_message
             # A message of only tool calls is not the reply yet: that is the next one with text.
-            is_reply = user_message is not None and bool(message["content"])
+            is_reply = bool(message["content"]) and (
+                user_message is not None or (has_new_result and latencies.is_after_tool(reply_index))
+            )
             timing = latencies.find(turn_index, reply_index if is_reply else None)
             if timing is not None:
                 turn["timing"] = timing
@@ -332,8 +344,11 @@ def extract_timeline(artifact: Optional[VapiCallArtifact]) -> list[TimelineEntry
             if is_reply:
                 reply_index += 1
                 user_message = None
+            if message["content"]:
+                has_new_result = False
 
         elif role == "tool":
+            has_new_result = True
             name = as_identifier(message.get("name"))
             if name and not message["tool_call_id"]:
                 # A result that names no call: the call it belongs to is only known from here.
