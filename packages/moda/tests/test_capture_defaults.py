@@ -358,16 +358,18 @@ def pipeline(record_embeddings=False, limits=None):
     ("openai.v1", "openai.embeddings", {"llm.request.type": "embedding"}, True),
     ("cohere", "cohere.embed", {"llm.request.type": "embedding"}, True),
     ("mistralai", "embeddings", {"gen_ai.operation.name": "embeddings"}, True),
+    ("mistralai_sdk_tracer", "embeddings_v1_embeddings_post", {}, True),
+    ("mistralai_sdk_tracer", "chat_completion_v1_chat_completions_post", {}, False),
     ("llamaindex", "get_query_embedding.task", {}, True),
     ("llamaindex", "OpenAI.task", {}, False),
     ("cohere", "cohere.rerank", {"llm.request.type": "rerank"}, False),
     ("openai_v2", "an app's own instrumentation", {"gen_ai.operation.name": "embeddings"}, False),
 ])
 def test_embedding_calls_by_instrumentation(scope, name, attributes, embedding):
+    scope = scope if scope == "mistralai_sdk_tracer" else "opentelemetry.instrumentation." + scope
     for record_embeddings in (False, True):
         provider, moda, own = pipeline(record_embeddings)
-        span = provider.get_tracer("opentelemetry.instrumentation." + scope).start_span(
-            name, attributes=attributes)
+        span = provider.get_tracer(scope).start_span(name, attributes=attributes)
         span.end()
         assert len(moda.get_finished_spans()) == (0 if embedding and not record_embeddings else 1)
         assert len(own.get_finished_spans()) == 1
@@ -508,6 +510,15 @@ def test_a_url_that_cannot_be_parsed_is_left_out():
     span.end()
     sent = moda.get_finished_spans()[0]
     assert (dict(sent.attributes), sent.status.description) == ({}, None)
+
+
+@pytest.mark.parametrize("key", ["http.url", "http.response.header.location"])
+@pytest.mark.parametrize("value", [204, (1, 2), True])
+def test_a_url_that_is_not_text_does_not_break_the_request(key, value):
+    provider, moda, _ = pipeline()
+    provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes={
+        key: value, "http.status_code": 204}).end()
+    assert dict(moda.get_finished_spans()[0].attributes) == {"http.status_code": 204}
 
 
 def test_a_processor_sees_a_start_for_each_end():

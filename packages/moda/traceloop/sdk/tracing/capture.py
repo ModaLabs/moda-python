@@ -48,8 +48,10 @@ def _in_scope(span: ReadableSpan, *scopes: str) -> bool:
 
 
 def _is_embedding_call(span: ReadableSpan) -> bool:
-    """Whether one of our model instruments starts this span for an embedding call. An app's own span is kept."""
+    """Whether a model instrument, or Mistral's SDK, starts this span for an embedding call. An app's own is kept."""
     attributes = span.attributes or {}
+    if _in_scope(span, "mistralai_sdk_tracer"):  # the SDK's own span, which has no attributes yet
+        return span.name.startswith("embeddings_")
     if _in_scope(span, *_EMBEDDING_SCOPES):
         return (
             attributes.get(SpanAttributes.LLM_REQUEST_TYPE) == LLMRequestTypeValues.EMBEDDING.value
@@ -182,8 +184,9 @@ def _is_whole(value: Any, attributes: Any) -> bool:
 
 
 def _is_url(value: Any) -> bool:
+    urls = value if isinstance(value, (list, tuple)) else [value]
     try:
-        return all(urlsplit(url) is not None for url in (value if isinstance(value, (list, tuple)) else [value]))
+        return all(isinstance(url, str) and urlsplit(url) is not None for url in urls)
     except ValueError:  # such as an open bracket in the host
         return False
 
