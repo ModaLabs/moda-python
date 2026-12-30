@@ -11,6 +11,9 @@ from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing import tracing
 from traceloop.sdk.utils import package_check
 
+# EMBEDDINGS selects calls of the others, so it has no instrumentation of its own.
+INSTRUMENTED = [instrument for instrument in Instruments if instrument != Instruments.EMBEDDINGS]
+
 # moda-ai depends on these instrumentations, so a missing one is a broken install.
 REQUIRED = {
     Instruments.ANTHROPIC,
@@ -45,7 +48,7 @@ def init(instrument):
     return tracing.init_instrumentations(False, None, instruments={instrument})
 
 
-@pytest.mark.parametrize("instrument", Instruments)
+@pytest.mark.parametrize("instrument", INSTRUMENTED)
 def test_missing_instrumentation_is_skipped(instrument, import_instrumentation, monkeypatch, caplog):
     monkeypatch.setattr(tracing, "is_package_installed", is_library)
 
@@ -96,7 +99,7 @@ def test_installed_instrumentation_without_its_module_is_reported(
     ImportError("cannot import name 'x'", name="opentelemetry.instrumentation.x"),
     RuntimeError("boom"),
 ], ids=["dependency", "submodule", "base", "name", "other"])
-@pytest.mark.parametrize("instrument", Instruments)
+@pytest.mark.parametrize("instrument", INSTRUMENTED)
 def test_broken_instrumentation_is_reported(instrument, error, import_instrumentation, monkeypatch, caplog):
     monkeypatch.setattr(tracing, "is_package_installed", is_library)
     import_instrumentation.side_effect = error

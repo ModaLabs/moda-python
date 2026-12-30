@@ -59,6 +59,49 @@ client.chat.completions.create(...)
 moda.user_id = None  # clear
 ```
 
+## What Is Recorded
+
+By default, `moda.init` records model calls: those of the LLM providers and agent
+frameworks in `moda.DEFAULT_INSTRUMENTS` whose package is installed. The rest can
+carry your application's data, so it is recorded only when you name it:
+
+| Off by default | `Instruments` |
+|---|---|
+| HTTP calls made with `requests` or `urllib3` | `REQUESTS`, `URLLIB3` |
+| SQL statements (SQLAlchemy) and Redis commands | `PYMYSQL`, `REDIS` |
+| Vector databases | `CHROMA`, `LANCEDB`, `MARQO`, `MILVUS`, `PINECONE`, `QDRANT`, `WEAVIATE` |
+| Embedding calls of the providers and frameworks that are on | `EMBEDDINGS` |
+
+`instruments` **replaces** the defaults, so add to them to keep recording model calls:
+
+```python
+from moda import DEFAULT_INSTRUMENTS, Instruments
+
+# Model calls, plus HTTP and embedding calls
+moda.init("YOUR_MODA_API_KEY", instruments=DEFAULT_INSTRUMENTS | {Instruments.REQUESTS, Instruments.EMBEDDINGS})
+
+# Only OpenAI
+moda.init("YOUR_MODA_API_KEY", instruments={Instruments.OPENAI})
+
+# The defaults without LangChain
+moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
+```
+
+- **`REQUESTS` and `URLLIB3` leave out query strings, fragments and `user:pass@`**,
+  also in error messages. A recorded header ends at its first `?` or `#`. The rest of
+  the address is sent, so a secret in the path is too.
+- **They also add a `traceparent` header to the requests they record.** Without them,
+  a service you call through `requests` or `urllib3` does not continue the trace,
+  unless you use OpenTelemetry's own instrumentation. Chat calls of the OpenAI SDK
+  carry the header either way.
+- **`EMBEDDINGS` also covers metrics.** Without it, embedding calls send neither spans nor metrics.
+  If your app turned Bedrock's instrumentation on before `moda.init`, its embedding calls
+  are still sent. Let Moda turn it on to leave them out.
+- **Spans your app creates itself**, or through OpenTelemetry instrumentation it turns on,
+  are still sent to Moda when both use the same tracer provider. They are sent as recorded:
+  those of `httpx` or `aiohttp`, for example, can contain whole URLs. Only spans of
+  OpenTelemetry's `requests` and `urllib3` instrumentations are always cleaned as above.
+
 ## Experiments
 
 Run an A/B test, a rollout or remote config on anything about your agent: a

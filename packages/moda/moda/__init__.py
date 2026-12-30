@@ -21,7 +21,7 @@ import sys
 from types import ModuleType
 from typing import Any, Optional
 
-from traceloop.sdk import DEFAULT_ENDPOINT, Instruments, Moda
+from traceloop.sdk import DEFAULT_ENDPOINT, DEFAULT_INSTRUMENTS, Instruments, Moda
 from traceloop.sdk.context import (
     set_conversation_id,
     set_user_id,
@@ -120,7 +120,8 @@ def init(
             functions.
         wait_for_rules: Seconds to block here until the first download has
             finished. By default init does not wait.
-        **kwargs: Additional arguments passed to Moda.init()
+        **kwargs: Additional arguments passed to Moda.init(), such as `instruments`:
+            what to record, instead of `moda.DEFAULT_INSTRUMENTS`.
     """
     import logging
 
@@ -281,6 +282,7 @@ __all__ = [
     "get_openclaw_env",
     "trace_openclaw_operation",
     "run_openclaw_cli",
+    "DEFAULT_INSTRUMENTS",
     "Instruments",
     "Moda",
     # Vapi integration

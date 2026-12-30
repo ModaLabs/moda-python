@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from typing import Callable, Dict, List, Optional, Set, Union
+from typing import AbstractSet, Callable, Dict, List, Optional, Set, Union
 from colorama import Fore
 from opentelemetry.sdk.trace import SpanProcessor, ReadableSpan
 from opentelemetry.sdk.trace.sampling import Sampler
@@ -27,7 +27,7 @@ from opentelemetry.util.re import parse_env_headers
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.metrics.metrics import MetricsWrapper
 from traceloop.sdk.logging.logging import LoggerWrapper
-from traceloop.sdk.instruments import Instruments
+from traceloop.sdk.instruments import DEFAULT_INSTRUMENTS, Instruments
 from traceloop.sdk.config import (
     is_content_tracing_enabled,
     is_tracing_enabled,
@@ -76,6 +76,7 @@ __all__ = [
     "compute_conversation_id",
     "set_association_properties",
     "AssociationProperty",
+    "DEFAULT_INSTRUMENTS",
     "Instruments",
     "get_openclaw_otel_config",
     "get_openclaw_env",
@@ -118,7 +119,7 @@ class Moda:
         sampler: Optional[Sampler] = None,
         should_enrich_metrics: bool = True,
         resource_attributes: dict = {},
-        instruments: Optional[Set[Instruments]] = None,
+        instruments: Optional[AbstractSet[Instruments]] = None,
         block_instruments: Optional[Set[Instruments]] = None,
         image_uploader: Optional[ImageUploader] = None,
         span_postprocess_callback: Optional[Callable[[ReadableSpan], None]] = None,
@@ -142,7 +143,9 @@ class Moda:
             sampler: Custom sampler.
             should_enrich_metrics: Whether to enrich metrics with additional data.
             resource_attributes: Additional resource attributes.
-            instruments: Set of instruments to enable.
+            instruments: The instruments to enable, instead of the default ones. To add one, pass
+                DEFAULT_INSTRUMENTS | {Instruments.REQUESTS}. HTTP, SQL, Redis, vector database and
+                embedding calls are recorded only when named here.
             block_instruments: Set of instruments to disable.
             image_uploader: Custom image uploader.
             span_postprocess_callback: Callback for post-processing spans.

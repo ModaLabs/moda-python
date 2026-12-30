@@ -1,5 +1,31 @@
 ## Unreleased
 
+### Changed
+
+- **`moda.init` records only model calls by default.** It used to record every
+  instrumented library it found, including the full URL of each `requests` and
+  `urllib3` call, with any token in it. These are now off until you name them:
+  - `REQUESTS`, `URLLIB3`
+  - `PYMYSQL` (SQLAlchemy), `REDIS`
+  - `CHROMA`, `LANCEDB`, `MARQO`, `MILVUS`, `PINECONE`, `QDRANT`, `WEAVIATE`
+  - Embedding calls and their metrics, with the new `EMBEDDINGS`. This one also
+    applies if you already pass `instruments`: `{Instruments.OPENAI}` no longer
+    includes them.
+
+  To turn some back on, add them to the new `moda.DEFAULT_INSTRUMENTS`. A set
+  without it still replaces the defaults:
+
+  ```python
+  from moda import DEFAULT_INSTRUMENTS, Instruments
+
+  moda.init(api_key, instruments=DEFAULT_INSTRUMENTS | {Instruments.REQUESTS, Instruments.EMBEDDINGS})
+  ```
+
+  `instruments=set(Instruments)` records everything, as before.
+- With `REQUESTS` and `URLLIB3` off, Moda no longer adds a `traceparent` header to
+  those requests. If another service continues your traces from it, turn them back
+  on or use OpenTelemetry's own instrumentation.
+
 ### Fixed
 
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
@@ -12,7 +38,13 @@
   package that supports your version of the library is installed. Moda looked for
   these libraries under the wrong package names, so it never turned them on.
   The watsonx instrumentation needs `ibm-watson-machine-learning` installed next to
-  `ibm-watsonx-ai`.
+  `ibm-watsonx-ai`. Weaviate is a vector database, so you also have to name it.
+
+### Security
+
+- **HTTP calls recorded by `REQUESTS` and `URLLIB3` no longer contain query strings,
+  fragments or `user:pass@`**, in any URL attribute, captured header or error. Stack
+  traces of failed calls keep files and line numbers, without the lines of source code.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
