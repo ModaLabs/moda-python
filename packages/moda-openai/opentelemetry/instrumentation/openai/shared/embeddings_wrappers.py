@@ -25,6 +25,7 @@ from opentelemetry.instrumentation.openai.utils import (
     _with_embeddings_telemetry_wrapper,
     dont_throw,
     is_openai_v1,
+    record_exception,
     should_emit_events,
     should_send_prompts,
     start_as_current_span_async,
@@ -94,7 +95,7 @@ def embeddings_wrapper(
                 exception_counter.add(1, attributes=attributes)
 
             span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-            span.record_exception(e)
+            record_exception(span, e)
             span.set_status(Status(StatusCode.ERROR, str(e)))
             span.end()
 
@@ -159,7 +160,7 @@ async def aembeddings_wrapper(
                 exception_counter.add(1, attributes=attributes)
 
             span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-            span.record_exception(e)
+            record_exception(span, e)
             span.set_status(Status(StatusCode.ERROR, str(e)))
             span.end()
 

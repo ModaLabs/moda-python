@@ -27,6 +27,12 @@
 - When content tracing is off for a request, a failed Responses API call records only
   the type of the error, because its message can repeat the prompt.
 - An `exception_logger` that raises no longer affects the app's OpenAI calls.
+- **Moda no longer records request headers on OpenAI spans.** The `llm.headers`
+  attribute is gone.
+- The base URL on OpenAI spans and metrics no longer includes a login or a query.
+- The stack trace of a failed OpenAI or Anthropic call, or of a function decorated
+  with `@task`, `@workflow` or similar, no longer includes the lower-level errors
+  that caused it. The error itself is recorded as before.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.

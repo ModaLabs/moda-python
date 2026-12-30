@@ -303,11 +303,12 @@ async def test_content_policy_decided_when_the_span_starts(
     "options",
     [
         {"base_url": "http://127.0.0.1:{port}/other/"},
+        {"base_url": "http://other:login@127.0.0.1:{port}/"},
         {"api_key": "other"},
         {"organization": "other"},
         {"default_headers": {"Authorization": "Bearer other"}},
     ],
-    ids=lambda options: next(iter(options)),
+    ids=["path", "login", "key", "organization", "headers"],
 )
 async def test_same_response_id_in_two_accounts(api, server, span_exporter, options):
     if "base_url" in options:
@@ -316,7 +317,8 @@ async def test_same_response_id_in_two_accounts(api, server, span_exporter, opti
     other.client = other.client.with_options(**options)
     await api.create(QUEUED, input="First", **BACKGROUND)
     await other.create(QUEUED, input="Second", **BACKGROUND)
-    assert "Bearer other" not in str(responses_wrappers.responses.keys())
+    pending = str(responses_wrappers.responses.keys())
+    assert "Bearer other" not in pending and "other:login" not in pending
     await other.retrieve(reply("completed", "Answer 2"))
     await api.retrieve(reply("completed", "Answer 1"))
     seen = [

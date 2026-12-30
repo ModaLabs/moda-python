@@ -163,6 +163,12 @@ def dont_throw(func):
     return async_wrapper if asyncio.iscoroutinefunction(func) else sync_wrapper
 
 
+def record_exception(span, exception):
+    """Record an exception without the ones that caused it, which can quote request headers."""
+    stacktrace = traceback.format_exception(type(exception), exception, exception.__traceback__, chain=False)
+    span.record_exception(exception, attributes={"exception.stacktrace": "".join(stacktrace)})
+
+
 def run_async(method):
     try:
         loop = asyncio.get_running_loop()

@@ -37,6 +37,7 @@ from opentelemetry.instrumentation.openai.shared import (
 from opentelemetry.instrumentation.openai.utils import (
     _with_tracer_wrapper,
     dont_throw,
+    record_exception,
     should_send_prompts,
 )
 
@@ -266,7 +267,7 @@ def _scope(instance, kwargs: dict) -> tuple:
     # A key that a function supplies can change between two polls. The function stays.
     names = ["_azure_ad_token_provider", "_azure_ad_token", "workload_identity", "organization", "project"]
     names.append("_api_key_provider" if getattr(client, "_api_key_provider", None) else "api_key")
-    account = [getattr(client, name, None) for name in names]
+    account = [str(getattr(client, "base_url", "")), *(getattr(client, name, None) for name in names)]
     headers = {**(getattr(client, "_custom_headers", None) or {}), **(kwargs.get("extra_headers") or {})}
     account += sorted(
         (name.lower(), str(value)) for name, value in headers.items()
@@ -805,7 +806,7 @@ def _set_outcome(traced: TracedData, span: Span, exception: Optional[BaseExcepti
         span.set_attribute(ERROR_TYPE, name)
         # The message can repeat the prompt.
         if traced.trace_content:
-            span.record_exception(exception)
+            record_exception(span, exception)
         span.set_status(StatusCode.ERROR, str(exception) if traced.trace_content else name)
     elif traced.error or traced.status == "failed":
         error = traced.error or {}
