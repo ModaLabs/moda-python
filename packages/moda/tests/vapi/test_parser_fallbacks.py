@@ -168,6 +168,12 @@ def test_the_plain_transcript_is_kept_when_there_are_no_messages(record, message
     assert "vapi.call.transcript" not in record(report)["vapi.call"].attributes
 
 
+def test_a_tool_message_without_a_result_does_not_replace_the_transcript(record):
+    spans = record({"artifact": {"messages": [{"role": "tool", "name": "lookup"}], "transcript": "User: Hi"}})
+    assert spans["vapi.call"].attributes["vapi.call.transcript"] == "User: Hi"
+    assert "vapi.tool.lookup" in spans
+
+
 def test_the_plain_transcript_is_not_sent_next_to_the_messages(record):
     spans = record({"artifact": {"messages": [{"role": "user", "message": "Hi"}], "transcript": "User: Hi"}})
     assert "vapi.user.0" in spans

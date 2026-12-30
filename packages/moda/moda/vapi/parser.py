@@ -80,7 +80,9 @@ def as_json(value: Any) -> str:
 # A list is only as good as its records: one that Moda can read nothing from must
 # not hide a copy that it can.
 def _messages(value: Any) -> list[Any]:
-    artifact: Any = {"messages": value}
+    # A tool message without a result says nothing on its own.
+    found = [item for item in _normalize_messages({"messages": value}) if item["role"] != "tool" or item["content"]]
+    artifact: Any = {"messages": found}
     return [entry for entry in extract_timeline(artifact) if entry["content"] or entry["kind"] == "tool_call"]
 
 
