@@ -76,6 +76,9 @@ class Background:
     Each job has a ticket. Work a job starts carries the same ticket, so
     `flush` waits for everything handed over before it was called, and not for
     what other threads keep adding.
+
+    Urgent jobs go first, but cannot hold up the others: those get every other
+    turn, and what a flush waits for goes before urgent jobs newer than it.
     """
 
     def __init__(self) -> None:
@@ -90,6 +93,8 @@ class Background:
         self._bytes = 0
         self._shared: Dict[Shared, int] = {}  # -> jobs that refer to it
         self._last_ticket = 0
+        self._flush_to = 0  # the last ticket a flush has waited for
+        self._took_urgent = False
         self._open: Dict[int, int] = {}  # ticket -> jobs not finished
         self._current = threading.local()
 
@@ -130,7 +135,7 @@ class Background:
         if getattr(self._current, "ticket", None) is not None:
             return False  # called from an error callback on a worker: it would wait for itself
         with self._changed:
-            last = self._last_ticket
+            last = self._flush_to = self._last_ticket
             return self._changed.wait_for(lambda: all(ticket > last for ticket in self._open), max(0.0, timeout))
 
     def _work(self) -> None:
@@ -143,7 +148,7 @@ class Background:
                     if not ready:
                         self._threads -= 1
                         return
-                    job = (self._urgent or self._ordinary).popleft()
+                    job = self._next()
                 self._current.ticket = job.ticket
                 try:
                     job.run()
@@ -153,6 +158,14 @@ class Background:
                     self._current.ticket = None
                     self._finish(job)
                     del job
+
+    def _next(self) -> _Job:
+        urgent = bool(self._urgent)
+        if self._urgent and self._ordinary:
+            flushed_first = self._ordinary[0].ticket <= self._flush_to < self._urgent[0].ticket
+            urgent = not (self._took_urgent or flushed_first)
+        self._took_urgent = urgent
+        return (self._urgent if urgent else self._ordinary).popleft()
 
     def _finish(self, job: _Job) -> None:
         with self._changed:
