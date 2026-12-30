@@ -196,6 +196,19 @@ def test_trace_that_fits_in_one_request_is_not_split(server):
         assert sum(any(name.startswith(trace) for name in request[3]) for request in server.requests) == requests
 
 
+def test_trace_is_measured_with_its_resource_once(server):
+    memory = InMemorySpanExporter()
+    provider = TracerProvider(resource=Resource({"note": "x" * 1_000_000}))
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    tracer = provider.get_tracer("test")
+    make_trace(tracer, "a", 1_700_000, 1_700_000)  # 4.4 MB together, 5.4 MB as the sum of single spans
+    make_trace(tracer, "b", 1_700_000)
+
+    assert init_spans_exporter(server.url, {}).export(memory.get_finished_spans()) is SpanExportResult.SUCCESS
+
+    assert [request[3] for request in server.requests] == [["a-0", "a-root"], ["b-root"]]
+
+
 def test_scope_shared_by_two_resources_is_counted_for_each():
     scope = InstrumentationScope("s", attributes={"note": "x" * 1_000_000})
     spans = [

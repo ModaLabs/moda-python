@@ -88,29 +88,28 @@ def _split(spans: Sequence[ReadableSpan]) -> Optional[List[Tuple[List[ReadableSp
             return None
 
         # Moda reads some properties of a call from other spans of its trace in the same request.
-        traces: Dict[int, List[Tuple[ReadableSpan, int]]] = {}
+        traces: Dict[int, List[ReadableSpan]] = {}
         oversized: List[Tuple[List[ReadableSpan], int]] = []
         for span in spans:
-            # Includes the resource, which spans in one request share, so a part is never above its sum.
             span_bytes = encode_spans([span]).ByteSize()
             if span_bytes > MAX_REQUEST_BYTES:
                 oversized.append(([span], span_bytes))
             else:
-                traces.setdefault(span.get_span_context().trace_id, []).append((span, span_bytes))
+                traces.setdefault(span.get_span_context().trace_id, []).append(span)
 
         parts: List[Tuple[List[ReadableSpan], int]] = []
         part: List[ReadableSpan] = []
         part_bytes = 0
         for trace in traces.values():
-            trace_bytes = sum(span_bytes for _, span_bytes in trace)
-            for index, (span, span_bytes) in enumerate(trace):
-                # Start a request with the trace if that keeps it whole, and otherwise when the next span doesn't fit.
-                whole = index == 0 and trace_bytes <= MAX_REQUEST_BYTES
-                if part and part_bytes + (trace_bytes if whole else span_bytes) > MAX_REQUEST_BYTES:
+            fits = encode_spans(trace).ByteSize() <= MAX_REQUEST_BYTES
+            for group in [trace] if fits else [[span] for span in trace]:
+                # Includes the resource, which groups in one request share, so a part is never above its sum.
+                group_bytes = encode_spans(group).ByteSize()
+                if part and part_bytes + group_bytes > MAX_REQUEST_BYTES:
                     parts.append((part, 0))
                     part, part_bytes = [], 0
-                part.append(span)
-                part_bytes += span_bytes
+                part.extend(group)
+                part_bytes += group_bytes
         if part:
             parts.append((part, 0))
         return parts + oversized
