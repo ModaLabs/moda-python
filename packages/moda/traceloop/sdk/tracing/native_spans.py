@@ -11,7 +11,8 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.sdk.trace import ReadableSpan, Span
-from opentelemetry.trace import SpanContext
+from opentelemetry.semconv_ai import SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY, SpanAttributes
+from opentelemetry.trace import SpanContext, get_current_span
 
 NATIVE_SCOPE = "com.anthropic.sdk.python"
 NATIVE_SPAN_NAME = "anthropic.messages.create"
@@ -53,7 +54,17 @@ class NativeDuplicates:
         self._started: "weakref.WeakSet[Span]" = weakref.WeakSet()
         self._placements: Dict[Tuple[int, int], _Placement] = {}
 
-    def _place(self, span: Span) -> None:
+    def _recorded_by_framework(self, span: Span, parent_context: Optional[Context]) -> Optional[SpanContext]:
+        """The model span of a framework such as LangChain, which turns moda-anthropic off for the call it records."""
+        if not get_value(SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY) or not _is_native_model_span(span):
+            return None
+        parent = get_current_span(parent_context)
+        if isinstance(parent, Span) and parent in self._started and parent.is_recording() and parent.attributes:
+            if SpanAttributes.LLM_REQUEST_TYPE in parent.attributes:
+                return parent.get_span_context()
+        return None
+
+    def _place(self, span: Span, parent_context: Optional[Context]) -> None:
         context = span.get_span_context()
         call: Any = get_value(RECORDED_CALL_KEY)
         is_duplicate = False
@@ -64,6 +75,8 @@ class NativeDuplicates:
             is_duplicate = call.native_span == context and call.span in self._started
         if is_duplicate:
             placement = _Placement(call.span.get_span_context(), True)
+        elif call is None and (recorded := self._recorded_by_framework(span, parent_context)):
+            placement = _Placement(recorded, True)
         elif span.parent is not None and (inside := self._placements.get(_key(span.parent))) and inside.skipped:
             placement = _Placement(inside.parent, False)
         else:
@@ -74,7 +87,7 @@ class NativeDuplicates:
     def watch(self, on_start: OnStart) -> OnStart:
         def watched(span: Span, parent_context: Optional[Context] = None) -> None:
             self._started.add(span)
-            self._place(span)
+            self._place(span, parent_context)
             on_start(span, parent_context)
 
         return watched

@@ -159,12 +159,9 @@ def _setup_span(entity_name, tlp_span_kind, version):
             entity_path = get_chained_entity_path(entity_name)
             set_entity_path(entity_path)
 
-        # The conversation and user set in code (moda.conversation_id, moda.user_id),
-        # as the provider and option spans carry them. Otherwise ingest files a
-        # workflow root under its trace ID. Only these spans: they are started in
-        # the caller's own scope. A span that another component starts later, or
-        # for somebody else (a Vapi call's turns, a collected Responses request),
-        # has its own identity and must not take the ambient one.
+        # The conversation and user set in code (moda.conversation_id, moda.user_id).
+        # Every AI span gets them when it ends (tracing/context_ids.py). This one
+        # has them from the start, because `moda.decide` reads them from the open span.
         conversation_id = get_conversation_id()
         if conversation_id:
             span.set_attribute("moda.conversation_id", conversation_id)

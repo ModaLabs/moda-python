@@ -33,6 +33,7 @@ from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
+from traceloop.sdk.tracing.context_ids import add_context_ids
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
@@ -138,6 +139,10 @@ class TracerWrapper(object):
                     before_end=span_postprocess_callback,
                 )
                 obj.__tracer_provider.add_span_processor(obj.__spans_processor)
+
+            for proc in processor if isinstance(processor, list) else [obj.__spans_processor]:
+                if not hasattr(proc, "_traceloop_processor"):  # the default one already does this
+                    add_context_ids(proc)
 
             if propagator:
                 set_global_textmap(propagator)
@@ -445,6 +450,7 @@ def get_default_span_processor(
     native_duplicates = NativeDuplicates()
     processor.on_start = native_duplicates.watch(on_start)
     processor.on_end = native_duplicates.skip(on_end)
+    add_context_ids(processor)
     return processor
 
 
@@ -784,10 +790,12 @@ def init_langchain_instrumentor():
     try:
         if is_package_installed("langchain") or is_package_installed("langgraph"):
             from opentelemetry.instrumentation.langchain import LangchainInstrumentor
+            from traceloop.sdk.tracing.langchain_context import restore_context_after_runs
 
             instrumentor = LangchainInstrumentor()
             if not instrumentor.is_instrumented_by_opentelemetry:
                 instrumentor.instrument()
+                restore_context_after_runs()
             return True
     except Exception as e:
         _log_init_failure("LangChain", "langchain", e)

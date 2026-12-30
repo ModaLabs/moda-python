@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from traceloop.sdk import DEFAULT_ENDPOINT, Instruments, Moda
 from traceloop.sdk.context import (
+    propagate_context,
     set_conversation_id,
     set_user_id,
     set_conversation_id_value,
@@ -274,6 +275,7 @@ __all__ = [
     "set_user_id",
     "set_conversation_id_value",
     "set_user_id_value",
+    "propagate_context",
     "get_conversation_id",
     "get_user_id",
     "compute_conversation_id",
