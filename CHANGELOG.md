@@ -2,6 +2,20 @@
 
 ### Fixed
 
+- **An Anthropic reply with extended thinking is one message, and its tokens are counted
+  once.** The thinking was sent as a message of its own with the role `thinking`, and Moda
+  counted the tokens of the call for each message.
+  - The reply is now `gen_ai.completion.0`, with the role `assistant`. Its content is a JSON
+    list of its `thinking`, `text` and `tool_use` blocks in order, so tool calls are in that
+    list and not in `gen_ai.completion.0.tool_calls`. If text is all that can be sent, the
+    content is that text.
+  - A streamed reply with thinking has all its tool calls. If it had several, some were lost.
+  - If span attributes have a length limit, the thinking is shortened to fit. If the reply
+    is still too long, its text and tool calls are sent in separate attributes, without the
+    thinking.
+  - Replies without thinking are sent as before.
+- The signature of Anthropic thinking, and redacted thinking, are no longer sent when an app
+  passes a reply back in `messages`.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.

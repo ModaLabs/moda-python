@@ -262,6 +262,17 @@ def _get(value, name):
     return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
 
 
+def without_thinking_secrets(content):
+    """The content of a message in the request, which can repeat a reply, without what only Anthropic can read"""
+    if not isinstance(content, (list, tuple)):
+        return content
+    return [
+        {"type": "thinking", "thinking": _get(block, "thinking")} if _get(block, "type") == "thinking" else block
+        for block in content
+        if _get(block, "type") != "redacted_thinking"
+    ]
+
+
 def set_compaction_attributes(span, totals: Dict[str, int]) -> None:
     if totals["compaction_input_tokens"] or totals["compaction_output_tokens"]:
         set_span_attribute(span, COMPACTION_INPUT_TOKENS, totals["compaction_input_tokens"])

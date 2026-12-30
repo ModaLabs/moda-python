@@ -12,6 +12,7 @@ from opentelemetry.instrumentation.anthropic.event_models import (
 from opentelemetry.instrumentation.anthropic.utils import (
     should_emit_events,
     should_send_prompts,
+    without_thinking_secrets,
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -47,7 +48,7 @@ def emit_input_events(event_logger: Optional[Logger], kwargs):
             )
         for message in kwargs.get("messages"):
             emit_event(
-                MessageEvent(content=message.get("content"), role=message.get("role")),
+                MessageEvent(content=without_thinking_secrets(message.get("content")), role=message.get("role")),
                 event_logger,
             )
     if kwargs.get("tools") is not None:

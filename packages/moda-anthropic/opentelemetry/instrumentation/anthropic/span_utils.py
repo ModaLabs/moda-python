@@ -9,7 +9,9 @@ from opentelemetry.instrumentation.anthropic.utils import (
     dont_throw,
     model_as_dict,
     should_send_prompts,
+    without_thinking_secrets,
     _extract_response_data,
+    _get,
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -56,6 +58,7 @@ async def _dump_content(message_index, content, span):
     if isinstance(content, str):
         return content
     elif isinstance(content, list):
+        content = without_thinking_secrets(content)
         # If the content is a list of text blocks, concatenate them.
         # This is more commonly used in prompt caching.
         if all([model_as_dict(item).get("type") == "text" for item in content]):
@@ -232,6 +235,69 @@ async def aset_input_attributes(span, kwargs):
         pass
 
 
+def _has_thinking(content) -> bool:
+    return any(_get(block, "type") in ("thinking", "redacted_thinking") for block in content)
+
+
+def _set_reply_with_thinking(span, prefix, content):
+    """Sets a reply as one message: a JSON list of its blocks in order, or its text if that is all it has.
+
+    Signatures and redacted thinking are left out.
+    """
+    from opentelemetry.instrumentation.anthropic import set_span_attribute
+
+    blocks = []
+    for block in content:
+        block_type = _get(block, "type")
+        text = _get(block, block_type) if block_type in ("thinking", "text") else None
+        if block_type == "text" and text and blocks and blocks[-1]["type"] == "text":
+            blocks[-1]["text"] += text  # one text can come in several blocks, as with citations
+        elif text:
+            blocks.append({"type": block_type, block_type: text})
+        elif block_type == "tool_use":
+            blocks.append({"type": block_type, **{name: _get(block, name) for name in ("id", "name", "input")}})
+
+    # OpenTelemetry cuts a longer value, and what is left of the JSON cannot be read. The thinking goes first.
+    limit = getattr(getattr(span, "_limits", None), "max_span_attribute_length", None)
+
+    def excess():
+        return 0 if limit is None else len(json.dumps(blocks, cls=JSONEncoder)) - limit
+
+    for block in [block for block in blocks if block["type"] == "thinking"]:
+        while block["thinking"] and (over := excess()) > 0:
+            size = len(block["thinking"])
+            cut = max(1, size * over // len(json.dumps(block["thinking"])))  # a character can take several in JSON
+            block["thinking"] = block["thinking"][:max(0, size - cut)]
+        if not block["thinking"]:
+            blocks.remove(block)
+
+    if [block["type"] for block in blocks] == ["text"]:
+        set_span_attribute(span, f"{prefix}.content", blocks[0]["text"])
+    elif blocks and excess() <= 0:
+        set_span_attribute(span, f"{prefix}.content", json.dumps(blocks, cls=JSONEncoder))
+    else:  # too long without any thinking, so each part has its own attribute, as in a reply that has none
+        text = "".join(block["text"] for block in blocks if block["type"] == "text")
+        set_span_attribute(span, f"{prefix}.content", text)
+        for i, tool in enumerate(block for block in blocks if block["type"] == "tool_use"):
+            set_span_attribute(span, f"{prefix}.tool_calls.{i}.id", tool["id"])
+            set_span_attribute(span, f"{prefix}.tool_calls.{i}.name", tool["name"])
+            arguments = json.dumps(tool["input"], cls=JSONEncoder)
+            set_span_attribute(span, f"{prefix}.tool_calls.{i}.arguments", arguments)
+
+
+def _streamed_block(event):
+    """What was read of a streamed block, as the block of a reply that is not streamed"""
+    if event.get("type") == "thinking":
+        return {"type": "thinking", "thinking": event.get("text")}
+    if event.get("type") == "tool_use":
+        try:
+            tool_input = json.loads(event.get("input") or "{}")
+        except ValueError:
+            tool_input = {"raw": event.get("input")}  # the stream stopped in the middle of it
+        return {**event, "input": tool_input}
+    return event
+
+
 async def _aset_span_completions(span, response):
     if not should_send_prompts():
         return
@@ -239,14 +305,15 @@ async def _aset_span_completions(span, response):
     from opentelemetry.instrumentation.anthropic.utils import _aextract_response_data
 
     response = await _aextract_response_data(response)
-    index = 0
-    prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.{index}"
+    prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.0"
     set_span_attribute(span, f"{prefix}.finish_reason", response.get("stop_reason"))
     if response.get("role"):
         set_span_attribute(span, f"{prefix}.role", response.get("role"))
 
     if response.get("completion"):
         set_span_attribute(span, f"{prefix}.content", response.get("completion"))
+    elif response.get("content") and _has_thinking(response.get("content")):
+        _set_reply_with_thinking(span, prefix, response.get("content"))
     elif response.get("content"):
         tool_call_index = 0
         text = ""
@@ -256,28 +323,6 @@ async def _aset_span_completions(span, response):
             # but the API allows for multiple text blocks, so concatenate them
             if content_block_type == "text" and hasattr(content, "text"):
                 text += content.text
-            elif content_block_type == "thinking":
-                content = dict(content)
-                # override the role to thinking
-                set_span_attribute(
-                    span,
-                    f"{prefix}.role",
-                    "thinking",
-                )
-                set_span_attribute(
-                    span,
-                    f"{prefix}.content",
-                    content.get("thinking"),
-                )
-                # increment the index for subsequent content blocks
-                index += 1
-                prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.{index}"
-                # set the role to the original role on the next completions
-                set_span_attribute(
-                    span,
-                    f"{prefix}.role",
-                    response.get("role"),
-                )
             elif content_block_type == "tool_use":
                 content = dict(content)
                 set_span_attribute(
@@ -307,14 +352,15 @@ def _set_span_completions(span, response):
     from opentelemetry.instrumentation.anthropic import set_span_attribute
 
     response = _extract_response_data(response)
-    index = 0
-    prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.{index}"
+    prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.0"
     set_span_attribute(span, f"{prefix}.finish_reason", response.get("stop_reason"))
     if response.get("role"):
         set_span_attribute(span, f"{prefix}.role", response.get("role"))
 
     if response.get("completion"):
         set_span_attribute(span, f"{prefix}.content", response.get("completion"))
+    elif response.get("content") and _has_thinking(response.get("content")):
+        _set_reply_with_thinking(span, prefix, response.get("content"))
     elif response.get("content"):
         tool_call_index = 0
         text = ""
@@ -324,28 +370,6 @@ def _set_span_completions(span, response):
             # but the API allows for multiple text blocks, so concatenate them
             if content_block_type == "text" and hasattr(content, "text"):
                 text += content.text
-            elif content_block_type == "thinking":
-                content = dict(content)
-                # override the role to thinking
-                set_span_attribute(
-                    span,
-                    f"{prefix}.role",
-                    "thinking",
-                )
-                set_span_attribute(
-                    span,
-                    f"{prefix}.content",
-                    content.get("thinking"),
-                )
-                # increment the index for subsequent content blocks
-                index += 1
-                prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.{index}"
-                # set the role to the original role on the next completions
-                set_span_attribute(
-                    span,
-                    f"{prefix}.role",
-                    response.get("role"),
-                )
             elif content_block_type == "tool_use":
                 content = dict(content)
                 set_span_attribute(
@@ -428,15 +452,16 @@ def set_streaming_response_attributes(span, complete_response_events):
     if not span.is_recording() or not complete_response_events:
         return
 
-    index = 0
+    prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.0"
+    if _has_thinking(complete_response_events):
+        set_span_attribute(span, f"{prefix}.finish_reason", complete_response_events[0].get("finish_reason"))
+        set_span_attribute(span, f"{prefix}.role", "assistant")
+        _set_reply_with_thinking(span, prefix, [_streamed_block(event) for event in complete_response_events])
+        return
+
     for event in complete_response_events:
-        prefix = f"{GenAIAttributes.GEN_AI_COMPLETION}.{index}"
         set_span_attribute(span, f"{prefix}.finish_reason", event.get("finish_reason"))
-        role = "thinking" if event.get("type") == "thinking" else "assistant"
-        # Thinking is added as a separate completion, so we need to increment the index
-        if event.get("type") == "thinking":
-            index += 1
-        set_span_attribute(span, f"{prefix}.role", role)
+        set_span_attribute(span, f"{prefix}.role", "assistant")
         if event.get("type") == "tool_use":
             set_span_attribute(
                 span,
