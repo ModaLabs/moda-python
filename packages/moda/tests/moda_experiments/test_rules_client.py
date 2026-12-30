@@ -1148,3 +1148,71 @@ def test_reinstalling_the_same_empty_document_is_a_new_entry(overlapping_answers
     assert client.loaded is held
     assert client.document == empty
     assert client._max_age == 30
+
+
+def test_refresh_rechecks_backoff_after_preparing_the_request(monkeypatch, overlapping_answers):
+    from moda.experiments import _rules
+
+    client, answers, sent, now, _, release, thread = overlapping_answers
+    opener_factory = _rules._opener
+    preparing = threading.Event()
+    prepared = threading.Event()
+
+    def get_opener():
+        if threading.current_thread() is thread:
+            preparing.set()
+            assert prepared.wait(5)
+        return opener_factory()
+
+    monkeypatch.setattr(_rules, "_opener", get_opener)
+    answers.extend([(429, 120, 0), (200, 30, 12)])
+    release.set()
+    thread.start()
+    try:
+        assert preparing.wait(5)
+        assert not client.refresh()
+    finally:
+        prepared.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(sent) == 1
+
+    now[0] += 119
+    skipped = client._fetch()
+    assert skipped is None
+    assert client._delay(skipped) == 1
+    now[0] += 1
+    assert client.refresh()
+
+
+def test_rules_logging_allows_a_handler_to_install_rules(caplog, overlapping_answers):
+    from moda.experiments import _rules
+
+    client, answers, _, now, _, release, _ = overlapping_answers
+    answers.extend([(429, 120, 0), (200, 30, 12)])
+    release.set()
+    logged = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            client.set_document({"schemaVersion": 1, "version": 23, "experiments": {}})
+            logged.append(record.levelno)
+
+    handler = Handler()
+    caplog.set_level(logging.INFO, logger=_rules.logger.name)
+    _rules.logger.addHandler(handler)
+
+    def refresh_twice():
+        client.refresh()
+        now[0] += 120
+        client.refresh()
+
+    worker = threading.Thread(target=refresh_twice, daemon=True)
+    try:
+        worker.start()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert logged == [logging.WARNING, logging.INFO]
+        assert client.document["version"] == 23
+    finally:
+        _rules.logger.removeHandler(handler)

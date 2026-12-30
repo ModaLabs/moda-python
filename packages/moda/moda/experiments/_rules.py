@@ -243,10 +243,13 @@ class RulesClient:
         return self._loaded.document is not None
 
     def refresh(self) -> bool:
-        """Download once, now, on the calling thread. Returns whether it worked."""
+        """Download once on the calling thread and return whether it worked.
+
+        During backoff, return False immediately without sending a request.
+        """
         if self.url is None:
             return False
-        return self._fetch()
+        return self._fetch() is True
 
     # ---------------------------------------------------------------- internals
 
@@ -278,7 +281,7 @@ class RulesClient:
             # A daemon thread caught by interpreter shutdown. Say nothing.
             return
 
-    def _delay(self, ok: bool) -> float:
+    def _delay(self, ok: Optional[bool]) -> float:
         """Seconds until the next request (the wire contract's rule 5).
 
         After a good answer: its `max-age`, or the configured interval when it
@@ -286,10 +289,13 @@ class RulesClient:
         with each failure in a row up to five minutes, at least `Retry-After`
         when the answer carried one, and at least five minutes after a 401 or
         a 404. Never earlier; up to a tenth later, so a fleet started together
-        does not ask together.
+        does not ask together. A skipped poll waits only for the deadline.
         """
         with self._lock:
-            return max(self._backoff(ok) * random.uniform(1.0, 1.1), self._retry_deadline - time.monotonic())
+            remaining = self._retry_deadline - time.monotonic()
+            if ok is None:
+                return max(0.0, remaining)
+            return max(self._backoff(ok) * random.uniform(1.0, 1.1), remaining)
 
     def _backoff(self, ok: bool) -> float:
         interval = self._max_age if self._max_age is not None else (self._interval or DEFAULT_REFRESH_INTERVAL)
@@ -302,14 +308,12 @@ class RulesClient:
                 interval = max(interval, SLOW_RETRY)
         return interval
 
-    def _fetch(self) -> bool:
-        """One request. True when the rules are now known to be current."""
+    def _fetch(self) -> Optional[bool]:
+        """Return True on success, False on failure, or None during backoff."""
         with self._lock:
             if time.monotonic() < self._retry_deadline:
-                return False
+                return None
             loaded = self._loaded
-            self._request_number += 1
-            request_number = self._request_number
         status = None
         retry_after = None
         try:
@@ -321,8 +325,14 @@ class RulesClient:
             if loaded.etag:
                 headers["If-None-Match"] = loaded.etag
             request = urllib.request.Request(self.url or "", headers=headers, method="GET")
+            opener = _opener()
             try:
-                with _opener().open(request, timeout=self._timeout) as response:
+                with self._lock:
+                    if time.monotonic() < self._retry_deadline:
+                        return None
+                    self._request_number += 1
+                    request_number = self._request_number
+                with opener.open(request, timeout=self._timeout) as response:
                     status = response.status
                     etag = response.headers.get("ETag")
                     max_age = _max_age(response.headers.get("Cache-Control"))
@@ -353,12 +363,10 @@ class RulesClient:
                 if self._stop.is_set():
                     return False
                 kept = "keeping the last good rules" if loaded.document is not None else "using the defaults in code"
-                if not self._warned:
-                    self._warned = True
-                    logger.warning("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
-                else:
-                    logger.debug("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
-                return False
+                level = logging.DEBUG if self._warned else logging.WARNING
+                self._warned = True
+            logger.log(level, "Moda experiments: could not download rules (%s); %s", _describe(error), kept)
+            return False
 
     def _accept(
         self, loaded: Loaded, request_number: int, max_age: Optional[float],
@@ -374,12 +382,13 @@ class RulesClient:
                 return True
             self._max_age = max_age
             self._interval_request = request_number
-            if self._warned:
-                logger.info("Moda experiments: rules download recovered")
+            recovered = self._warned
             self._failures = 0
             self._warned = False
             # In-flight successes cannot cancel an error's absolute deadline.
-            return True
+        if recovered:
+            logger.info("Moda experiments: rules download recovered")
+        return True
 
     def _after_fork_in_child(self) -> None:
         # Threads do not survive a fork, and a lock may have been held by one.
