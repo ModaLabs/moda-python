@@ -357,16 +357,17 @@ class TurnSnapshots:
             return None
         try:
             endpoint, headers = TracerWrapper.exports_to or (None, {})
-            if self._api_key:
+            api_key = self._api_key and self._api_key.strip()
+            if api_key:
                 endpoint = os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL") or self._endpoint or endpoint
-                headers = {"Authorization": f"Bearer {self._api_key.strip()}"}
+                headers = {"Authorization": f"Bearer {api_key}"}
             if not endpoint:
                 raise ValueError(
                     "Moda turn snapshots need their own api_key and endpoint, "
                     "unless moda.init has set up Moda's own trace exporter"
                 )
             base = _upload.ingest_base(endpoint)
-            if not self._api_key and self._endpoint and _upload.ingest_base(self._endpoint) != base:
+            if not api_key and self._endpoint and _upload.ingest_base(self._endpoint) != base:
                 raise ValueError(
                     "Moda turn snapshots need their own api_key: they go to another endpoint than the traces"
                 )

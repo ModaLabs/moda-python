@@ -229,8 +229,7 @@ class Moda:
         TracerWrapper.set_static_params(
             resource_attributes, enable_content_tracing, api_endpoint, headers
         )
-        if not hasattr(TracerWrapper, "instance") and not exporter and processor is None:
-            TracerWrapper.exports_to = (api_endpoint, dict(headers or otlp_env_headers()))
+        own_exporter = not hasattr(TracerWrapper, "instance") and not exporter and processor is None
         Moda.__tracer_wrapper = TracerWrapper(
             disable_batch=disable_batch,
             processor=processor,
@@ -243,8 +242,10 @@ class Moda:
             block_instruments=block_instruments,
             span_postprocess_callback=span_postprocess_callback,
         )
-        # An earlier init may have had enabled=False. Only now, because the setup above can raise.
+        # Only now, because the setup above can raise. An earlier init may have had enabled=False.
         TracerWrapper.set_disabled(False)
+        if own_exporter:
+            TracerWrapper.exports_to = (api_endpoint, dict(headers or otlp_env_headers()))
 
         metrics_disabled_by_config = not is_metrics_enabled()
         has_custom_spans_pipeline = processor or exporter

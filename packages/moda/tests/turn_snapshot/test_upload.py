@@ -338,7 +338,9 @@ def test_another_endpoint_does_not_get_the_credentials_of_the_traces(make, inges
     assert len(errors) == 1 and "their own api_key" in errors[0] and "secret" not in errors[0]
 
 
-@pytest.mark.parametrize("given", [{"api_key": None, "endpoint": None}, {"api_key": None}, {"endpoint": None}])
+@pytest.mark.parametrize(
+    "given", [{"api_key": None, "endpoint": None}, {"api_key": None}, {"api_key": " "}, {"endpoint": None}]
+)
 def test_without_the_exporter_of_moda_both_are_needed(make, ingest, errors, monkeypatch, given):
     monkeypatch.setenv("MODA_API_KEY", "secret")
     snapshots = make(**given)
@@ -621,6 +623,40 @@ def test_decorators_and_snapshots_come_back_together(ingest):
     )
     assert result.returncode == 0, result.stderr
     assert len(ingest.snapshots) == 1
+
+
+@pytest.mark.parametrize("retried", [False, True])
+def test_after_a_failed_init_nothing_is_sent_and_the_reason_is_reported(ingest, retried):
+    second = type(ingest)()
+    try:
+        result = run(
+            ingest,
+            f"""
+        import os
+        import moda
+        os.environ["OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"] = "invalid"
+        try:
+            moda.init("first-key", endpoint="{ingest.url}")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("init did not raise")
+        del os.environ["OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"]
+        if {retried}:
+            moda.init("second-key", endpoint="{second.url}")
+        errors = []
+        moda.TurnSnapshots("script", on_error=errors.append).capture("t", conversation_id="c", state={{"a": 1}})
+        moda.flush()
+        assert len(errors) == 1 and "api_key and endpoint" in str(errors[0]), errors
+        """,
+            MODA_API_KEY="",
+            MODA_BASE_URL="",
+            TRACELOOP_METRICS_ENABLED="false",
+        )
+        assert result.returncode == 0, result.stderr
+        assert ingest.requests == second.requests == []
+    finally:
+        second.close()
 
 
 @pytest.mark.parametrize("variable", ["OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS"])

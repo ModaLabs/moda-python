@@ -357,7 +357,7 @@ with track_llm_call(vendor="my-provider", type="chat") as span:
   memory for up to 24 hours and sent by a later `capture`, `retry_pending()` or
   flush. A snapshot that still fails is lost.
 - **Nothing is sent when Moda is disabled**, with `moda.init(enabled=False)` or
-  `TRACELOOP_TRACING_ENABLED=false`. What was still waiting is dropped.
+  `TRACELOOP_TRACING_ENABLED=false`. That includes what was still waiting.
 
 `TurnSnapshots` also takes `timeout` in seconds, `tool_source`, a function that
 names where an offered tool comes from, and `api_key` and `endpoint`.
