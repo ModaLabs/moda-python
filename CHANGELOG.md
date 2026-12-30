@@ -15,6 +15,17 @@
 - Vapi latencies are no longer shifted by one when the assistant speaks first.
 - A Vapi report whose only messages are in `artifact.messagesOpenAIFormatted` keeps them.
 - Vapi's charge for voicemail detection is no longer added to the voice cost.
+- **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
+  without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
+  install that package.
+- A provider's library without its optional instrumentation package is no longer
+  logged as an error, as SageMaker was in every app with `boto3`. It is a debug
+  message of the `traceloop.sdk.tracing.tracing` logger.
+- Haystack, Weaviate, Aleph Alpha and watsonx are turned on when an instrumentation
+  package that supports your version of the library is installed. Moda looked for
+  these libraries under the wrong package names, so it never turned them on.
+  The watsonx instrumentation needs `ibm-watson-machine-learning` installed next to
+  `ibm-watsonx-ai`.
 
 ### Changed
 
