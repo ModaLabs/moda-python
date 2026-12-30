@@ -40,7 +40,8 @@ claude_agent.chat         llm.completions.0.role     assistant
 Content that is one piece of text is sent as it is. Anything else is a JSON list of blocks,
 and so is text that starts with `[`, which could be mistaken for one.
 
-A prompt, reply or message of tool results of more than 1,000,000 bytes is made smaller,
+The prompts on one span, a reply, or a message of tool results is made smaller when it has
+more than 1,000,000 bytes,
 because Moda refuses a request of more than 5 MB with every span in it. The texts inside are
 cut, with a note of how much was left out, and large images and files are replaced by a
 note, so the JSON stays valid. For a lower limit, set OpenTelemetry's
@@ -108,11 +109,14 @@ An exception marks it too, with the name of its class. Stopping early is not an 
   only the IDs that the senders share, and otherwise the agent's session ID and no user, so
   that it never ends up with the wrong one. Each prompt keeps its sender's IDs, on a span of
   its own.
-- **A turn that the CLI starts by itself**, as when a background task ends, belongs to the
-  sender of the turn before it. Newer SDKs say in the result that a turn was one of these.
-  So when a prompt has another sender than the one before, the spans of its turn are sent
-  at the result. Older SDKs do not say, and there a turn with another sender after a
-  background task is treated like one that could answer several.
+- **The answer to a background task** belongs to the sender who started the task. If the
+  task ends in another sender's turn, the replies after that can be about either, so they get
+  only the IDs that both share.
+- **Any other turn that the CLI starts by itself** gets the IDs that all senders so far share.
+  Newer SDKs say in the result that a turn was one of these. So once a client has had several
+  senders, the spans of a turn can be sent at its result. If the result does not say, because
+  the app stopped reading, a background task is running or the SDK is older, the reply is
+  treated like one that could answer several.
 - **Parallel tool calls** are in the one reply that made them. Each result has its own span
   and names its call in `tool_use_id`.
 - **Subagents** are in the same conversation. `claude_agent.parent_tool_use_id` is the ID of

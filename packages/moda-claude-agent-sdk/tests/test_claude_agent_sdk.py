@@ -643,6 +643,24 @@ async def test_large_content_is_cut_and_stays_valid(instrumentor, span_exporter,
     assert spans[-1]["llm.completions.0.content"] == "ANSWER"
 
 
+async def test_queued_prompts_have_one_limit_together(instrumentor, span_exporter, cli):
+    prompts = ["short", *("x" * 900_000 for _ in range(6)), [text("y" * 900_000), text("z")]]
+
+    async def stream():
+        for prompt in prompts:
+            yield user(prompt)
+
+    cli.turns = [[], [], [], [], [], [], [], answer(1)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await ask(client, stream())
+    [span] = attributes(span_exporter)
+    sent = [span[f"llm.prompts.{i}.content"] for i in range(len(prompts))]
+    assert 700_000 < sum(len(prompt.encode()) for prompt in sent) < 1_001_000
+    assert sent[0] == "short"
+    assert "left out" in sent[1]
+    assert json.loads(sent[-1])[1] == text("z")
+
+
 async def test_text_the_cli_repeats_or_adds_is_not_a_prompt(instrumentor, span_exporter, cli):
     lines = turn()
     cli.turns = [[lines[0], user("find a tent"), user([text("<system-reminder>")]), *lines[1:]]]
@@ -916,15 +934,35 @@ HAS_ORIGIN = "origin" in ResultMessage.__dataclass_fields__
 NOTIFICATION = {"origin": {"kind": "task-notification"}} if HAS_ORIGIN else {}
 
 
-def task_started():
+def task(subtype, **extra):
     return {
         "type": "system",
-        "subtype": "task_started",
+        "subtype": subtype,
         "task_id": "task-1",
         "description": "look",
         "uuid": "task-uuid",
         "session_id": SESSION,
+        **extra,
     }
+
+
+def task_started(**extra):
+    return task("task_started", **extra)
+
+
+def task_ended(**extra):
+    return task("task_notification", status="completed", output_file="", summary="done", **extra)
+
+
+def background_agent(n):
+    """A turn that starts an agent, which goes on after it."""
+    return [
+        init(),
+        assistant(f"msg_{n}", tool_use("toolu_a", "Agent", subagent_type="scout", prompt="look")),
+        task_started(tool_use_id="toolu_a"),
+        tool_result("toolu_a", "launched"),
+        result(usage(1, 0, 0, 1)),
+    ]
 
 
 def notified(n):
@@ -965,6 +1003,122 @@ async def test_a_turn_the_cli_starts_has_the_permission_of_who_was_before(
             await read(client)
         await read(client)
     assert "NOTIFIED_2" not in str(messages(span_exporter))
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["with the call", "without"])
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+async def test_the_answer_to_a_background_task_belongs_to_who_started_it(
+    instrumentor, span_exporter, cli, moda, monkeypatch, before, after, named
+):
+    async def request(value, prompt):
+        context_api.attach(context_api.set_value("override_enable_content_tracing", value))
+        await ask(client, prompt)
+
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    ended = task_ended(tool_use_id="toolu_a") if named else {**task_ended(), "task_id": "unknown"}
+    cli.turns = [background_agent(1), [*answer(2), ended, *notified(3)]]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, request(before, "from ada"), *ADA)
+        await in_request(moda, request(after, "from bob"), *BOB)
+        span_exporter.clear()
+        await read(client)
+    [span] = attributes(span_exporter)
+    owner = (span["moda.conversation_id"], span.get("moda.user_id"))
+    assert owner == (ADA if named else (SESSION, None))
+    assert ("NOTIFIED_3" in str(span)) == (before and named)
+
+
+async def test_a_background_task_that_ends_in_the_turn_of_another(instrumentor, span_exporter, cli, moda):
+    """CLIs before 0.2 answer it in the turn that is going on."""
+    cli.turns = [
+        background_agent(1),
+        [
+            init(),
+            assistant("msg_2", text("ANSWER_2")),
+            task_ended(tool_use_id="toolu_a"),
+            assistant("msg_3", text("ABOUT THE TASK")),
+            result(usage(1, 0, 0, 1)),
+        ],
+        answer(4),
+    ]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+        await in_request(moda, ask(client, "again"), *BOB)
+    found = by_sender(span_exporter)
+    assert "ABOUT THE TASK" in found[(SESSION, None)]
+    assert "ABOUT THE TASK" not in found[ADA] + found[BOB]
+    assert found[BOB][-2:] == ["again", "ANSWER_4"]
+
+
+@pytest.mark.parametrize("started", [[], [task_started()]], ids=["", "with a task"])
+async def test_a_turn_that_was_not_read_to_its_end_can_be_the_clis_own(instrumentor, span_exporter, cli, moda, started):
+    cli.turns = [[*started, *answer(1)], notified(2)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, client.query("from bob"), *BOB)
+        await first_messages(client.receive_response(), 2)
+    found = by_sender(span_exporter)
+    if HAS_ORIGIN or started:
+        assert found == {ADA: ["from ada", "ANSWER_1"], BOB: ["from bob"], (SESSION, None): ["NOTIFIED_2"]}
+
+
+async def test_a_result_that_does_not_say_who_started_the_turn(instrumentor, span_exporter, cli, moda):
+    cli.turns = [[task_started(), *answer(1)], [init(), assistant("msg_2", text("NOTIFIED_2")), result()], answer(3)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+    assert by_sender(span_exporter)[(SESSION, None)] == ["NOTIFIED_2"]
+
+
+async def test_a_subagent_that_has_ended_makes_no_turn_ambiguous(instrumentor, span_exporter, cli, moda):
+    first = [
+        init(),
+        assistant("msg_1", tool_use("toolu_a", "Agent", subagent_type="scout", prompt="look")),
+        task_started(tool_use_id="toolu_a"),
+        task_ended(tool_use_id="toolu_a"),
+        tool_result("toolu_a", "DONE"),
+        *answer(2),
+    ]
+    cli.turns = [first, answer(3)]
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await in_request(moda, ask(client, "from ada"), *ADA)
+        await in_request(moda, ask(client, "from bob"), *BOB)
+    assert by_sender(span_exporter)[BOB] == ["from bob", "ANSWER_3"]
+
+
+@pytest.mark.parametrize("tasks", [False, True, None], ids=["", "with tasks", "no result"])
+async def test_the_context_of_a_request_is_released_when_its_agent_ends(instrumentor, span_exporter, cli, tasks):
+    class Request:
+        pass
+
+    requests = []
+
+    async def request(client):
+        held = Request()
+        requests.append(weakref.ref(held))
+        context_api.attach(context_api.set_value("request", held))
+        await ask(client, "go")
+
+    cli.turns = []
+    for n in range(10):
+        call = {"task_id": f"task-{n}", "tool_use_id": f"toolu_{n}"}
+        cli.turns.append(
+            [
+                init(),
+                assistant(f"msg_{n}", tool_use(f"toolu_{n}", "Agent", prompt="look")),
+                *([{**task_started(), **call}] if tasks else []),
+                *([tool_result(f"toolu_{n}", "launched")] if tasks is not None else []),
+                *([{**task_ended(), **call}] if tasks else []),
+                assistant(f"msg_{n}b", text("DONE")),
+                result(usage(1, 0, 0, 1)),
+            ]
+        )
+    async with ClaudeSDKClient(OPTIONS) as client:
+        for _ in range(10):
+            await asyncio.create_task(request(client))
+        gc.collect()
+        assert sum(held() is not None for held in requests) <= 1  # the last sender's
 
 
 async def test_a_turn_waits_for_its_result_only_when_it_can_be_anothers(instrumentor, span_exporter, cli, moda):
@@ -1079,6 +1233,26 @@ async def test_the_content_allowlist_applies_again_to_each_request(
     # What an earlier span of an allowed request leaves in the same task.
     context_api.attach(context_api.set_value("override_enable_content_tracing", True))
     context_api.attach(context_api.set_value("association_properties", {"customer": "other"}))
+    async with ClaudeSDKClient(OPTIONS) as client:
+        await ask(client, "secret")
+    assert messages(span_exporter) == []
+
+
+async def test_an_empty_association_is_not_an_allowed_one(
+    tracer_provider, span_exporter, instrumentor, cli, monkeypatch
+):
+    class Allowlist(SpanProcessor):
+        def on_start(self, span, parent_context=None):
+            association = context_api.get_value("association_properties")
+            if association is not None:
+                allowed = association.get("customer") == "allowed"
+                context_api.attach(context_api.set_value("override_enable_content_tracing", allowed))
+
+    tracer_provider.add_span_processor(Allowlist())
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    cli.turns = [turn()]
+    context_api.attach(context_api.set_value("override_enable_content_tracing", True))
+    context_api.attach(context_api.set_value("association_properties", {}))
     async with ClaudeSDKClient(OPTIONS) as client:
         await ask(client, "secret")
     assert messages(span_exporter) == []
