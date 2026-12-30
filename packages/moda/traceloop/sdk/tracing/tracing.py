@@ -440,16 +440,9 @@ def get_default_span_processor(
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
-    export = processor.on_end
-
-    def on_end(span: ReadableSpan) -> None:
-        if before_end:
-            before_end(span)
-        export(span)
-
     native_duplicates = NativeDuplicates()
     processor.on_start = native_duplicates.watch(on_start)
-    processor.on_end = native_duplicates.skip(on_end)
+    processor.on_end = native_duplicates.skip(processor.on_end, before_end)
     add_context_ids(processor)
     return processor
 
@@ -795,7 +788,7 @@ def init_langchain_instrumentor():
             instrumentor = LangchainInstrumentor()
             if not instrumentor.is_instrumented_by_opentelemetry:
                 instrumentor.instrument()
-                restore_context_after_runs()
+            restore_context_after_runs()  # also when the app has instrumented LangChain itself
             return True
     except Exception as e:
         _log_init_failure("LangChain", "langchain", e)

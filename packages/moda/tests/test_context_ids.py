@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 import boto3
@@ -15,10 +16,14 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 from opentelemetry import trace
-from opentelemetry.context import Context, attach
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.context import Context, attach, get_current
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from traceloop.sdk.tracing.context_ids import keep_own_ids
+from traceloop.sdk.tracing.langchain_context import restore_context_after_runs
 from traceloop.sdk.tracing.tracing import get_default_span_processor
 
 USERS = ("alice", "bob", "carol")
@@ -93,6 +98,13 @@ def test_the_ids_are_those_at_the_start_of_the_call(exporter):
         ({"moda.conversation_id": "conv-bob"}, ("conv-bob", None)),
         ({"moda.user_id": "bob"}, (None, "bob")),
         ({"moda.conversation_id": "conv-bob", "moda.user_id": "bob"}, ("conv-bob", "bob")),
+        # The other names ingest reads a conversation from.
+        ({"gen_ai.conversation.id": "remote"}, (None, None)),
+        ({"gen_ai.conversation_id": "remote"}, (None, None)),
+        ({"ai.telemetry.metadata.moda.conversation_id": "remote"}, (None, None)),
+        ({"gen_ai.conversation.id": "conv-alice"}, ("conv-alice", "alice")),
+        # The OpenAI and Anthropic spans of the same context are in the conversation set in code too.
+        ({"traceloop.association.properties.session_id": "session"}, ("conv-alice", "alice")),
     ],
 )
 def test_ids_on_the_span_win(exporter, own, expected):
@@ -121,6 +133,78 @@ def test_a_postprocess_callback_can_redact_the_ids():
     assert ids(exporter.get_finished_spans()[0]) == ("conv-alice", "REDACTED")
 
 
+def two_backends(**moda_options: Any) -> tuple:
+    """Moda's processor, and then one of the app."""
+    ours, theirs = InMemorySpanExporter(), InMemorySpanExporter()
+    provider = TracerProvider(span_limits=moda_options.pop("span_limits", None))
+    provider.add_span_processor(get_default_span_processor(disable_batch=True, exporter=ours, **moda_options))
+    provider.add_span_processor(SimpleSpanProcessor(theirs))
+    return provider.get_tracer("some.provider"), ours, theirs
+
+
+def test_another_backend_does_not_get_the_ids():
+    tracer, ours, theirs = two_backends()
+    become("alice")
+    tracer.start_span("call", attributes=CHAT).end()
+    assert ids(ours.get_finished_spans()[0]) == ("conv-alice", "alice")
+    assert dict(theirs.get_finished_spans()[0].attributes) == CHAT
+
+
+@pytest.mark.parametrize("replaces", [False, True])
+def test_what_a_callback_redacts_is_redacted_for_another_backend_too(replaces):
+    def redact(span: Any) -> None:
+        if replaces:
+            span._attributes = dict(span._attributes)
+        span._attributes["prompt"] = "REDACTED"
+        del span._attributes["secret"]
+        span._attributes["redacted"] = True
+        span._name = "redacted"
+
+    tracer, ours, theirs = two_backends(before_end=redact)
+    become("alice")
+    tracer.start_span("call", attributes={**CHAT, "prompt": "hi", "secret": "x"}).end()
+    expected = {**CHAT, "prompt": "REDACTED", "redacted": True}
+    (our_span,), (their_span,) = ours.get_finished_spans(), theirs.get_finished_spans()
+    assert (their_span.name, dict(their_span.attributes)) == ("redacted", expected)
+    assert (our_span.name, ids(our_span)) == ("redacted", ("conv-alice", "alice"))
+
+
+def test_the_limits_on_attributes_hold():
+    limits = SpanLimits(max_span_attributes=2, max_span_attribute_length=4)
+    tracer, ours, theirs = two_backends(span_limits=limits)
+    become("alice")
+    with tracer.start_as_current_span("call") as span:
+        span.set_attributes({"a": "1", "b": "2", **CHAT})
+    (our_span,), (their_span,) = ours.get_finished_spans(), theirs.get_finished_spans()
+    assert dict(our_span.attributes) == {"moda.conversation_id": "conv", "moda.user_id": "alic"}
+    assert (our_span.dropped_attributes, their_span.dropped_attributes) == (3, 1)
+
+
+def test_a_span_with_its_own_ids_gets_no_others(exporter):
+    become("collector")
+    with trace.get_tracer("some.provider").start_as_current_span("collected", attributes=CHAT) as span:
+        span.set_attribute("moda.conversation_id", "conv-collector")
+        keep_own_ids(span)
+    assert ids(exporter.get_finished_spans()[0]) == ("conv-collector", None)
+
+
+def test_a_collected_response_does_not_get_the_collectors_ids(exporter):
+    from opentelemetry.instrumentation.openai.v1.responses_wrappers import (
+        TracedData, _capture_conversation_ids, set_data_attributes)
+
+    moda.conversation_id = "conv"
+    request = _capture_conversation_ids()  # no user
+    moda.user_id = "collector"
+    with trace.get_tracer("some.provider").start_as_current_span("openai.response") as span:
+        set_data_attributes(TracedData.model_construct(
+            start_time=0, response_id="resp", tools=None, instructions=None, usage=None, input="Hi",
+            output_blocks={}, output_text="Hello.", response_model=None, request_model=None,
+            request_reasoning_summary=None, request_reasoning_effort=None, response_reasoning_effort=None,
+            request_service_tier=None, response_service_tier=None, conversation_ids=request,
+        ), span)
+    assert ids(exporter.get_finished_spans()[0]) == ("conv", None)
+
+
 def test_custom_processors_get_the_ids(exporter_with_custom_span_processor):
     become("alice")
     record()
@@ -138,6 +222,13 @@ def test_bedrock_calls_carry_the_ids(exporter):
             become(user)
             client.converse(modelId="anthropic.claude-3-haiku-20240307-v1:0", messages=question)
     assert [ids(s) for s in exporter.get_finished_spans()] == [(f"conv-{u}", u) for u in USERS]
+
+
+def test_bedrock_spans_without_attributes_carry_the_ids(exporter):
+    """Bedrock's instrumentation fails before it sets any when metrics are off."""
+    become("alice")
+    trace.get_tracer("opentelemetry.instrumentation.bedrock").start_span("bedrock.converse").end()
+    assert ids(exporter.get_finished_spans()[0]) == ("conv-alice", "alice")
 
 
 def test_a_vapi_call_keeps_its_own_ids(exporter):
@@ -214,6 +305,23 @@ def test_propagate_context_in_a_pool(exporter):
     assert moda.user_id == "alice"
 
 
+def test_propagate_context_keeps_the_span_the_work_was_submitted_in(exporter):
+    become("alice")
+    work = moda.propagate_context(record)
+    with ThreadPoolExecutor() as pool, trace.get_tracer("app").start_as_current_span("request") as request:
+        pool.submit(work).result()
+    call = exporter.get_finished_spans()[0]
+    assert call.parent.span_id == request.get_span_context().span_id
+    assert ids(call) == ("conv-alice", "alice")
+
+
+def test_propagate_context_carries_experiment_decisions():
+    decisions = ContextVar("decisions", default=None)
+    decisions.set("variant-b")
+    with ThreadPoolExecutor() as pool:
+        assert pool.submit(moda.propagate_context(decisions.get)).result() == "variant-b"
+
+
 # LangChain, with its real instrumentation
 
 
@@ -221,7 +329,9 @@ class FakeModel(BaseChatModel):
     """Calls the weather tool once if it has tools. Can trace its request as Anthropic's SDK does."""
 
     tools: List[Any] = []
-    native: bool = False
+    native: List[str] = []  # the response ID of each request it sends
+    returns: Optional[str] = None  # the response ID it reports
+    fails: bool = False
 
     @property
     def _llm_type(self) -> str:
@@ -231,15 +341,22 @@ class FakeModel(BaseChatModel):
         return self.model_copy(update={"tools": list(tools)})
 
     def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        if self.native:
+        for response_id in self.native:
             with trace.get_tracer("com.anthropic.sdk.python").start_as_current_span("anthropic.messages.create") as s:
-                s.set_attributes({"gen_ai.usage.input_tokens": 11, "gen_ai.usage.output_tokens": 7})
+                s.set_attributes({"gen_ai.response.id": response_id, "gen_ai.usage.input_tokens": 11})
+                record("POST", {"http.method": "POST"})
+        if self.fails:
+            raise RuntimeError("busy")
         usage = {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
         calls = []
         if self.tools and messages[-1].type != "tool":
             calls = [{"name": "weather", "args": {"city": "Oslo"}, "id": "call_1"}]
         message = AIMessage(content="answer", tool_calls=calls, usage_metadata=usage)
-        return ChatResult(generations=[ChatGeneration(message=message)])
+        output = {"id": self.returns} if self.returns else None
+        return ChatResult(generations=[ChatGeneration(message=message)], llm_output=output)
+
+    def _combine_llm_outputs(self, llm_outputs: Any) -> Any:
+        return {}
 
 
 @tool
@@ -310,6 +427,51 @@ def test_langchain_metadata_ends_with_its_run(exporter):
         assert sessions == ["session-alice", None]
 
 
+@pytest.mark.parametrize("way", ways_to_call())
+def test_nothing_of_a_langchain_run_is_left_after_an_await(exporter, way):
+    async def main() -> None:
+        result = ways_to_call()[way]("q")
+        if asyncio.iscoroutine(result):
+            await result
+        assert not any(get_current().values())  # the suppression flag of a chain stays, turned off
+        exporter.clear()
+        record("unrelated")
+
+    asyncio.run(main())
+    assert exporter.get_finished_spans()[0].parent is None
+
+
+def test_nothing_of_a_failed_or_tagged_async_run_is_left(exporter):
+    async def main() -> None:
+        with pytest.raises(RuntimeError):
+            await FakeModel(fails=True).ainvoke("q")
+        assert not get_current()
+        await FakeModel().ainvoke("q", {"metadata": {"session_id": "alice"}})
+        await FakeModel().agenerate([[HumanMessage("1")], [HumanMessage("2")]])
+        await weather.ainvoke({"city": "Oslo"})
+        assert not get_current()
+
+    asyncio.run(main())
+
+
+def test_the_context_is_restored_once_however_often_it_is_set_up():
+    from opentelemetry.instrumentation.langchain.callback_handler import TraceloopCallbackHandler
+
+    patched = TraceloopCallbackHandler._create_span
+    restore_context_after_runs()
+    assert TraceloopCallbackHandler._create_span is patched
+
+
+def test_a_langgraph_thread_does_not_split_a_run(exporter):
+    """LangChain's instrumentation puts `thread_id` on the outer spans of a run only."""
+    become("alice")
+    agent = create_agent(FakeModel(), tools=[weather], checkpointer=InMemorySaver())
+    agent.invoke({"messages": [HumanMessage("weather?")]}, {"configurable": {"thread_id": "thread-9"}})
+    spans = exporter.get_finished_spans()
+    assert "thread-9" in [s.attributes.get("gen_ai.conversation.id") for s in spans]
+    assert {ids(s) for s in spans} == {("conv-alice", "alice")}
+
+
 def test_a_langchain_run_leaves_the_apps_own_span_current(exporter):
     with trace.get_tracer("app").start_as_current_span("request") as request:
         FakeModel().invoke("one")
@@ -337,9 +499,25 @@ def test_langchain_batch_keeps_the_ids(exporter):
     assert [ids(s) for s in model_spans(exporter)] == [("conv-alice", "alice")] * 4
 
 
-def test_a_native_span_inside_a_langchain_call_is_not_sent(exporter):
-    FakeModel(native=True).invoke("hi")
-    assert [s.name for s in exporter.get_finished_spans()] == ["FakeModel.chat"]
+@pytest.mark.parametrize("returns", [None, "msg_1"])
+def test_a_native_span_inside_a_langchain_call_is_not_sent(exporter, returns):
+    FakeModel(native=["msg_1"], returns=returns).invoke("hi")
+    post, call = exporter.get_finished_spans()
+    assert (post.name, call.name) == ("POST", "FakeModel.chat")
+    assert post.parent.span_id == call.context.span_id
+
+
+@pytest.mark.parametrize("returns, sent", [("msg_2", ["msg_1"]), (None, ["msg_1", "msg_2"])])
+def test_other_requests_of_a_langchain_model_are_sent(exporter, returns, sent):
+    """A custom model can draft with one request and answer with another. LangChain records only what it returns."""
+    become("alice")
+    FakeModel(native=["msg_1", "msg_2"], returns=returns).invoke("hi")
+    spans = exporter.get_finished_spans()
+    native = [s for s in spans if s.name == "anthropic.messages.create"]
+    assert [s.attributes["gen_ai.response.id"] for s in native] == sent
+    assert {ids(s) for s in native} == {("conv-alice", "alice")}
+    exported = {s.context.span_id for s in spans}
+    assert all(s.parent.span_id in exported for s in spans if s.name == "POST")
 
 
 def test_a_native_span_outside_a_model_call_is_sent(exporter):

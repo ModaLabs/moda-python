@@ -4,41 +4,105 @@ The IDs are read when a span starts, in the caller's own context, and written wh
 whether it is an AI span, since most instrumentations say so after starting it, and whether it names its own IDs.
 """
 
+import copy
 import weakref
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
-from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_CONVERSATION_ID, GEN_AI_OPERATION_NAME
 from opentelemetry.semconv_ai import LLMRequestTypeValues, SpanAttributes
 
 from traceloop.sdk.conversation import get_conversation_id, get_user_id
 
 CONVERSATION_ID = "moda.conversation_id"
 USER_ID = "moda.user_id"
+_AI_SDK_PREFIX = "ai.telemetry.metadata."
+_GEN_AI_CONVERSATION_IDS = (GEN_AI_CONVERSATION_ID, "gen_ai.conversation_id")
 _AI_ATTRIBUTES = ("gen_ai.", "llm.", "tool.name", SpanAttributes.TRACELOOP_SPAN_KIND)
+_BEDROCK_SCOPE = "opentelemetry.instrumentation.bedrock"
+_LANGCHAIN_SCOPE = "opentelemetry.instrumentation.langchain"
 
 _Ids = Tuple[Optional[str], Optional[str]]
 
+# Spans whose IDs are complete as they are, by span ID.
+_with_own_ids: Set[int] = set()
 
-def _belongs_in_conversation(attributes: Any) -> bool:
+
+def keep_own_ids(span: Any) -> None:
+    """For a span started in somebody else's context, such as that of whoever collects a background response: it gets
+    no IDs but those it is given, also when it is given none. moda-openai calls this."""
+    if not isinstance(span, Span):  # it is not recorded
+        return
+    key = span.get_span_context().span_id
+    if key not in _with_own_ids:
+        _with_own_ids.add(key)
+        weakref.finalize(span, _with_own_ids.discard, key).atexit = False
+
+
+def _scope(span: ReadableSpan) -> str:
+    return span.instrumentation_scope.name if span.instrumentation_scope else ""
+
+
+def _belongs_in_conversation(span: ReadableSpan) -> bool:
     """Model calls, and the chains, agents and tools around them. Not the app's other spans, such as HTTP and SQL ones,
     nor embedding calls: ingest would add those to the conversation as tool calls and repeated messages."""
+    attributes = span.attributes or {}
     return (
         attributes.get(SpanAttributes.LLM_REQUEST_TYPE) != LLMRequestTypeValues.EMBEDDING.value
         and attributes.get(GEN_AI_OPERATION_NAME) != "embeddings"
-        and any(key.startswith(_AI_ATTRIBUTES) for key in attributes)
+        # Bedrock's instrumentation fails before it sets an attribute when metrics are off.
+        and (_scope(span) == _BEDROCK_SCOPE or any(key.startswith(_AI_ATTRIBUTES) for key in attributes))
     )
 
 
-def _missing_ids(attributes: Any, ids: _Ids) -> Dict[str, str]:
+def _missing_ids(span: ReadableSpan, ids: _Ids) -> Dict[str, str]:
     """The IDs to add. A span that names another conversation or user is not the caller's, so it gets neither."""
+    attributes = span.attributes or {}
     context = {key: value for key, value in zip((CONVERSATION_ID, USER_ID), ids) if value}
-    own = {key: attributes[key] for key in (CONVERSATION_ID, USER_ID) if attributes.get(key)}
-    if any(context.get(key) != value for key, value in own.items()):
+    own = {key: attributes.get(key) or attributes.get(_AI_SDK_PREFIX + key) for key in (CONVERSATION_ID, USER_ID)}
+    if any(value and context.get(key) != value for key, value in own.items()):
         return {}
-    return {key: value for key, value in context.items() if key not in own}
+    # LangChain's is the `thread_id` of LangGraph, and only on the outer spans of a run: it would split the run in two.
+    if CONVERSATION_ID in context and not own[CONVERSATION_ID] and _scope(span) != _LANGCHAIN_SCOPE:
+        stated = next((attributes[key] for key in _GEN_AI_CONVERSATION_IDS if attributes.get(key)), None)
+        if stated and stated != context[CONVERSATION_ID]:
+            return {}
+    return {key: value for key, value in context.items() if not attributes.get(key)}
+
+
+def _with_ids(span: ReadableSpan, ids: Dict[str, str]) -> ReadableSpan:
+    """A copy, because other processors get the same span, and may send it to another backend."""
+    stamped = copy.copy(span)
+    original: Any = span._attributes
+    attributes = BoundedAttributes(
+        maxlen=getattr(original, "maxlen", None),
+        attributes=dict(original),
+        immutable=False,
+        max_value_len=getattr(original, "max_value_len", None),
+    )
+    attributes.dropped = getattr(original, "dropped", 0)
+    # The last ones in stay when the span is full.
+    for key, value in ids.items():
+        attributes[key] = value
+    stamped._attributes = attributes
+    return stamped
+
+
+def _apply_edits(span: ReadableSpan, stamped: ReadableSpan, before: Dict[str, Any], ids: Dict[str, str]) -> None:
+    """What a callback changed on the copy, such as a redacted prompt, also changes for the processors after this one.
+    The IDs do not go on the original, redacted or not."""
+    for field, value in vars(stamped).items():
+        if field != "_attributes" and value is not vars(span).get(field):
+            setattr(span, field, value)
+    after: Any = stamped._attributes or {}
+    original: Any = span._attributes
+    for key in {*before, *after} - set(ids):
+        if key not in after:
+            original.pop(key, None)
+        elif key not in before or after[key] != before[key]:
+            original[key] = after[key]
 
 
 def add_context_ids(processor: SpanProcessor) -> None:
@@ -56,11 +120,18 @@ def add_context_ids(processor: SpanProcessor) -> None:
         on_start(span, parent_context)
 
     def stamping(span: ReadableSpan) -> None:
-        ids = started.get(span.get_span_context().span_id)
-        attributes = span.attributes or {}
-        if ids and _belongs_in_conversation(attributes) and (missing := _missing_ids(attributes, ids)):
-            span._attributes = BoundedAttributes(attributes={**attributes, **missing}, immutable=False)
-        on_end(span)
+        key = span.get_span_context().span_id
+        ids = None if key in _with_own_ids else started.get(key)
+        missing = _missing_ids(span, ids) if ids and _belongs_in_conversation(span) else {}
+        if not missing:
+            on_end(span)
+            return
+        stamped = _with_ids(span, missing)
+        before = dict(stamped._attributes or {})
+        try:
+            on_end(stamped)
+        finally:
+            _apply_edits(span, stamped, before, missing)
 
     processor.on_start = capturing  # type: ignore[method-assign]
     processor.on_end = stamping  # type: ignore[method-assign]

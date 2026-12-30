@@ -12,7 +12,8 @@
   LangGraph's nodes and the turns of a Vapi call are now in the conversation too. IDs set on a span itself still
   win. Embedding, HTTP and database calls stay out of the conversation.
 - **Unrelated LangChain calls are no longer merged into one conversation** when no ID is set. Each run is now its
-  own trace, and `metadata` given to one run no longer shows up on the next.
+  own trace, and `metadata` given to one run no longer shows up on the next. A direct model call after
+  `await model.ainvoke(...)` is recorded again.
 - An Anthropic call made through LangChain is sent once. Its tokens were counted twice.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,

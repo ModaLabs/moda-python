@@ -13,15 +13,29 @@ from opentelemetry.context import _RUNTIME_CONTEXT, Context, attach, get_current
 from opentelemetry.trace import Span, get_current_span
 from wrapt import wrap_function_wrapper
 
+_PATCHED = "_moda_restores_context"
+_ASYNC_ENDS = [
+    ("langchain_core.language_models.chat_models", "BaseChatModel.agenerate"),
+    ("langchain_core.language_models.llms", "BaseLLM.agenerate"),
+    *(
+        ("langchain_core.callbacks.manager", f"AsyncCallbackManagerFor{run}Run.on_{event}_{end}")
+        for run, event in (("LLM", "llm"), ("Chain", "chain"), ("Tool", "tool"), ("Retriever", "retriever"))
+        for end in ("end", "error")
+    ),
+]
+
 
 def restore_context_after_runs() -> None:
-    """Call it after `instrument()`."""
+    """Call it after `instrument()`. Calling it again does nothing."""
     from opentelemetry.instrumentation.langchain.callback_handler import TraceloopCallbackHandler as Handler
 
     create_span = getattr(Handler, "_create_span", None)
     end_span = getattr(Handler, "_end_span", None)
     if not create_span or not end_span:  # a version that works differently
         return
+    if getattr(Handler, _PATCHED, False):
+        return
+    setattr(Handler, _PATCHED, True)
     # The context each run's span started in, and the token that restores it, or None once the run is over.
     runs: "weakref.WeakKeyDictionary[Span, Tuple[Context, Any]]" = weakref.WeakKeyDictionary()
 
@@ -50,10 +64,16 @@ def restore_context_after_runs() -> None:
         runs[span] = context, None
         try:
             _RUNTIME_CONTEXT.detach(token)
-        except ValueError:  # async runs end in a task of their own: the next run leaves this one instead
+        except ValueError:  # async runs end in a task of their own: `finishing` leaves this one in the caller's
             return
         # Runs that started together end in the same order, so the one this started in can be over too.
         leave_finished_runs()
+
+    async def finishing(method: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            leave_finished_runs()
 
     def starting_graph(stream: Callable[..., Any], graph: Any, args: Any, kwargs: Any) -> Any:
         leave_finished_runs()
@@ -61,6 +81,12 @@ def restore_context_after_runs() -> None:
 
     Handler._create_span = creating
     Handler._end_span = ending
+    # What the task that started an async run awaits last. Models end their runs in tasks that `agenerate` gathers.
+    for module, method in _ASYNC_ENDS:
+        try:
+            wrap_function_wrapper(module, method, finishing)
+        except (ImportError, AttributeError):  # another version of LangChain
+            pass
     # A graph's own span does not go through the handler.
     for method in ("Pregel.stream", "Pregel.astream"):
         try:

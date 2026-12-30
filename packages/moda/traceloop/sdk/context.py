@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from typing import Any, Callable, Generator, Optional, TypeVar
 
+from opentelemetry.context import attach, detach, get_current
+
 from traceloop.sdk.conversation import (
     _set_conversation_id,
     _set_user_id,
@@ -121,7 +123,18 @@ def propagate_context(function: Callable[..., T]) -> Callable[..., T]:
 
     @functools.wraps(function)
     def run(*args: Any, **kwargs: Any) -> T:
+        # The span the work was handed over in, which OpenTelemetry has carried to this thread.
+        current = get_current()
+
+        def call() -> T:
+            token = attach(current) if current else None
+            try:
+                return function(*args, **kwargs)
+            finally:
+                if token:
+                    detach(token)
+
         # A context runs one call at a time, so each call gets a copy.
-        return context.copy().run(function, *args, **kwargs)
+        return context.copy().run(call)
 
     return run
