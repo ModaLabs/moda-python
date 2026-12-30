@@ -257,10 +257,32 @@ def _set_reply_with_thinking(span, prefix, content):
         elif block_type == "tool_use":
             blocks.append({"type": block_type, **{name: _get(block, name) for name in ("id", "name", "input")}})
 
+    # OpenTelemetry cuts a longer value, and what is left of the JSON cannot be read. The thinking goes first.
+    limit = getattr(getattr(span, "_limits", None), "max_span_attribute_length", None)
+
+    def excess():
+        return 0 if limit is None else len(json.dumps(blocks, cls=JSONEncoder)) - limit
+
+    for block in [block for block in blocks if block["type"] == "thinking"]:
+        while block["thinking"] and (over := excess()) > 0:
+            size = len(block["thinking"])
+            cut = max(1, size * over // len(json.dumps(block["thinking"])))  # a character can take several in JSON
+            block["thinking"] = block["thinking"][:max(0, size - cut)]
+        if not block["thinking"]:
+            blocks.remove(block)
+
     if [block["type"] for block in blocks] == ["text"]:
         set_span_attribute(span, f"{prefix}.content", blocks[0]["text"])
-    elif blocks:
+    elif blocks and excess() <= 0:
         set_span_attribute(span, f"{prefix}.content", json.dumps(blocks, cls=JSONEncoder))
+    else:  # too long without any thinking, so each part has its own attribute, as in a reply that has none
+        text = "".join(block["text"] for block in blocks if block["type"] == "text")
+        set_span_attribute(span, f"{prefix}.content", text)
+        for i, tool in enumerate(block for block in blocks if block["type"] == "tool_use"):
+            set_span_attribute(span, f"{prefix}.tool_calls.{i}.id", tool["id"])
+            set_span_attribute(span, f"{prefix}.tool_calls.{i}.name", tool["name"])
+            arguments = json.dumps(tool["input"], cls=JSONEncoder)
+            set_span_attribute(span, f"{prefix}.tool_calls.{i}.arguments", arguments)
 
 
 def _streamed_block(event):

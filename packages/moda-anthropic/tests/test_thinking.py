@@ -19,14 +19,15 @@ def assert_one_reply(span, thinking, text):
     assert not [key for key in span.attributes if key.startswith("gen_ai.completion.1.")]
 
 
+@pytest.mark.parametrize("sequence", [list, tuple])
 def test_input_events_leave_out_signatures_and_redacted_thinking(
-    instrument_with_content, logger_provider, log_exporter
+    instrument_with_content, logger_provider, log_exporter, sequence
 ):
-    reply = [
+    reply = sequence([
         {"type": "redacted_thinking", "data": "secret"},
         {"type": "thinking", "thinking": "I add.", "signature": "secret"},
         {"type": "text", "text": "It is 4."},
-    ]
+    ])
     emit_input_events(logger_provider.get_logger("test"), {"messages": [{"role": "assistant", "content": reply}]})
     (log,) = log_exporter.get_finished_logs()
     assert log.log_record.body == {

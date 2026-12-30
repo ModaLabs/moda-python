@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import anthropic
 import httpx
 import pytest
+from opentelemetry import trace
 
 SIGNATURE, REDACTED = "THE-SIGNATURE", "THE-REDACTED-DATA"
 # Clients this old pass httpx an argument that newer httpx versions removed, unless they are given a client.
@@ -245,3 +246,25 @@ def test_a_stream_the_app_stops_reading(exporter, options, last, expected):
     (span,) = exporter.get_finished_spans()
     assert json.loads(completion(span)["0.content"]) == expected
     assert completion(span)["0.role"] == "assistant"
+
+
+@pytest.mark.parametrize("limit, is_json", [(10, False), (60, False), (150, False), (400, True), (900, True)])
+def test_a_reply_can_be_read_when_attributes_have_a_length_limit(exporter, call, monkeypatch, limit, is_json):
+    tools = [tool_use(1, "Paris"), tool_use(2, "Rome")]
+    long = [thinking('"I" look.\n' * 50), text("Looking."), tools[0], thinking("\u00e9" * 100), tools[1]]
+    monkeypatch.setitem(REPLIES, "long", long)
+    monkeypatch.setattr(trace.get_tracer_provider()._span_limits, "max_span_attribute_length", limit)
+    call("long")
+    (span,) = exporter.get_finished_spans()
+    reply = completion(span)
+    assert all(len(value) <= limit for value in reply.values())
+    if is_json:
+        blocks = json.loads(reply["0.content"])
+        assert [block for block in blocks if block["type"] != "thinking"] == [text("Looking."), *tools]
+        assert [block for block in blocks if block["type"] == "thinking"]  # as much of it as there is room for
+    else:
+        assert reply["0.content"] == "Looking."
+        for i, tool in enumerate(tools):
+            assert reply[f"0.tool_calls.{i}.id"] == tool["id"]
+            assert reply[f"0.tool_calls.{i}.name"] == tool["name"][:limit]
+            assert reply[f"0.tool_calls.{i}.arguments"] == json.dumps(tool["input"])[:limit]

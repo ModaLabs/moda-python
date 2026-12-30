@@ -264,7 +264,7 @@ def _get(value, name):
 
 def without_thinking_secrets(content):
     """The content of a message in the request, which can repeat a reply, without what only Anthropic can read"""
-    if not isinstance(content, list):
+    if not isinstance(content, (list, tuple)):
         return content
     return [
         {"type": "thinking", "thinking": _get(block, "thinking")} if _get(block, "type") == "thinking" else block
