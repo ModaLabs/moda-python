@@ -65,6 +65,8 @@ from opentelemetry.trace import Span
 
 from moda.experiments._rules import USER_AGENT, _suppress_instrumentation
 from traceloop.sdk import DEFAULT_ENDPOINT
+from traceloop.sdk.config import is_tracing_enabled
+from traceloop.sdk.tracing.state_events import MAX_SPAN_STATE_CHARS, SpanStateEvents
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -107,8 +109,6 @@ _MAX_BATCH = 500
 _MAX_BODY_BYTES = 480 * 1024
 _MAX_QUEUED_WRITES = 5000
 _MAX_QUEUED_BYTES = 64 * 1024 * 1024
-#: Ingest refuses a trace request over 5 MB, so one span carries only this much state.
-_MAX_SPAN_STATE_CHARS = 256 * 1024
 _MAX_SEQUENCE = 2**31
 _MAX_SAFE_INTEGER = 2**53 - 1
 _ATTEMPTS = 3
@@ -223,6 +223,8 @@ def _clean(value: Any, pattern: Optional[Pattern[str]], budget: Optional[List[in
             value = dict(zip(value._fields, value))  # a NamedTuple: a list would lose the names the filter checks
         elif callable(getattr(value, "model_dump", None)):  # pydantic
             value = value.model_dump(mode="json")
+        elif hasattr(value, "__fields__") and callable(getattr(value, "dict", None)):  # pydantic 1
+            value = value.dict()
         elif callable(getattr(value, "tolist", None)):  # numpy
             value = value.tolist()
             if not isinstance(value, list):
@@ -350,8 +352,16 @@ def _wire_write(write: Mapping[str, Any], drop_keys: Optional[Pattern[str]], max
 _init_settings: Dict[str, Any] = {}
 
 
-def _use_init_settings(api_key: Optional[str], endpoint: Optional[str], enabled: bool) -> None:
-    _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled)
+def _use_init_settings(
+    api_key: Optional[str], endpoint: Optional[str], enabled: bool, headers: Optional[Mapping[str, str]] = None
+) -> None:
+    # Headers given to moda.init replace the key for traces, so they do here too.
+    authorization = next((value for name, value in (headers or {}).items() if name.lower() == "authorization"), None)
+    _init_settings.update(api_key=api_key, endpoint=endpoint, enabled=enabled, authorization=authorization)
+
+
+def _moda_is_on() -> bool:
+    return bool(_init_settings.get("enabled", True)) and is_tracing_enabled()
 
 
 def _state_writes_url(endpoint: str) -> str:
@@ -393,14 +403,33 @@ def _opener() -> urllib.request.OpenerDirector:
 # ------------------------------------------------------------------- span events
 
 
-def _exports_to_moda(span: Span) -> bool:
-    """Whether a processor of this span's provider sends its spans to Moda (see `get_default_span_processor`)."""
-    processors = getattr(getattr(span, "_span_processor", None), "_span_processors", ())
-    return any(getattr(processor, "_moda_exports", False) for processor in processors)
+_STORE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", re.ASCII)
+_WRITE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
+
+
+def _would_be_stored(wire: Mapping[str, Any]) -> bool:
+    """Whether ingest is sure to accept the write. It says nothing about an event it refuses.
+
+    A doubtful write goes over HTTP instead, where ingest decides and the refusal is reported.
+    """
+    op = wire["op"]
+    if op == "update":
+        has_content = isinstance(wire.get("fields", wire.get("value")), dict)
+    else:
+        has_content = op == "delete" or "value" in wire
+    now = time.time()
+    return (
+        has_content
+        and _STORE.fullmatch(wire["store"]) is not None
+        and _WRITE_ID.fullmatch(wire["writeId"]) is not None
+        and wire["key"] != "*"
+        and all(len(wire.get(name, "")) <= 256 for name in ("key", "userId", "conversationId"))
+        and _iso_time(now - 729 * 86400) <= wire["at"] <= _iso_time(now + 86000)
+    )
 
 
 def _has_room(span: Span, size: int) -> bool:
-    """Whether the span keeps and exports one more event of this size, whole.
+    """Whether the span itself keeps one more event of this size, whole.
 
     OpenTelemetry drops a span's oldest events past its limit and cuts long
     attributes, without an error. Half the events are left for others, so later
@@ -415,7 +444,7 @@ def _has_room(span: Span, size: int) -> bool:
     if limits.max_attribute_length is not None and size > limits.max_attribute_length:
         return False
     carried = sum(len(event.attributes.get(STATE_WRITE_ATTRIBUTE, "")) for event in events if event.attributes)
-    return bool(carried + size <= _MAX_SPAN_STATE_CHARS)
+    return bool(carried + size <= MAX_SPAN_STATE_CHARS)
 
 
 # ------------------------------------------------------------------------ writer
@@ -441,8 +470,10 @@ class StateWriter:
         max_batch: Most writes in one request, up to 500.
         flush_delay: Seconds that writes gather before they are sent.
         span_events: Which current spans carry writes as events. By default, those
-            that Moda's own exporter sends. True is every recording span, False none,
-            and a function decides per span. Writes that do not fit go over HTTP.
+            that Moda's exporter sends with this writer's key and endpoint; only Moda
+            gets the event. False is none. True, or a function that returns true for
+            a span, also adds events to other spans, where every exporter of the span
+            gets them. Writes that a span cannot carry go over HTTP.
         timeout: Seconds each request may take to connect, or to answer.
         on_error: Called with each `StateWriteError`, on the calling or the sending
             thread. By default the first of each kind is logged as a warning.
@@ -481,7 +512,9 @@ class StateWriter:
         self._reset()
 
         self._url: Optional[str] = None
-        self._api_key = ""
+        self._authorization = ""
+        # A writer with no key of its own is off whenever moda.init is.
+        self._follows_init = not api_key
         # The same order as moda.init: a key in code wins, and MODA_BASE_URL wins over an endpoint in code.
         key = api_key or _init_settings.get("api_key") or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY")
         target = (
@@ -491,17 +524,21 @@ class StateWriter:
             or _init_settings.get("endpoint")
             or DEFAULT_ENDPOINT
         )
-        if not api_key and not _init_settings.get("enabled", True):
-            return  # moda.init(enabled=False) turns this off too
+        if self._is_off():
+            return
         try:
-            if not isinstance(key, str) or not key.strip():
+            inherited = None if api_key else _init_settings.get("authorization")
+            if not inherited and (not isinstance(key, str) or not key.strip()):
                 raise StateWriteError("Moda state writes need an API key: call moda.init first, or pass api_key", 0)
-            self._api_key = key.strip()
+            self._authorization = inherited or f"Bearer {str(key).strip()}"
             self._url = _state_writes_url(target)
         except Exception as error:
             self._report(error, "Moda state writes have an endpoint that cannot be used", 0)
         with _writers_lock:
             _writers.add(self)
+
+    def _is_off(self) -> bool:
+        return self._follows_init and not _moda_is_on()
 
     def _reset(self) -> None:
         # Reentrant, for a signal handler or a finalizer that reports a write on a thread already in here.
@@ -520,7 +557,7 @@ class StateWriter:
         Takes the fields of `StateWrite` as keywords, or as one dict.
         """
         try:
-            if self._url is not None:
+            if self._url is not None and not self._is_off():
                 self._record({**(write or {}), **fields})
         except Exception as error:
             self._report(error, "Moda state write could not be read")
@@ -546,28 +583,44 @@ class StateWriter:
             span = trace.get_current_span()
             context = span.get_span_context()
             if context.is_valid:
-                if span.is_recording() and self._carries(span) and self._add_event(span, wire):
+                if span.is_recording() and self._add_event(span, wire):
                     return
                 wire["traceId"] = trace.format_trace_id(context.trace_id)
         self._enqueue(wire)
 
-    def _carries(self, span: Span) -> bool:
+    def _moda_events(self, span: Span) -> Optional[SpanStateEvents]:
+        """Where this span's events go to Moda alone, with this writer's key and endpoint. None if nowhere."""
+        processors = getattr(getattr(span, "_span_processor", None), "_span_processors", ())
+        for processor in processors:
+            events = getattr(processor, "_moda_state_events", None)
+            if isinstance(events, SpanStateEvents) and events.authorization == self._authorization:
+                try:
+                    if _state_writes_url(events.endpoint) == self._url:
+                        return events
+                except Exception:
+                    pass  # a gRPC endpoint, say
+        return None
+
+    def _add_event(self, span: Span, wire: Dict[str, Any]) -> bool:
         choice = self._span_events
         if callable(choice):
             try:
-                return bool(choice(span))
+                choice = bool(choice(span))
             except Exception as error:
                 self._report(error, "Moda state write span_events hook failed; sent over HTTP", 0)
-                return False
-        return _exports_to_moda(span) if choice is None else bool(choice)
-
-    def _add_event(self, span: Span, wire: Dict[str, Any]) -> bool:
-        text = _dumps(wire)
-        if _has_room(span, len(text) + len(',"sequence":2147483647')):
+                choice = False
+        moda_events = None if choice is False else self._moda_events(span)
+        if moda_events is None and not choice:
+            return False
+        if _would_be_stored(wire):
             with self._changed:
-                text = self._stamp(text)
-            span.add_event(STATE_WRITE_EVENT, {STATE_WRITE_ATTRIBUTE: text})
-            return True
+                text = self._stamp(_dumps(wire))
+            if moda_events is not None:
+                if moda_events.add(span, STATE_WRITE_EVENT, STATE_WRITE_ATTRIBUTE, text):  # type: ignore[arg-type]
+                    return True
+            elif _has_room(span, len(text)):
+                span.add_event(STATE_WRITE_EVENT, {STATE_WRITE_ATTRIBUTE: text})
+                return True
         # Moda gives an event without IDs those of its span. Do the same, so every write of a turn has one owner.
         attributes = getattr(span, "attributes", None) or {}
         for name, attribute in (("userId", "moda.user_id"), ("conversationId", "moda.conversation_id")):
@@ -697,7 +750,8 @@ class StateWriter:
             body = _BODY_START + b",".join(batch) + _BODY_END
             for attempt in range(_ATTEMPTS):
                 try:
-                    self._post(body, len(batch))
+                    left = self._timeout if deadline is None else deadline - time.monotonic()
+                    self._post(body, len(batch), max(0.001, min(self._timeout, left)))
                     return
                 except _Retryable as error:
                     delay = 0.2 * 2**attempt
@@ -712,13 +766,13 @@ class StateWriter:
                 self._finished += len(batch)
                 self._changed.notify_all()
 
-    def _post(self, body: bytes, count: int) -> None:
+    def _post(self, body: bytes, count: int, timeout: float) -> None:
         request = urllib.request.Request(
             self._url or "",
             data=body,
             method="POST",
             headers={
-                "Authorization": f"Bearer {self._api_key}",
+                "Authorization": self._authorization,
                 "Content-Type": "application/json",
                 # Cloudflare, in front of Moda's ingest, refuses Python's own user agent.
                 "User-Agent": USER_AGENT,
@@ -727,7 +781,7 @@ class StateWriter:
         try:
             # Without this, an app that instruments urllib would trace each request.
             with _suppress_instrumentation():
-                with _opener().open(request, timeout=self._timeout) as response:
+                with _opener().open(request, timeout=timeout) as response:
                     answer = response.read()
         except urllib.error.HTTPError as error:
             error.close()
@@ -737,13 +791,16 @@ class StateWriter:
         except (OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", error)
             raise _Retryable(type(reason).__name__ if isinstance(reason, Exception) else "no connection") from error
-        if not answer:
-            return
         try:
-            rejected = json.loads(answer).get("rejected") or []
+            result = json.loads(answer)
+            rejected = result.get("rejected") or []
             reasons = sorted({str(item.get("reason")) for item in rejected})
+            missing = count - int(result["accepted"]) - len(rejected)
         except Exception as error:
             raise StateWriteError("Moda state writes got an answer that is not Moda's", count) from error
+        if missing > 0:
+            message = "Moda did not confirm every state write"
+            self._report(StateWriteError(message, missing), message)
         if rejected:
             message = f"Moda rejected state writes: {', '.join(reasons)}"
             self._report(StateWriteError(message, len(rejected)), message)

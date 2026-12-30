@@ -163,7 +163,12 @@ def init(
         init_kwargs["api_endpoint"] = endpoint
 
     _moda_instance.init(**init_kwargs)
-    _use_init_settings_for_state(api_key, endpoint or kwargs.get("api_endpoint"), kwargs.get("enabled", True))
+    _use_init_settings_for_state(
+        api_key,
+        endpoint or kwargs.get("api_endpoint"),
+        kwargs.get("enabled", True),
+        _rules_headers(kwargs.get("headers")),
+    )
 
     # The rules used are those of the environment the spans carry. The tracer's
     # resource is built at the first init, so that is where it is read from.

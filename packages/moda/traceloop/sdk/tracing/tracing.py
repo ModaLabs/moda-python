@@ -34,6 +34,7 @@ from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import Instruments
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
+from traceloop.sdk.tracing.state_events import SpanStateEvents
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
 from typing import Callable, Dict, List, Optional, Set, Union
@@ -435,16 +436,17 @@ def get_default_span_processor(
         processor = BatchSpanProcessor(spans_exporter)
 
     setattr(processor, "_traceloop_processor", True)
-    # Where a custom exporter sends spans is unknown, so moda.state does not put state writes on them.
-    setattr(processor, "_moda_exports", exporter is None)
+    native_duplicates = NativeDuplicates()
+    # Where a custom exporter sends spans is unknown, so they carry no reported state writes (moda.state).
+    state_events = SpanStateEvents(endpoint, request_headers, native_duplicates) if exporter is None else None
+    setattr(processor, "_moda_state_events", state_events)
     export = processor.on_end
 
     def on_end(span: ReadableSpan) -> None:
         if before_end:
             before_end(span)
-        export(span)
+        export(state_events.attach(span) if state_events else span)
 
-    native_duplicates = NativeDuplicates()
     processor.on_start = native_duplicates.watch(on_start)
     processor.on_end = native_duplicates.skip(on_end)
     return processor

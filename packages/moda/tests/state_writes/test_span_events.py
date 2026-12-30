@@ -1,4 +1,6 @@
+import contextvars
 import json
+import threading
 
 import pytest
 from opentelemetry import trace
@@ -15,21 +17,25 @@ ROW = {"store": "memories", "op": "upsert"}
 
 
 @pytest.fixture
-def turn(monkeypatch):
+def turn(monkeypatch, ingest):
     """Starts spans in a provider with Moda's own processor, whose exporter keeps them in memory."""
     exporter = InMemorySpanExporter()
     monkeypatch.setattr(tracing, "init_spans_exporter", lambda endpoint, headers: exporter)
 
-    def start(limits=None, sampler=None, scope="customer.app", processor=None, attributes=None):
+    def start(limits=None, sampler=None, scope="customer.app", processors=None, attributes=None):
         options = {"span_limits": limits} if limits else {}
         provider = TracerProvider(sampler=sampler, **options)
-        provider.add_span_processor(
-            processor or tracing.get_default_span_processor(disable_batch=True, api_endpoint="http://localhost")
-        )
+        for processor in processors or [moda_processor(ingest.url)]:
+            provider.add_span_processor(processor)
         return provider.get_tracer(scope).start_as_current_span("turn", attributes=attributes)
 
     start.exporter = exporter
     return start
+
+
+def moda_processor(url, key="test-key"):
+    headers = {"Authorization": f"Bearer {key}"}
+    return tracing.get_default_span_processor(disable_batch=True, api_endpoint=f"{url}/v1/traces", headers=headers)
 
 
 def events(exporter):
@@ -67,7 +73,7 @@ def custom_exporter():
 @pytest.mark.parametrize("processor", [other_processor, custom_exporter])
 def test_a_span_that_does_not_reach_moda_is_only_linked(turn, ingest, make_writer, processor):
     writer = make_writer()
-    with turn(processor=processor()) as span:
+    with turn(processors=[processor()]) as span:
         writer.record_state_write(**ROW, key="k", value=1)
     assert writer.flush(10)
     assert not span.events
@@ -77,7 +83,7 @@ def test_a_span_that_does_not_reach_moda_is_only_linked(turn, ingest, make_write
 @pytest.mark.parametrize("choice", [True, lambda span: span.name == "turn"])
 def test_the_caller_can_opt_a_span_in(turn, ingest, make_writer, choice):
     writer = make_writer(span_events=choice)
-    with turn(processor=other_processor()) as span:
+    with turn(processors=[other_processor()]) as span:
         writer.record_state_write(**ROW, key="k", value=1)
     assert writer.flush(10)
     assert len(span.events) == 1 and not ingest.requests
@@ -109,17 +115,59 @@ def test_a_named_trace_goes_over_http(turn, ingest, make_writer):
     ]
 
 
-@pytest.mark.parametrize("limit", [128, 3, 1, 0])
-def test_writes_past_the_event_limit_go_over_http(turn, ingest, make_writer, limit):
-    writers = [make_writer(), make_writer()]
-    attributes = {"moda.user_id": "u1", "moda.conversation_id": "c1"}
-    with turn(limits=SpanLimits(max_events=limit), attributes=attributes) as span:
+def test_only_moda_gets_the_event(turn, ingest, make_writer):
+    backend = InMemorySpanExporter()
+    writer = make_writer()
+    with turn(
+        processors=[SimpleSpanProcessor(backend), moda_processor(ingest.url), SimpleSpanProcessor(backend)]
+    ) as span:
+        writer.record_state_write(**ROW, key="k", value="PRIVATE")
+        assert not span.events
+    assert [event["value"] for event in events(turn.exporter)] == ["PRIVATE"]
+    assert len(backend.get_finished_spans()) == 2 and not any(s.events for s in backend.get_finished_spans())
+    assert writer.flush(10) and not ingest.requests
+
+
+@pytest.mark.parametrize("url,key", [(None, "another workspace"), ("https://another.example", "test-key")])
+def test_a_span_that_goes_elsewhere_in_moda_does_not_carry_the_write(turn, ingest, make_writer, url, key):
+    writer = make_writer()
+    with turn(processors=[moda_processor(url or ingest.url, key)]):
+        writer.record_state_write(**ROW, key="k", value=1)
+    assert writer.flush(10)
+    assert not events(turn.exporter) and len(ingest.writes) == 1
+
+
+@pytest.mark.parametrize(
+    "limits", [SpanLimits(max_events=4), SpanLimits(max_events=0), SpanLimits(max_attribute_length=50)]
+)
+def test_the_spans_own_limits_do_not_touch_the_writes(turn, ingest, make_writer, limits):
+    writer = make_writer()
+    with turn(limits=limits) as span:
         for i in range(300):
-            writers[i % 2].record_state_write(**ROW, key=str(i), value=1)
+            writer.record_state_write(**ROW, key=str(i), value="x" * 100)
+        for _ in range(9):
+            span.add_event("a later event")
+    assert writer.flush(10) and not ingest.requests
+    kept = events(turn.exporter)
+    assert [write["key"] for write in kept] == [str(i) for i in range(300)]
+    assert {write["value"] for write in kept} == {"x" * 100}
+    (exported,) = turn.exporter.get_finished_spans()
+    assert exported.dropped_events == span.dropped_events
+
+
+@pytest.mark.parametrize("limit", [128, 3, 1, 0])
+def test_another_exporters_span_carries_what_it_keeps(turn, ingest, make_writer, limit):
+    writer = make_writer(span_events=True)
+    attributes = {"moda.user_id": "u1", "moda.conversation_id": "c1"}
+    with turn(processors=[other_processor()], limits=SpanLimits(max_events=limit), attributes=attributes) as span:
+        for i in range(300):
+            writer.record_state_write(**ROW, key=str(i), value=1)
         for _ in range(limit // 2):
             span.add_event("a later event")
-    assert all(writer.flush() for writer in writers)
-    kept = events(turn.exporter)
+    assert writer.flush(10)
+    kept = [
+        json.loads(e.attributes[state.STATE_WRITE_ATTRIBUTE]) for e in span.events if e.name == state.STATE_WRITE_EVENT
+    ]
     assert len(kept) == limit // 2
     assert sorted(int(write["key"]) for write in kept + ingest.writes) == list(range(300))
     # Moda gives the events the span's owner, so the others must have it too.
@@ -128,12 +176,60 @@ def test_writes_past_the_event_limit_go_over_http(turn, ingest, make_writer, lim
 
 
 @pytest.mark.parametrize("limits", [SpanLimits(max_attribute_length=50), SpanLimits(max_event_attributes=0)])
-def test_a_write_the_span_would_cut_goes_over_http(turn, ingest, make_writer, limits):
-    writer = make_writer()
-    with turn(limits=limits):
+def test_a_write_another_exporters_span_would_cut_goes_over_http(turn, ingest, make_writer, limits):
+    writer = make_writer(span_events=True)
+    with turn(processors=[other_processor()], limits=limits) as span:
         writer.record_state_write(**ROW, key="k", value="x" * 100)
     assert writer.flush(10)
-    assert not events(turn.exporter) and ingest.writes[0]["value"] == "x" * 100
+    assert not span.events and ingest.writes[0]["value"] == "x" * 100
+
+
+def test_a_span_moda_skips_goes_over_http(turn, ingest, make_writer, monkeypatch):
+    monkeypatch.setattr(tracing.NativeDuplicates, "skips", lambda self, context: True)
+    writer = make_writer()
+    with turn():
+        writer.record_state_write(**ROW, key="k", value=1)
+    assert writer.flush(10) and len(ingest.writes) == 1
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        {"op": "upsert"},
+        {"op": "update"},
+        {"op": "update", "value": "text"},
+        {"value": 1, "store": "a b"},
+        {"value": 1, "key": "*"},
+        {"value": 1, "write_id": "has space"},
+        {"value": 1, "at": 0},
+        {"value": 1, "user_id": "u" * 600},
+    ],
+)
+def test_a_write_moda_may_refuse_goes_over_http_to_hear_of_it(turn, ingest, make_writer, write):
+    writer = make_writer()
+    with turn():
+        writer.record_state_write({**ROW, "key": "k", **write})
+    assert writer.flush(10)
+    assert not events(turn.exporter) and len(ingest.writes) == 1
+
+
+def test_no_write_is_lost_or_doubled_as_a_span_ends(turn, ingest, make_writer):
+    writer = make_writer(flush_delay=0.05)
+    for round_ in range(100):
+        with turn() as span:
+            context = contextvars.copy_context()
+
+            def report(context=context, round_=round_):
+                for i in range(20):
+                    context.run(writer.record_state_write, **ROW, key=f"{round_}/{i}", value=1)
+
+            thread = threading.Thread(target=report)
+            thread.start()
+            span.end()
+            thread.join()
+    assert writer.flush(10)
+    keys = [write["key"] for write in events(turn.exporter) + ingest.writes]
+    assert sorted(keys) == sorted(f"{r}/{i}" for r in range(100) for i in range(20))
 
 
 def test_a_span_carries_a_bounded_amount_of_state(turn, ingest, make_writer):

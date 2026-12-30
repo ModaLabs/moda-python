@@ -292,14 +292,18 @@ they are refused with a 404, which is logged.
   moda.state.flush_state_writes_async()` does not block the event loop. Call
   `moda.flush()` before `os._exit`, at the end of a `multiprocessing` worker,
   and before a sandbox is killed: none of those run exit handlers.
-- **Inside a span that Moda exports**, the write becomes a `moda.state_write`
-  event on that span and is sent when the span ends. If it names no user or
+- **Inside a span that Moda exports**, the write is sent with that span, when
+  it ends, as a `moda.state_write` event. Only Moda gets the event: it is not on
+  the span that your other exporters see. If the write names no user or
   conversation, it gets those of the span. To report shared state from a span
-  that has a user, use a writer with `span_events=False`. Under any other span
-  the write goes over HTTP with that span's trace ID.
-- **Fields named like credentials are never sent**: tokens, secrets, passwords,
-  API keys, cookies and the like are removed at any depth. Only names are
-  checked, not text. Change the pattern with `drop_keys`.
+  that has a user, use a writer with `span_events=False`. Under any other span,
+  or with a custom `exporter`, the write goes over HTTP with the span's trace ID.
+- **Fields named like credentials are never sent.** A field is removed, at any
+  depth, if its name contains `token`, `secret`, `password`, `passwd`, `api_key`,
+  `authorization`, `cookie`, `refresh`, `access_key`, `private_key`,
+  `code_verifier`, `session_key` or `credential`, in any case, and with `_`, `-`
+  or nothing between the words. Other names, such as `pin` or `jwt`, and text
+  that holds a secret are sent. Set your own pattern with `drop_keys`.
 - **`redact` has the last look.** It gets a copy of each write and returns it,
   changed or not, or `None` to drop it. If it raises, the write is not sent:
 
@@ -312,8 +316,8 @@ they are refused with a 404, which is logged.
   moda.configure_state_writes(redact=redact)
   ```
 - **State writes do not follow the content tracing switch.**
-  `TRACELOOP_TRACE_CONTENT=false` does not stop them; `moda.init(enabled=False)`
-  does, unless you pass `api_key` to the writer.
+  `TRACELOOP_TRACE_CONTENT=false` does not stop them. `moda.init(enabled=False)`
+  and `TRACELOOP_TRACING_ENABLED=false` do, unless you pass `api_key` to the writer.
 - **Limits:** 64 KiB for `value`, `fields` and `before` together, and 32 levels
   of nesting. At most 5,000 writes or 64 MiB wait to be sent. What does not fit
   is dropped and reported.

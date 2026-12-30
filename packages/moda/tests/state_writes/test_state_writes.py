@@ -17,6 +17,7 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
+import pydantic.v1
 import pytest
 from pydantic import BaseModel
 
@@ -121,13 +122,41 @@ def test_unreachable(make_writer, errors):
     assert errors == ["Moda state writes failed (ConnectionRefusedError)"]
 
 
-def test_an_answer_that_is_not_modas(ingest, make_writer, errors):
-    ingest.respond = lambda n: (200, "<html>sign in</html>")
+@pytest.mark.parametrize("answer", ["<html>sign in</html>", "", "{}", "[]"])
+def test_an_answer_that_is_not_modas(ingest, make_writer, errors, answer):
+    ingest.respond = lambda n: (200, answer)
     writer = make_writer()
     writer.record_state_write(**ROW, value=1)
     assert writer.flush(10)
     assert len(ingest.requests) == 1
     assert errors == ["Moda state writes got an answer that is not Moda's"]
+
+
+def test_writes_the_answer_does_not_account_for_are_reported(ingest, make_writer, errors):
+    ingest.respond = lambda n: (202, '{"accepted":0,"rejected":[]}')
+    writer = make_writer()
+    writer.record_state_write(**ROW, value=1)
+    assert writer.flush(10)
+    assert errors == ["Moda did not confirm every state write"]
+
+
+def test_flush_keeps_its_deadline_when_no_thread_can_start(ingest, make_writer, monkeypatch):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    def slow(n):
+        time.sleep(1)
+        return 202
+
+    ingest.respond = slow
+    writer = make_writer()
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", refuse)
+        writer.record_state_write(**ROW, value=1)
+    monkeypatch.setattr(writer, "_start_thread", lambda: False)
+    started = time.monotonic()
+    writer.flush(0.1)
+    assert time.monotonic() - started < 0.6
 
 
 def test_requests_stay_under_the_body_limit(ingest, make_writer, errors):
@@ -186,6 +215,10 @@ def test_python_values_become_json_and_are_filtered(ingest, make_writer, errors)
         user: str
         password: str
 
+    class OldModel(pydantic.v1.BaseModel):
+        name: str
+        secret: str
+
     class Array:
         def tolist(self):
             return [1.5, 2.5]
@@ -202,6 +235,7 @@ def test_python_values_become_json_and_are_filtered(ingest, make_writer, errors)
             "path": PurePosixPath("/a/b"),
             "color": Color.RED,
             "login": Login("u", "p"),
+            "old": OldModel(name="n", secret="s"),
             "tuple": (1, float("nan"), float("inf")),
             "set": {7},
             "array": Array(),
@@ -221,6 +255,7 @@ def test_python_values_become_json_and_are_filtered(ingest, make_writer, errors)
         "path": "/a/b",
         "color": "red",
         "login": {"user": "u"},
+        "old": {"name": "n"},
         "tuple": [1, None, None],
         "set": [7],
         "array": [1.5, 2.5],
@@ -506,7 +541,7 @@ def test_ids_are_not_taken_from_the_context(ingest, make_writer):
 def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
     def resolved(**options):
         writer = state.StateWriter(on_error=lambda error: errors.append(str(error)), **options)
-        return writer._api_key, writer._url
+        return writer._authorization.removeprefix("Bearer "), writer._url
 
     default = "https://moda-ingest.modas.workers.dev/v1/state-writes"
     assert resolved() == ("", None)
@@ -522,6 +557,29 @@ def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
     assert resolved() == ("", None)
     assert resolved(api_key="own")[0] == "own"
     assert len(errors) == 1
+
+
+def test_headers_given_to_init_replace_its_key(ingest):
+    headers = {"authorization": "Bearer header-key"}
+    state._use_init_settings("init-key", ingest.url, True, headers)
+    state.StateWriter().record_state_write(**ROW, value=1)
+    state.StateWriter(api_key="own").record_state_write(**ROW, value=1)
+    assert state.flush_state_writes(10)
+    assert {sent["Authorization"] for _, sent, _ in ingest.requests} == {"Bearer header-key", "Bearer own"}
+
+
+@pytest.mark.parametrize("switch", ["init", "environment"])
+def test_turning_moda_off_stops_writers_made_before(ingest, monkeypatch, switch):
+    state._use_init_settings("init-key", ingest.url, True)
+    follows, own = state.StateWriter(), state.StateWriter(api_key="own")
+    if switch == "init":
+        state._use_init_settings("init-key", ingest.url, False)
+    else:
+        monkeypatch.setenv("TRACELOOP_TRACING_ENABLED", "false")
+    follows.record_state_write(**ROW, value="off")
+    own.record_state_write(**ROW, value="own key")
+    assert state.flush_state_writes(10)
+    assert [write["value"] for write in ingest.writes] == ["own key"]
 
 
 def run_script(script, ingest, **env):

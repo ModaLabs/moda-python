@@ -10,6 +10,10 @@ import moda
 from moda import state
 
 
+def accepted(body):
+    return json.dumps({"accepted": len(json.loads(body)["writes"]), "rejected": []})
+
+
 class Ingest:
     """Records each request. `respond(n)` gives the n-th answer: a status, or (status, body)."""
 
@@ -26,7 +30,7 @@ class Ingest:
                     ingest.requests.append((self.path, dict(self.headers), body))
                     n = len(ingest.requests)
                 answer = ingest.respond(n)
-                status, text = answer if isinstance(answer, tuple) else (answer, '{"accepted":1,"rejected":[]}')
+                status, text = answer if isinstance(answer, tuple) else (answer, accepted(body))
                 try:
                     self.send_response(status)
                     if 300 <= status < 400:
@@ -67,7 +71,13 @@ def ingest():
 
 @pytest.fixture(autouse=True)
 def clean_settings(monkeypatch):
-    for name in ("MODA_BASE_URL", "TRACELOOP_BASE_URL", "MODA_API_KEY", "TRACELOOP_API_KEY"):
+    for name in (
+        "MODA_BASE_URL",
+        "TRACELOOP_BASE_URL",
+        "MODA_API_KEY",
+        "TRACELOOP_API_KEY",
+        "TRACELOOP_TRACING_ENABLED",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(state, "_init_settings", {})
     moda.conversation_id = moda.user_id = None
