@@ -270,8 +270,7 @@ def init(ingest, exporter, monkeypatch):
     from traceloop.sdk.tracing.tracing import TracerWrapper
 
     def configure(headers, endpoint=None):
-        monkeypatch.setattr(TracerWrapper, "headers", headers)
-        monkeypatch.setattr(TracerWrapper, "endpoint", endpoint or f"{ingest.url}/v1/traces")
+        monkeypatch.setattr(TracerWrapper, "exports_to", (endpoint or f"{ingest.url}/v1/traces", headers))
 
     return configure
 
@@ -468,6 +467,61 @@ def test_a_script_that_exits_right_away(ingest):
     assert result.returncode == 0, result.stderr
     assert sorted(body["turnId"] for body in ingest.snapshots) == ["at-exit", "flushed"]
     assert len(ingest.files) == 1
+
+
+def credentials(ingest):
+    """The Authorization header of every request, by path."""
+    return {
+        path: next(value for name, value in headers.items() if name.lower() == "authorization")
+        for _, path, headers, _ in ingest.requests
+    }
+
+
+SPAN_AND_SNAPSHOT = """
+        from opentelemetry import trace
+        with trace.get_tracer("test").start_as_current_span("turn"):
+            pass
+        moda.TurnSnapshots("script").capture("t", conversation_id="c")
+        moda.flush()
+"""
+
+
+def test_a_second_init_moves_neither_traces_nor_snapshots(ingest):
+    second = type(ingest)()
+    try:
+        result = run(
+            ingest,
+            f"""
+        import moda
+        moda.init("first-key", endpoint="{ingest.url}")
+        moda.init("second-key", endpoint="{second.url}")
+        {SPAN_AND_SNAPSHOT}""",
+            MODA_API_KEY="",
+            MODA_BASE_URL="",
+            TRACELOOP_METRICS_ENABLED="false",
+        )
+        assert result.returncode == 0, result.stderr
+        assert credentials(ingest) == dict.fromkeys(["/v1/traces", "/v1/turn-snapshots"], "Bearer first-key")
+        assert second.requests == []
+    finally:
+        second.close()
+
+
+@pytest.mark.parametrize("variable", ["OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS"])
+def test_snapshots_use_the_opentelemetry_headers_the_traces_use(ingest, variable):
+    result = run(
+        ingest,
+        f"""
+        import moda
+        moda.init()
+        {SPAN_AND_SNAPSHOT}""",
+        MODA_API_KEY="",
+        TRACELOOP_METRICS_ENABLED="false",
+        **{variable: "authorization=Bearer test-key"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert credentials(ingest) == dict.fromkeys(["/v1/traces", "/v1/turn-snapshots"], "Bearer test-key")
+    assert len(ingest.snapshots) == 1
 
 
 def test_a_hanging_ingest_does_not_hold_the_process_for_long(ingest):

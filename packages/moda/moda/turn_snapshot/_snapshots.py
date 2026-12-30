@@ -138,8 +138,8 @@ class TurnSnapshots:
         Args:
             harness: The agent's name, recorded on every snapshot.
             commit: The agent's own version, normally its deployed git commit. At most 64 characters.
-            api_key: Defaults to what the traces are sent with: the headers or key given to
-                `moda.init`, then MODA_API_KEY. Required for an endpoint other than the traces' one.
+            api_key: Defaults to what the traces are sent with: the headers or key given to the
+                first `moda.init`, then MODA_API_KEY. Required for an endpoint other than the traces' one.
             endpoint: Any http(s) value `moda.init` takes. Defaults to the one it uses. As there,
                 MODA_BASE_URL wins.
             state_artifact_keys: `state` keys always sent as a separate file, whatever their size.
@@ -628,6 +628,8 @@ def _trace_exporter() -> Tuple[Optional[str], Mapping[str, str]]:
     """Where the traces go and the headers they are sent with, or will be once `moda.init` runs."""
     from traceloop.sdk.tracing.tracing import TracerWrapper
 
+    if TracerWrapper.exports_to is not None:
+        return TracerWrapper.exports_to
     headers = TracerWrapper.headers or os.getenv("MODA_HEADERS") or os.getenv("TRACELOOP_HEADERS") or {}
     return TracerWrapper.endpoint, _parse_headers(headers) if isinstance(headers, str) else headers
 

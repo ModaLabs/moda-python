@@ -156,6 +156,7 @@ def clean(monkeypatch):
     # What an earlier test's moda.init left behind.
     monkeypatch.setattr(TracerWrapper, "headers", {})
     monkeypatch.setattr(TracerWrapper, "endpoint", None)
+    monkeypatch.setattr(TracerWrapper, "exports_to", None)
     monkeypatch.setattr(_upload, "RETRY_DELAY_SECONDS", 0.0)
     set_conversation_id_value(None)
     _upload._ingests.clear()

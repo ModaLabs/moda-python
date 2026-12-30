@@ -24,6 +24,7 @@ from opentelemetry.sdk.trace.export import (
 )
 from opentelemetry.context import Context
 
+from opentelemetry.util.re import parse_env_headers
 from opentelemetry.trace import get_tracer_provider, ProxyTracerProvider, Span
 from opentelemetry.context import get_value, attach, set_value
 from opentelemetry.instrumentation.threading import ThreadingInstrumentor
@@ -36,7 +37,7 @@ from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
 from traceloop.sdk.utils import is_notebook
 from traceloop.sdk.utils.package_check import is_package_installed
-from typing import Callable, Dict, List, Optional, Set, Union
+from typing import Callable, Dict, List, Optional, Set, Union, Tuple
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_AGENT_NAME,
 )
@@ -67,6 +68,9 @@ class TracerWrapper(object):
     enable_content_tracing: bool = True
     endpoint: str = None
     headers: Dict[str, str] = {}
+    #: The endpoint and headers the span exporter was created with. Unlike the two
+    #: above, a later init does not change them, because the exporter is kept.
+    exports_to: Optional[Tuple[str, Dict[str, str]]] = None
     __tracer_provider: TracerProvider = None
     __image_uploader: ImageUploader = None
     __disabled: bool = False
@@ -89,6 +93,11 @@ class TracerWrapper(object):
             if not TracerWrapper.endpoint:
                 return obj
 
+            own_exporter = exporter is None and processor is None
+            TracerWrapper.exports_to = (
+                TracerWrapper.endpoint,
+                dict(TracerWrapper.headers or (otlp_env_headers() if own_exporter else {})),
+            )
             obj.__image_uploader = image_uploader
             obj.__resource = Resource.create(TracerWrapper.resource_attributes)
             obj.__tracer_provider = init_tracer_provider(
@@ -283,6 +292,12 @@ def set_external_prompt_tracing_context(
 
 def is_llm_span(span) -> bool:
     return span.attributes.get(SpanAttributes.LLM_REQUEST_TYPE) is not None
+
+
+def otlp_env_headers() -> Dict[str, str]:
+    """The headers OpenTelemetry's HTTP exporter uses when it is given none."""
+    text = os.getenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", os.getenv("OTEL_EXPORTER_OTLP_HEADERS", ""))
+    return dict(parse_env_headers(text, liberal=True))
 
 
 def init_spans_exporter(api_endpoint: str, headers: Dict[str, str]) -> SpanExporter:
