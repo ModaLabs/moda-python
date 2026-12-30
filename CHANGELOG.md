@@ -1,7 +1,17 @@
 ## Unreleased
 
+### Added
+
+- **Turn snapshots.** `moda.TurnSnapshots` records what an agent's turn started
+  from (its tools, state, memory lookup and version) so Moda can replay it. It
+  works with any Python agent, sends in the background, and `moda.flush()` waits
+  for it. The format and hashes are the Node SDK's. See "Turn Snapshots" in the
+  `moda-ai` README.
+
 ### Fixed
 
+- `moda.init()` after `moda.init(enabled=False)` turns `@workflow`, `@task` and the
+  other decorators back on. Before, only automatic instrumentation came back.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.

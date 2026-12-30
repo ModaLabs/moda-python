@@ -249,6 +249,129 @@ A runnable walkthrough of all of this, offline, is in
 [`examples/experiments.py`](https://github.com/ModaLabs/moda-python/blob/main/packages/moda/examples/experiments.py):
 `cd packages/moda && uv run python examples/experiments.py`.
 
+## Turn Snapshots
+
+A turn snapshot records what an agent's turn started from: the tools the model
+was offered, the state your code reads, and the version of the agent. Moda uses
+it to replay the turn later. It works with any Python agent, sync or async.
+Moda turns it on per account; until then the SDK reports `HTTP 404`.
+
+A code review agent recording its starting point:
+
+```python
+import os
+import moda
+
+moda.init()  # reads MODA_API_KEY
+
+snapshots = moda.TurnSnapshots(
+    "code-review",
+    commit=os.environ["GIT_SHA"],  # the agent's own version, not the reviewed code
+)
+
+def review(run_id, pr, tools):
+    moda.conversation_id = f"{pr.repo}#{pr.number}"
+    snapshots.capture(
+        run_id,
+        tools=tools,  # the list you pass to OpenAI or Anthropic
+        state={
+            "review": {
+                "repo": pr.repo,
+                "pr": pr.number,
+                "baseSha": pr.base_sha,
+                "headSha": pr.head_sha,
+            }
+        },
+    )
+    ...  # run the agent
+    moda.flush()  # before a script or sandbox exits
+```
+
+Create one `TurnSnapshots` per agent and keep it. Call `capture` once per turn,
+before the first model call.
+
+| `capture` argument | |
+|---|---|
+| `turn_id` | Your own ID for the turn |
+| `conversation_id` | Defaults to `moda.conversation_id`. Must match the turn's traces |
+| `tools` | OpenAI, Anthropic or MCP tool definitions, as a list or a dict by name |
+| `state` | Whatever the agent's behavior depends on, by name. Moda stores it as it is, even with content tracing off, so leave secrets out |
+| `continuation` | `True` for a later step of a turn that already has a snapshot |
+| `trace_id`, `span_id` | Hex IDs of the turn's trace in Moda. Leave them out if it has not started |
+
+Two more things a turn can depend on:
+
+```python
+# Everything an MCP server or toolkit offers, when the model is not given all of it directly.
+# Goes with every later capture of this TurnSnapshots.
+snapshots.record_tool_list("mcp", "github", tools)
+
+# A memory lookup, with one score per ID. Goes with the conversation's next capture only.
+snapshots.record_recall("user goals", ids=["mem_1"], scores=[0.82])
+```
+
+With content tracing on, files sent inline (as base64) in a traced OpenAI or
+Anthropic call are uploaded for you. For a model call you record yourself,
+upload the file and put the returned block in the recorded message. Don't send
+the block to the model provider, which doesn't accept it.
+
+```python
+import json
+
+from opentelemetry import trace
+from traceloop.sdk.tracing.manual import LLMMessage, track_llm_call
+
+content = [{"type": "text", "text": "What does this chart show?"}]
+block = snapshots.upload_media(image_bytes, "image/png", file_name="chart.png")
+if block:
+    content.append(block)
+
+with track_llm_call(vendor="my-provider", type="chat") as span:
+    # Links the message to the turn. Automatic only for traced provider calls.
+    trace.get_current_span().set_attribute("moda.conversation_id", moda.conversation_id)
+    span.report_request(model="my-model", messages=[LLMMessage(role="user", content=json.dumps(content))])
+    answer = call_my_model(image_bytes)  # your own call, with the image itself
+    span.report_response(model="my-model", completions=[answer])
+```
+
+- **Your app is not affected.** Inputs are copied, never changed, and sent from
+  background threads. Failures go to `on_error` (default: a log warning), usually
+  on one of those threads.
+- **Flush before a short-lived process exits.** `moda.flush()` waits up to 30
+  seconds and tries failed files once more. It blocks, so in asyncio use
+  `await asyncio.to_thread(moda.flush)`. Without it, exit waits up to 5 seconds.
+  `snapshots.flush()` returns `True` when nothing is left to send or retry. What
+  was lost goes to `on_error`.
+- **Large content is sent once.** Tool lists, `state` fields over 8 KB and those
+  named in `state_artifact_keys` are uploaded as files, once per content, and
+  referenced by hash.
+- **A snapshot is at most 64 KB.** Beyond that the SDK drops the memory lookup,
+  then moves `state` fields to files, largest first, then shortens the tools and
+  tool lists. `state["$truncated"]` says what was left out.
+- **State must have a JSON form.** Dataclasses, pydantic models, dates, enums,
+  UUIDs and sets work. Any other field is replaced by an error marker and
+  reported. Send integers beyond 2^53 as text to keep them exact.
+- **A tool list nested over 200 levels is refused** and reported. The list
+  recorded before it stays in use.
+- **Failed requests are tried once more.** A file that still fails is kept in
+  memory for up to 24 hours and sent by a later `capture`, `retry_pending()` or
+  flush. A snapshot that still fails is lost.
+- **Nothing is sent when Moda is disabled**, with `moda.init(enabled=False)` or
+  `TRACELOOP_TRACING_ENABLED=false`. That includes what was still waiting.
+
+`TurnSnapshots` also takes `timeout` in seconds, `tool_source`, a function that
+names where an offered tool comes from, and `api_key` and `endpoint`.
+
+Leave those two out after a plain `moda.init`: snapshots go where the traces go,
+with the same credentials, even if `moda.init` runs again. Pass both if you don't
+call `moda.init`, or if you give it a custom `exporter` or `processor`, because
+Moda can't tell where those send. Until you do, no snapshot is sent and
+`on_error` says so.
+
+Snapshots don't use the OpenTelemetry certificate variables. For an endpoint with
+a private certificate authority, set `SSL_CERT_FILE`. An endpoint that requires a
+client certificate gets traces, but no snapshots.
+
 ## OpenClaw Integration
 
 OpenClaw can export OpenTelemetry data via its `diagnostics-otel` plugin.

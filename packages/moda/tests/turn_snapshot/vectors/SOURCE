@@ -1,0 +1,3 @@
+repository: ModaLabs/moda-node
+path: src/turn-snapshot.ts
+commit: 2e9014505aa413e094334833087bcf4d8b4f79ae

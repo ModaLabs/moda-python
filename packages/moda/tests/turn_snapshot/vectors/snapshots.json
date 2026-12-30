@@ -1,0 +1,662 @@
+[
+ {
+  "name": "minimal",
+  "input": {},
+  "bytes": 199,
+  "sha256": "aa5d345822ee52c02ba5deb410926e1cb6857ea084765d1642dba21d87b29345",
+  "summary": {
+   "tools": 0,
+   "toolLists": 0,
+   "state": null,
+   "truncated": null
+  },
+  "body": {
+   "schema": "moda_turn_snapshot.v1",
+   "harness": "agent",
+   "conversationId": "conversation",
+   "turnId": "turn",
+   "continuation": false,
+   "occurredAt": "2026-01-01T00:00:00.000Z",
+   "commit": "",
+   "tools": [],
+   "toolLists": []
+  },
+  "fileCount": 0,
+  "filesSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+ },
+ {
+  "name": "code_review",
+  "input": {
+   "harness": "code-review",
+   "commit": "3e972a5f0c1d2b3a4958677685940a1b2c3d4e5f",
+   "turnId": "run-1",
+   "conversationId": "pr-42",
+   "tools": {
+    "read_file": {
+     "description": "Read a file",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   "state": {
+    "review": {
+     "repo": "acme/web",
+     "pr": 42,
+     "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   }
+  },
+  "bytes": 533,
+  "sha256": "1661264888e2d5c56ee4ca0107f59a163586d721f7531a5332372bcac80372d5",
+  "summary": {
+   "tools": 1,
+   "toolLists": 0,
+   "state": [
+    "review"
+   ],
+   "truncated": null
+  },
+  "body": {
+   "schema": "moda_turn_snapshot.v1",
+   "harness": "code-review",
+   "conversationId": "pr-42",
+   "turnId": "run-1",
+   "continuation": false,
+   "occurredAt": "2026-01-01T00:00:00.000Z",
+   "commit": "3e972a5f0c1d2b3a4958677685940a1b2c3d4e5f",
+   "tools": [
+    {
+     "name": "read_file",
+     "schemaHash": "d23a12b206c7f8cd993c888f4d0069b97cfab25ead0bb674916ab7c98ae918a7",
+     "source": "native",
+     "offeredDirectly": true
+    }
+   ],
+   "toolLists": [],
+   "state": {
+    "review": {
+     "repo": "acme/web",
+     "pr": 42,
+     "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   }
+  },
+  "fileCount": 0,
+  "filesSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+ },
+ {
+  "name": "ids_and_continuation",
+  "input": {
+   "continuation": true,
+   "traceId": "0af7651916cd43dd8448eb211c80319c",
+   "spanId": "b7ad6b7169203331",
+   "state": {}
+  },
+  "bytes": 282,
+  "sha256": "a15be791899a257feccd129aee649c22c6166f1883bdc9a06682e2103e49488b",
+  "summary": {
+   "tools": 0,
+   "toolLists": 0,
+   "state": [],
+   "truncated": null
+  },
+  "body": {
+   "schema": "moda_turn_snapshot.v1",
+   "harness": "agent",
+   "conversationId": "conversation",
+   "turnId": "turn",
+   "traceId": "0af7651916cd43dd8448eb211c80319c",
+   "spanId": "b7ad6b7169203331",
+   "continuation": true,
+   "occurredAt": "2026-01-01T00:00:00.000Z",
+   "commit": "",
+   "tools": [],
+   "toolLists": [],
+   "state": {}
+  },
+  "fileCount": 0,
+  "filesSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+ },
+ {
+  "name": "recall_scores",
+  "input": {
+   "recall": {
+    "query": "goals",
+    "ids": [
+     "mem_1",
+     "mem_2"
+    ],
+    "scores": [
+     0.82,
+     1
+    ]
+   }
+  },
+  "bytes": 268,
+  "sha256": "f65a650b0f1ba3ccfb6eed2162aa3ba1683c56b83ec8d5ef1da7660f2770c47d",
+  "summary": {
+   "tools": 0,
+   "toolLists": 0,
+   "state": null,
+   "truncated": null
+  },
+  "body": {
+   "schema": "moda_turn_snapshot.v1",
+   "harness": "agent",
+   "conversationId": "conversation",
+   "turnId": "turn",
+   "continuation": false,
+   "occurredAt": "2026-01-01T00:00:00.000Z",
+   "commit": "",
+   "tools": [],
+   "toolLists": [],
+   "memory": {
+    "query": "goals",
+    "ids": [
+     "mem_1",
+     "mem_2"
+    ],
+    "scores": [
+     0.82,
+     1
+    ]
+   }
+  },
+  "fileCount": 0,
+  "filesSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+ },
+ {
+  "name": "tool_lists",
+  "input": {
+   "tools": {
+    "weather": {
+     "description": "Get weather",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "toolLists": [
+    [
+     "mcp",
+     "linkedin",
+     [
+      {
+       "name": "Search_Posts",
+       "description": "Search posts",
+       "inputSchema": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      {
+       "name": "weather",
+       "description": "dup of a direct tool"
+      }
+     ]
+    ],
+    [
+     "composio",
+     "gmail",
+     [
+      {
+       "slug": "GMAIL_SEND",
+       "name": "Send Email",
+       "input_parameters": {
+        "type": "object"
+       }
+      },
+      {
+       "slug": "",
+       "name": "Fallback",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      {
+       "description": "no name"
+      },
+      null,
+      "x"
+     ]
+    ],
+    [
+     "mcp",
+     "snake",
+     [
+      {
+       "name": "Snake",
+       "input_schema": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      {
+       "name": "Search_Posts"
+      },
+      {
+       "name": "Null",
+       "inputSchema": null,
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     ]
+    ]
+   ]
+  },
+  "bytes": 1412,
+  "sha256": "13521e682a3560e0997538063cb85321fc775a6b02f04e19ea237c74c59d3e64",
+  "summary": {
+   "tools": 6,
+   "toolLists": 3,
+   "state": null,
+   "truncated": null
+  },
+  "body": {
+   "schema": "moda_turn_snapshot.v1",
+   "harness": "agent",
+   "conversationId": "conversation",
+   "turnId": "turn",
+   "continuation": false,
+   "occurredAt": "2026-01-01T00:00:00.000Z",
+   "commit": "",
+   "tools": [
+    {
+     "name": "weather",
+     "schemaHash": "72377bb9ca7a1fe86c6d0eba5f27eab07ab3504a2ab0ff789483e7e8a508f7ea",
+     "source": "native",
+     "offeredDirectly": true
+    },
+    {
+     "name": "Search_Posts",
+     "schemaHash": "21c4882bf3833559642e8d176a99e30cb4dfe49f0447c8ec76c7534d3107d062",
+     "source": "mcp:linkedin",
+     "offeredDirectly": false
+    },
+    {
+     "name": "GMAIL_SEND",
+     "schemaHash": "7b5af5ba7e12acc24161b063599b2f8a443786a53e80649dec98cfc124f74ac9",
+     "source": "composio:gmail",
+     "offeredDirectly": false
+    },
+    {
+     "name": "Fallback",
+     "schemaHash": "4c4c440d9e3629b54d83052b3b4d3b106d768e45eceb57e53e38567f7dbfebe5",
+     "source": "composio:gmail",
+     "offeredDirectly": false
+    },
+    {
+     "name": "Snake",
+     "schemaHash": "4c4c440d9e3629b54d83052b3b4d3b106d768e45eceb57e53e38567f7dbfebe5",
+     "source": "mcp:snake",
+     "offeredDirectly": false
+    },
+    {
+     "name": "Null",
+     "schemaHash": "4c4c440d9e3629b54d83052b3b4d3b106d768e45eceb57e53e38567f7dbfebe5",
+     "source": "mcp:snake",
+     "offeredDirectly": false
+    }
+   ],
+   "toolLists": [
+    {
+     "provider": "mcp",
+     "name": "linkedin",
+     "sha256": "310e67cb99167be3cc9e93f1dcd26cfb4763d33dd0cf500a9f78c9357f7ba212"
+    },
+    {
+     "provider": "composio",
+     "name": "gmail",
+     "sha256": "10c11280a72fcd73ced872ad286f4667c105da545696ed3eceb275161a761a6e"
+    },
+    {
+     "provider": "mcp",
+     "name": "snake",
+     "sha256": "843fc01288a1f90aa082ce2f97a62c0e425f3766a408e6a11028226a0cd22704"
+    }
+   ]
+  },
+  "fileCount": 3,
+  "filesSha256": "6ab528ab458c292d2072e627e2cc87b95b0df88d8e18684fe6723808e663d680"
+ },
+ {
+  "name": "state_inline_and_files",
+  "input": {
+   "stateArtifactKeys": [
+    "page"
+   ],
+   "state": {
+    "plan": "trial",
+    "ratio": 0.1,
+    "tiny": 1e-7,
+    "big": 1e+21,
+    "list": [
+     1,
+     2.5,
+     null,
+     true
+    ],
+    "page": {
+     "text": "hi"
+    },
+    "at_limit": {
+     "$repeat": [
+      "y",
+      8190
+     ]
+    },
+    "over_limit": {
+     "$repeat": [
+      "y",
+      8191
+     ]
+    },
+    "wide": {
+     "$repeat": [
+      "é",
+      4096
+     ]
+    },
+    "wide_inline": {
+     "$repeat": [
+      "é",
+      4095
+     ]
+    }
+   }
+  },
+  "bytes": 16999,
+  "sha256": "b912884a8eb1eea7dc854e8a4cc742072311a15b0b854edb91ccff104071e18a",
+  "summary": {
+   "tools": 0,
+   "toolLists": 0,
+   "state": [
+    "at_limit",
+    "big",
+    "list",
+    "over_limit",
+    "page",
+    "plan",
+    "ratio",
+    "tiny",
+    "wide",
+    "wide_inline"
+   ],
+   "truncated": null
+  },
+  "fileCount": 3,
+  "filesSha256": "d0d29d180de07060d89c6631eab9a3e49762cebd4c0a30be785dade463bdec28"
+ },
+ {
+  "name": "memory_dropped",
+  "input": {
+   "recall": {
+    "query": "q",
+    "ids": {
+     "$many": [
+      8000,
+      "mem_#"
+     ]
+    },
+    "scores": {
+     "$many": [
+      8000,
+      0.5
+     ]
+    }
+   },
+   "state": {
+    "plan": "trial"
+   }
+  },
+  "bytes": 253,
+  "sha256": "66a03e569071207c208da100b58edf33d3c8232e81ecb666ff1cd5870afe0a84",
+  "summary": {
+   "tools": 0,
+   "toolLists": 0,
+   "state": [
+    "$truncated",
+    "plan"
+   ],
+   "truncated": {
+    "memory": true
+   }
+  },
+  "body": {
+   "schema": "moda_turn_snapshot.v1",
+   "harness": "agent",
+   "conversationId": "conversation",
+   "turnId": "turn",
+   "continuation": false,
+   "occurredAt": "2026-01-01T00:00:00.000Z",
+   "commit": "",
+   "tools": [],
+   "toolLists": [],
+   "state": {
+    "plan": "trial",
+    "$truncated": {
+     "memory": true
+    }
+   }
+  },
+  "fileCount": 0,
+  "filesSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+ },
+ {
+  "name": "state_moved",
+  "input": {
+   "state": {
+    "$many": [
+     12,
+     {
+      "$key": "field_#",
+      "$value": {
+       "$repeat": [
+        "s#",
+        3500
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "bytes": 63634,
+  "sha256": "138185dffdb13655a337eede64d8f40d244f9bf81002d40fc578b4b9de86f9d5",
+  "summary": {
+   "tools": 0,
+   "toolLists": 0,
+   "state": [
+    "field_0",
+    "field_1",
+    "field_10",
+    "field_11",
+    "field_2",
+    "field_3",
+    "field_4",
+    "field_5",
+    "field_6",
+    "field_7",
+    "field_8",
+    "field_9"
+   ],
+   "truncated": null
+  },
+  "fileCount": 3,
+  "filesSha256": "7bda33da5f308817889c3dda45896503dbca2efd2e95ea407473fb37ef4d4988"
+ },
+ {
+  "name": "tools_shortened",
+  "input": {
+   "tools": {
+    "$many": [
+     1500,
+     {
+      "$key": "tool_nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn_#",
+      "$value": {
+       "description": "d#",
+       "inputSchema": {
+        "type": "object"
+       }
+      }
+     }
+    ]
+   },
+   "recall": {
+    "query": "q",
+    "ids": [
+     "m"
+    ],
+    "scores": [
+     1
+    ]
+   },
+   "state": {
+    "a": {
+     "$repeat": [
+      "a",
+      7000
+     ]
+    },
+    "b": {
+     "$repeat": [
+      "b",
+      6000
+     ]
+    },
+    "small": 1
+   }
+  },
+  "bytes": 65427,
+  "sha256": "798f346f9ce47fe4765ffc609c048b60b43903b9cdd6872e390df23aeb3232c3",
+  "summary": {
+   "tools": 357,
+   "toolLists": 0,
+   "state": [
+    "$truncated",
+    "a",
+    "b",
+    "small"
+   ],
+   "truncated": {
+    "memory": true,
+    "tools": {
+     "total": 1500,
+     "kept": 357
+    }
+   }
+  },
+  "fileCount": 3,
+  "filesSha256": "12556f190442e7da0f9d0fafd4977da1b240e483bab717a3e773b0e6080a1f3e"
+ },
+ {
+  "name": "tools_over_count",
+  "input": {
+   "tools": {
+    "$many": [
+     2100,
+     {
+      "$key": "tool__#",
+      "$value": {
+       "description": "d#",
+       "inputSchema": {
+        "type": "object"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "bytes": 65467,
+  "sha256": "c3167b9f9d2f7b263038f5a672d6e2628e393c672b9152cc42a763079679abc8",
+  "summary": {
+   "tools": 460,
+   "toolLists": 0,
+   "state": [
+    "$truncated"
+   ],
+   "truncated": {
+    "tools": {
+     "total": 2100,
+     "kept": 460
+    }
+   }
+  },
+  "fileCount": 0,
+  "filesSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+ },
+ {
+  "name": "tool_lists_shortened",
+  "input": {
+   "toolLists": {
+    "$many": [
+     900,
+     [
+      "mcp",
+      "server_ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss_#",
+      [
+       {
+        "name": "shared"
+       }
+      ]
+     ]
+    ]
+   }
+  },
+  "bytes": 65475,
+  "sha256": "12e916b7ef033a10a43fadda9d97792e98c0249bf56719af6a7aaa8c54c2f585",
+  "summary": {
+   "tools": 0,
+   "toolLists": 371,
+   "state": [
+    "$truncated"
+   ],
+   "truncated": {
+    "toolLists": {
+     "total": 900,
+     "kept": 371
+    },
+    "tools": {
+     "total": 1,
+     "kept": 0
+    }
+   }
+  },
+  "fileCount": 1,
+  "filesSha256": "9c56f1c961ad467b2cfc2e29ff00923ab24808b68408b3a738ab681904b519dc"
+ }
+]

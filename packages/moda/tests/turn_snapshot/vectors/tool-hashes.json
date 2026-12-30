@@ -1,0 +1,70 @@
+[
+ {
+  "description": "Get weather",
+  "schema": {
+   "type": "object",
+   "properties": {
+    "city": {
+     "type": "string"
+    },
+    "days": {
+     "type": "number",
+     "default": 1.5
+    }
+   },
+   "required": [
+    "city"
+   ]
+  },
+  "hash": "7eca3cb05f044f4056276a802be6a3c34d2e277b8cc71ebf770f91bb2c5b197c"
+ },
+ {
+  "schema": {
+   "type": "object"
+  },
+  "hash": "7b5af5ba7e12acc24161b063599b2f8a443786a53e80649dec98cfc124f74ac9"
+ },
+ {
+  "description": "",
+  "schema": {},
+  "hash": "790ed61b48406d1ae023ab5d6317ae75dbb8b120b742097349be416bb2e5f852"
+ },
+ {
+  "description": "No schema",
+  "hash": "ee6c641d433418c2861926a57e8448053610fafe81115061e9624bc14bca8f43"
+ },
+ {
+  "description": "Null schema",
+  "schema": null,
+  "hash": "b13a2089871596d821d217cd8a9366df6c6e8a37cc5c771943c4a2334d76a67c"
+ },
+ {
+  "description": 42,
+  "schema": {
+   "type": "object"
+  },
+  "hash": "7b5af5ba7e12acc24161b063599b2f8a443786a53e80649dec98cfc124f74ac9"
+ },
+ {
+  "description": "Búsqueda 日本語 😀 \"quoted\"\n",
+  "schema": {
+   "😀": 1,
+   "ﬁ": 1e-7,
+   "é": {
+    "enum": [
+     "ü",
+     null,
+     1,
+     1.25,
+     true
+    ]
+   }
+  },
+  "hash": "683f0becae898539378ec3e23632820d9a82b765f72570b85e1b911f5ff4c7f7"
+ },
+ {
+  "description": "Boolean schema",
+  "schema": true,
+  "hash": "5e07a2597e77448313f1e819666ccfff0f08c7f97f744c47ec636060b6211655"
+ }
+]

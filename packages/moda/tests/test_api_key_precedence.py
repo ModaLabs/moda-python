@@ -16,6 +16,10 @@ def captured(monkeypatch):
         def set_static_params(resource_attributes, enable_content, endpoint, headers):
             seen["headers"] = headers
 
+        @staticmethod
+        def set_disabled(disabled):
+            pass
+
     monkeypatch.setattr(sdk, "TracerWrapper", FakeWrapper)
     monkeypatch.setenv("MODA_METRICS_ENABLED", "false")
     monkeypatch.setenv("TRACELOOP_METRICS_ENABLED", "false")
