@@ -1,3 +1,48 @@
+## moda-ai 0.1.8 and moda-anthropic 0.1.4
+
+Upgrade both packages together: `pip install -U moda-ai`. With `moda-ai` 0.1.7
+and `moda-anthropic` 0.1.4, calls are still sent twice with `anthropic` 1.14.0
+and later.
+
+### Fixed
+
+- **Each Anthropic call that Moda records is sent once.** `anthropic` 1.14.0 and later
+  starts an OpenTelemetry span of its own, which Moda exported next to its own
+  span, without a conversation ID. Moda now leaves that copy out of its own
+  export. Other span processors in the app still receive it.
+- **Moda's own span now covers more Anthropic calls:**
+  - `with client.messages.create(stream=True)`, `stream.get_final_text()`,
+    `messages.parse()`, `beta.messages.parse()` and `beta.messages.stream()` have
+    their output and tokens. So does `with_raw_response` without `stream=True` on
+    the async client.
+  - Failed and cancelled calls have a span. A stream that the app stops reading
+    early has one with the output and tokens received so far.
+- **Token counts of Anthropic streams are the final ones** once the stream's last
+  usage event has arrived. Some output tokens were counted twice, and the final
+  input and cache totals were ignored.
+- Beta calls that sample more than once have the sum of their sampling
+  iterations. Any compaction tokens are recorded separately, in
+  `anthropic.usage.compaction.input_tokens` and `.output_tokens`.
+- `async with client.beta.messages.stream()` no longer raises a `TypeError`.
+- When content tracing is off for a call, a failed Anthropic call records only the
+  type of the error, because its message can repeat the prompt.
+  `TRACELOOP_TRACE_CONTENT=false` turns it off, except for associations on the
+  content allowlist.
+
+### Changed
+
+- **Anthropic calls through `with_streaming_response`, and streamed calls through
+  `with_raw_response`, no longer record output or tokens.** They still have a span
+  with the conversation ID and, if content tracing is on, the prompt. An error
+  while the app reads the response is not recorded. Moda leaves these responses
+  to the app: with the sync client, it used to read the body of a non-streamed
+  `with_streaming_response` call before the app did.
+  - To record output and tokens, use `messages.create()`, `messages.stream()`, or
+    `with_raw_response` without `stream=True`.
+  - A non-streamed `with_streaming_response` call still records both if its body
+    is already in memory when the call returns, as with an HTTP transport that
+    buffers it.
+
 ## v0.51.0 (2026-01-20)
 
 ### Feat
