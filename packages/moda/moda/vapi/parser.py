@@ -6,7 +6,7 @@ that is null, missing or of the wrong type is treated as absent.
 
 import json
 import math
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from moda.vapi.types import (
     VapiAnalysis,
@@ -22,15 +22,6 @@ from moda.vapi.types import (
 # Vapi says "bot"; the OpenAI-style shape says "assistant".
 _ASSISTANT_ROLES = ("assistant", "bot")
 _TOOL_RESULT_ROLES = ("tool", "function", "tool_call_result")
-_LATENCIES = (
-    "modelLatency",
-    "voiceLatency",
-    "transcriberLatency",
-    "endpointingLatency",
-    "turnLatency",
-    "totalLatency",
-)
-_TRANSFER_FIELDS = ("destination", "fromAssistant", "toAssistant", "mode", "status", "transcript")
 
 # Fields Vapi puts beside `call` that belong to the call.
 _CALL_FIELDS = ("startedAt", "endedAt", "endedReason", "cost", "costs")
@@ -77,54 +68,11 @@ def as_json(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, default=str)
 
 
-# A list is only as good as its records: one that Moda can read nothing from must
-# not hide a copy that it can.
-def _messages(value: Any) -> list[Any]:
-    # A tool message without a result says nothing on its own.
-    found = [item for item in _normalize_messages({"messages": value}) if item["role"] != "tool" or item["content"]]
-    artifact: Any = {"messages": found}
-    return [entry for entry in extract_timeline(artifact) if entry["content"] or entry["kind"] == "tool_call"]
-
-
-def _latencies(value: Any) -> list[Any]:
-    return [item for item in as_list(value) if any(as_number(as_dict(item).get(key)) is not None for key in _LATENCIES)]
-
-
-def _transfers(value: Any) -> list[Any]:
-    return [item for item in as_list(value) if any(as_dict(item).get(key) for key in _TRANSFER_FIELDS)]
-
-
-def _costs(value: Any) -> list[Any]:
-    return [item for item in as_list(value) if extract_costs([item])]
-
-
-# How the fields that can be in two places are read. Any other field is used as it is.
-_READERS: dict[str, Callable[[Any], Any]] = {
-    "messages": _messages,
-    "messagesOpenAIFormatted": _messages,
-    "turnLatencies": _latencies,
-    "transfers": _transfers,
-    "costs": _costs,
-    "performanceMetrics": as_dict,
-    "cost": as_number,
-    "startedAt": as_identifier,
-    "endedAt": as_identifier,
-    "endedReason": as_identifier,
-    "number": as_identifier,
-    "summary": as_text,
-    "transcript": as_text,
-}
-
-
-def _is_usable(key: str, value: Any) -> bool:
-    return _READERS.get(key, lambda item: item)(value) not in (None, "", [], {})
-
-
 def _with_defaults(first: Any, second: Any) -> dict[str, Any]:
-    """`first`, with the fields it lacks (or has empty, or of a wrong type) taken from `second`."""
+    """`first`, with the fields it lacks (or has empty) taken from `second`."""
     merged = dict(as_dict(first))
     for key, value in as_dict(second).items():
-        if key not in merged or (not _is_usable(key, merged[key]) and _is_usable(key, value)):
+        if merged.get(key) in (None, "", [], {}):
             merged[key] = value
     return merged
 
@@ -151,17 +99,14 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
     call = _with_defaults(report.get("call"), {key: report.get(key) for key in _CALL_FIELDS})
     customer = _with_defaults(call.get("customer"), report.get("customer"))
     artifact = _with_defaults(call.get("artifact"), report.get("artifact"))
-    metrics = [as_dict(owner.get("artifact")).get("performanceMetrics") for owner in (call, report)]
-    if any(as_dict(item) for item in metrics):
-        artifact["performanceMetrics"] = _with_defaults(*metrics)
     analysis = _with_defaults(call.get("analysis"), report.get("analysis"))
     analysis = _with_defaults(analysis, {key: report.get(key) for key in ("summary", "structuredData")})
 
     # If the artifact has no messages, use its copy of them without times, or else
     # a transcript of {role, message} entries.
-    if not _messages(artifact.get("messages")) and _messages(artifact.get("messagesOpenAIFormatted")):
+    if not as_list(artifact.get("messages")) and as_list(artifact.get("messagesOpenAIFormatted")):
         artifact["messages"] = artifact["messagesOpenAIFormatted"]
-    if not _messages(artifact.get("messages")):
+    if not as_list(artifact.get("messages")):
         transcript = [entry for entry in as_list(report.get("transcript")) if as_dict(entry).get("role")]
         if transcript:
             artifact["messages"] = [
@@ -171,7 +116,7 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     # The report names where the call went even when it has no transfer records.
     destination = as_dict(report.get("destination")) or as_dict(call.get("destination"))
-    if destination and not _transfers(artifact.get("transfers")):
+    if destination and not as_list(artifact.get("transfers")):
         artifact["transfers"] = [{"destination": destination}]
 
     for key, value in (("customer", customer), ("artifact", artifact), ("analysis", analysis)):
@@ -188,8 +133,8 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def extract_plain_transcript(artifact: Any) -> Optional[str]:
-    """The transcript as one text, if the artifact has no messages that can be read."""
-    if _messages(as_dict(artifact).get("messages")):
+    """The transcript as one text, if the artifact has no messages."""
+    if as_list(as_dict(artifact).get("messages")):
         return None
     return as_text(as_dict(artifact).get("transcript")) or None
 
