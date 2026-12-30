@@ -164,9 +164,11 @@ def dont_throw(func):
 
 
 def record_exception(span, exception):
-    """Record an exception without the ones that caused it, which can quote request headers."""
-    stacktrace = traceback.format_exception(type(exception), exception, exception.__traceback__, chain=False)
-    span.record_exception(exception, attributes={"exception.stacktrace": "".join(stacktrace)})
+    """Record an exception without the ones that it contains or that caused it, which can quote request headers."""
+    if span.is_recording():
+        stacktrace = ["Traceback (most recent call last):\n", *traceback.format_tb(exception.__traceback__)]
+        stacktrace += traceback.format_exception_only(type(exception), exception)
+        span.record_exception(exception, attributes={"exception.stacktrace": "".join(stacktrace)})
 
 
 def run_async(method):

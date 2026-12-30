@@ -1,6 +1,7 @@
 """No credential of an OpenAI or Anthropic call may be on its span."""
 
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
@@ -8,8 +9,7 @@ from uuid import uuid4
 import anthropic
 import openai
 import pytest
-from opentelemetry.sdk.trace import TracerProvider
-from traceloop.sdk.decorators.base import _record_exception
+from traceloop.sdk.decorators import task
 
 SECRET = "FAKE-CREDENTIAL"
 HELLO = [{"role": "user", "content": "Hi"}]
@@ -78,7 +78,7 @@ async def test_no_credential_is_exported(host, exporter, name, how, is_async):
     client = client_class(
         # HTTP does not allow a line break in a header.
         api_key=SECRET + ("\n" if how == "bad header" else ""),
-        base_url=f"http://user:{SECRET}@{host}/v1",
+        base_url=f"http://user:{SECRET}@{host}/v1" + (f"?key={SECRET}" if how == "bad header" else ""),
         default_headers={"X-Default": SECRET},
         default_query={"default": SECRET},
         max_retries=0,
@@ -109,19 +109,24 @@ async def test_no_credential_is_exported(host, exporter, name, how, is_async):
     assert SECRET not in span.to_json()
     assert "llm.headers" not in span.attributes
     if name in ("chat", "completions", "embeddings"):
-        assert span.attributes["gen_ai.openai.api_base"] == f"http://{host}/v1/"
+        assert span.attributes["gen_ai.openai.api_base"].rstrip("/") == f"http://{host}/v1"
     if how in ("refused", "bad header"):
         assert "Traceback" in span.events[0].attributes["exception.stacktrace"]
 
 
-def test_decorated_function_records_only_its_own_error():
-    span = TracerProvider().get_tracer("test").start_span("task")
-    try:
-        try:
-            raise ValueError(SECRET)
-        except ValueError as cause:
-            raise RuntimeError("Connection error.") from cause
-    except RuntimeError as error:
-        _record_exception(span, error)
+@pytest.mark.parametrize("related", ["cause", "member"])
+def test_decorated_function_records_only_its_own_error(exporter, related):
+    if related == "member" and sys.version_info < (3, 11):
+        pytest.skip("no exception groups")
+
+    @task(name="failing")
+    def failing():
+        if related == "member":
+            raise ExceptionGroup("Failed", [ValueError(SECRET)])  # noqa: F821
+        raise RuntimeError("Failed") from ValueError(SECRET)
+
+    with pytest.raises(Exception, match="Failed"):
+        failing()
+    (span,) = exporter.get_finished_spans()
     assert SECRET not in span.to_json()
-    assert "RuntimeError: Connection error." in span.events[0].attributes["exception.stacktrace"]
+    assert "Failed" in span.events[0].attributes["exception.stacktrace"].splitlines()[-1]
