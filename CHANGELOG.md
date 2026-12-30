@@ -6,8 +6,8 @@
   attribute is gone.
 - The base URL on OpenAI spans and metrics no longer includes a login or a query.
 - The stack trace of a failed OpenAI or Anthropic call, or of a function decorated
-  with `@task`, `@workflow` or similar, no longer includes the lower-level errors
-  that caused it. The error itself is recorded as before.
+  with `@task`, `@workflow` or similar, no longer includes the errors that caused
+  it or that it groups. The error itself is recorded as before.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,
   install that package.

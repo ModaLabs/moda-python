@@ -30,8 +30,9 @@ def end_with_error(span: Span, error: BaseException) -> None:
     if not span.is_recording():
         return
     if should_send_prompts():
-        # Without the errors that caused it, which can quote request headers.
-        stacktrace = traceback.format_exception(type(error), error, error.__traceback__, chain=False)
+        # Without the errors that it contains or that caused it, which can quote request headers.
+        stacktrace = ["Traceback (most recent call last):\n", *traceback.format_tb(error.__traceback__)]
+        stacktrace += traceback.format_exception_only(type(error), error)
         span.record_exception(error, attributes={"exception.stacktrace": "".join(stacktrace)})
         description = str(error)
     else:
