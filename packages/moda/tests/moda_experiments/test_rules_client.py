@@ -1216,3 +1216,16 @@ def test_rules_logging_allows_a_handler_to_install_rules(caplog, overlapping_ans
         assert client.document["version"] == 23
     finally:
         _rules.logger.removeHandler(handler)
+
+
+def test_a_skipped_poll_only_finishes_the_existing_retry_wait(overlapping_answers):
+    client, answers, sent, now, entered, release, thread = overlapping_answers
+    client._interval = 3600
+    answers.append((429, 120, 0))
+    release.set()
+    assert not client.refresh()
+    now[0] += 3599
+    skipped = client._fetch()
+    assert skipped is None
+    assert client._delay(skipped) == 1
+    assert len(sent) == 1
