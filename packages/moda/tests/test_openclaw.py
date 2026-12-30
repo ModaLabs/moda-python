@@ -29,7 +29,10 @@ class _FakeSpan:
     def set_status(self, status):
         self.status = status
 
-    def record_exception(self, exc):
+    def is_recording(self):
+        return True
+
+    def record_exception(self, exc, attributes=None):
         self.exceptions.append(exc)
 
     def end(self):

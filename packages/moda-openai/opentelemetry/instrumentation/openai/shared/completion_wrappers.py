@@ -24,6 +24,7 @@ from opentelemetry.instrumentation.openai.utils import (
     _with_tracer_wrapper,
     dont_throw,
     is_openai_v1,
+    record_exception,
     should_emit_events,
     should_send_prompts,
 )
@@ -67,7 +68,7 @@ def completion_wrapper(tracer, wrapped, instance, args, kwargs):
             response = wrapped(*args, **kwargs)
         except Exception as e:
             span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-            span.record_exception(e)
+            record_exception(span, e)
             span.set_status(Status(StatusCode.ERROR, str(e)))
             span.end()
             raise
@@ -103,7 +104,7 @@ async def acompletion_wrapper(tracer, wrapped, instance, args, kwargs):
             response = await wrapped(*args, **kwargs)
         except Exception as e:
             span.set_attribute(ERROR_TYPE, e.__class__.__name__)
-            span.record_exception(e)
+            record_exception(span, e)
             span.set_status(Status(StatusCode.ERROR, str(e)))
             span.end()
             raise

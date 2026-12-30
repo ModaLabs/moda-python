@@ -33,6 +33,7 @@ from opentelemetry.instrumentation.openai.shared import (
 from opentelemetry.instrumentation.openai.utils import (
     _with_tracer_wrapper,
     dont_throw,
+    record_exception,
     should_send_prompts,
 )
 
@@ -273,7 +274,7 @@ class RealtimeEventProcessor:
 
         if self._state.response_span and self._state.response_span.is_recording():
             self._state.response_span.set_status(Status(StatusCode.ERROR, error_msg))
-            self._state.response_span.record_exception(Exception(error_msg))
+            record_exception(self._state.response_span, Exception(error_msg))
             self._state.response_span.end()
             self.reset_response_state()
 
@@ -454,7 +455,7 @@ class RealtimeConnectionWrapper:
             self._state.response_span.set_status(
                 Status(StatusCode.ERROR, str(error))
             )
-            self._state.response_span.record_exception(error)
+            record_exception(self._state.response_span, error)
             self._state.response_span.end()
             self._processor.reset_response_state()
 
@@ -462,7 +463,7 @@ class RealtimeConnectionWrapper:
             self._state.session_span.set_status(
                 Status(StatusCode.ERROR, str(error))
             )
-            self._state.session_span.record_exception(error)
+            record_exception(self._state.session_span, error)
 
     def _end_session_span(self):
         """End the session span."""
@@ -701,7 +702,7 @@ class RealtimeConnectionManagerWrapper:
                     self._state.session_span.set_status(
                         Status(StatusCode.ERROR, str(exc_val))
                     )
-                    self._state.session_span.record_exception(exc_val)
+                    record_exception(self._state.session_span, exc_val)
             elif self._state.session_span and self._state.session_span.is_recording():
                 self._state.session_span.set_status(Status(StatusCode.OK))
 
