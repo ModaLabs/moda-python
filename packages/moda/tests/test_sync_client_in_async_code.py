@@ -1,8 +1,8 @@
 """A sync client called in an `async def` function, as many FastAPI routes do, records what the caller's context has."""
 
 import asyncio
-import itertools
 import json
+import uuid
 
 import anthropic
 import httpx
@@ -45,15 +45,12 @@ EVENTS = [
 ]
 
 
-numbers = itertools.count()
-
-
 def respond(request):
     if json.loads(request.content).get("model") == "missing":
         return httpx.Response(404, json={"error": {"type": "not_found_error", "message": "no such model"}})
     is_stream = json.loads(request.content).get("stream")
     if request.url.path.endswith("/responses"):
-        return httpx.Response(200, json={**RESPONSE, "id": f"resp_{next(numbers)}"})
+        return httpx.Response(200, json={**RESPONSE, "id": f"resp_{uuid.uuid4().hex}"})
     if request.url.path.endswith("/chat/completions"):
         body = f"data: {json.dumps(CHUNK)}\n\ndata: [DONE]\n\n"
         answer = CHAT
