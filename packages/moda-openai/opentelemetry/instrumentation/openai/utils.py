@@ -4,6 +4,7 @@ import os
 import threading
 import traceback
 from contextlib import asynccontextmanager
+from contextvars import copy_context
 from importlib.metadata import version
 from packaging import version as pkg_version
 
@@ -167,7 +168,9 @@ def run_async(method):
         loop = None
 
     if loop and loop.is_running():
-        thread = threading.Thread(target=lambda: asyncio.run(method))
+        # A new thread starts without the caller's context, such as the conversation, user and content setting.
+        context = copy_context()
+        thread = threading.Thread(target=lambda: context.run(asyncio.run, method))
         thread.start()
         thread.join()
     else:
