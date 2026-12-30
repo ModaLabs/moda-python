@@ -395,6 +395,15 @@ def test_propagate_context_does_not_bring_back_a_finished_span(exporter):
     assert (call.parent, ids(call)) == (None, ("conv-alice", "alice"))
 
 
+def test_work_does_not_join_a_finished_span_left_on_the_thread_that_submits_it(exporter):
+    """A decorated generator leaves its span."""
+    with trace.get_tracer("app").start_as_current_span("earlier", end_on_exit=False) as earlier:
+        earlier.end()
+        with ThreadPoolExecutor() as pool:
+            pool.submit(moda.propagate_context(record)).result()
+    assert exporter.get_finished_spans()[-1].parent is None
+
+
 def test_work_that_waited_in_a_pool_stays_in_the_trace_it_was_submitted_in(exporter):
     """Also when the request has ended before the work starts."""
     become("alice")

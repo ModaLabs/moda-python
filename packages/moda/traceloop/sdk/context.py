@@ -8,6 +8,7 @@ context block.
 import functools
 from contextlib import contextmanager
 from contextvars import copy_context
+from time import time_ns
 from typing import Any, Callable, Generator, Optional, TypeVar
 
 from opentelemetry.context import attach, detach, get_current
@@ -122,6 +123,7 @@ def propagate_context(function: Callable[..., T]) -> Callable[..., T]:
         A function with the same arguments and result.
     """
     context = copy_context()
+    wrapped_at = time_ns()
 
     @functools.wraps(function)
     def run(*args: Any, **kwargs: Any) -> T:
@@ -129,12 +131,12 @@ def propagate_context(function: Callable[..., T]) -> Callable[..., T]:
         current = get_current()
 
         def call() -> T:
-            otel_context = current
-            if not otel_context:  # the one the function was wrapped in, but not a span that ended since
-                otel_context = get_current()
-                span = get_current_span(otel_context)
-                if isinstance(span, ReadableSpan) and span.end_time is not None:
-                    otel_context = set_span_in_context(INVALID_SPAN, otel_context)
+            otel_context = current or get_current()  # or the one the function was wrapped in
+            span = get_current_span(otel_context)
+            ended_at = span.end_time if isinstance(span, ReadableSpan) else None
+            # The span the work was handed over in can end before it starts. One that ended earlier is a leftover.
+            if ended_at and (not current or ended_at <= wrapped_at):
+                otel_context = set_span_in_context(INVALID_SPAN, otel_context)
             token = attach(otel_context)
             try:
                 return function(*args, **kwargs)
