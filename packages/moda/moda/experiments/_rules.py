@@ -166,6 +166,7 @@ class RulesClient:
         self._timeout = float(timeout)
         self._loaded = Loaded(initial, None)
         self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
         self._stop = threading.Event()
         self._attempted = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -245,7 +246,7 @@ class RulesClient:
     def refresh(self) -> bool:
         """Download once on the calling thread and return whether it worked.
 
-        During backoff, return False immediately without sending a request.
+        During backoff or an active download, return False without sending a request.
         """
         if self.url is None:
             return False
@@ -294,7 +295,7 @@ class RulesClient:
         with self._lock:
             remaining = self._retry_deadline - time.monotonic()
             if ok is None:
-                return max(0.0, remaining)
+                return remaining if remaining > 0 else self._backoff(True) * random.uniform(1.0, 1.1)
             return max(self._backoff(ok) * random.uniform(1.0, 1.1), remaining)
 
     def _backoff(self, ok: bool) -> float:
@@ -309,6 +310,17 @@ class RulesClient:
         return interval
 
     def _fetch(self) -> Optional[bool]:
+        # A request can pause anywhere inside urllib before bytes are sent.
+        # Keep one active download so dispatch order and retry waits agree.
+        # Do not block: a synchronous logging callback may refresh recursively.
+        if not self._fetch_lock.acquire(blocking=False):
+            return None
+        try:
+            return self._fetch_once()
+        finally:
+            self._fetch_lock.release()
+
+    def _fetch_once(self) -> Optional[bool]:
         """Return True on success, False on failure, or None during backoff."""
         with self._lock:
             if time.monotonic() < self._retry_deadline:
@@ -396,6 +408,7 @@ class RulesClient:
         # Threads do not survive a fork, and a lock may have been held by one.
         # The document does survive. The thread restarts on the next read.
         self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
         self._stop = threading.Event()
         attempted = threading.Event()
         if self._loaded.document is not None or self.url is None or self._closed:

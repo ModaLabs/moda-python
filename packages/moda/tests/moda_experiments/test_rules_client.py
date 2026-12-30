@@ -1016,13 +1016,13 @@ def test_the_entry_check_and_install_are_atomic(monkeypatch, replacement):
 
     monkeypatch.setattr(_rules, "Loaded", paused_loaded)
     monkeypatch.setattr(_rules, "_opener", Opener)
-    fetch = threading.Thread(target=client.refresh)
+    fetch = threading.Thread(target=client._fetch_once)
     def replace():
         replacing.set()
         if replacement == "manual":
             client.set_document({"schemaVersion": 1, "version": 12, "experiments": {}})
         else:
-            client.refresh()
+            client._fetch_once()
     setter = threading.Thread(target=replace)
     fetch.start()
     try:
@@ -1040,7 +1040,7 @@ def test_the_entry_check_and_install_are_atomic(monkeypatch, replacement):
 
 @pytest.fixture
 def overlapping_answers(monkeypatch):
-    """Hold the first request while later requests finish on the caller."""
+    """Exercise atomic answer handling independently of download serialization."""
     from email.message import Message
     from urllib.error import HTTPError
     from moda.experiments import _rules
@@ -1080,7 +1080,7 @@ def overlapping_answers(monkeypatch):
 
     monkeypatch.setattr(_rules, "_opener", Opener)
     client = RulesClient("https://rules.example/v1/rules")
-    thread = threading.Thread(target=client.refresh)
+    thread = threading.Thread(target=client._fetch_once)
     yield client, answers, sent, now, entered, release, thread
     release.set()
     if thread.ident is not None:
@@ -1094,7 +1094,7 @@ def test_304_intervals_follow_request_order(overlapping_answers):
     thread.start()
     assert entered.wait(5)
     entry = client.loaded
-    assert client.refresh()
+    assert client._fetch_once()
     release.set()
     thread.join(5)
     assert client.loaded is entry
@@ -1107,15 +1107,15 @@ def test_an_inflight_success_cannot_cancel_an_errors_wait(overlapping_answers, l
     answers.extend([(late_status, 30, 11), (429, 120, 0), (200, 30, 12)])
     thread.start()
     assert entered.wait(5)
-    assert not client.refresh()
+    assert not client._fetch_once()
     release.set()
     thread.join(5)
     assert client._delay(True) == 120
     now[0] += 119
-    assert not client.refresh()
+    assert not client._fetch_once()
     assert len(sent) == 2
     now[0] += 1
-    assert client.refresh()
+    assert client._fetch_once()
     assert client.document["version"] == 12
 
 
@@ -1124,12 +1124,12 @@ def test_a_late_error_counts_for_the_replacement_document(overlapping_answers):
     answers.extend([(429, 120, 0), (200, 30, 12)])
     thread.start()
     assert entered.wait(5)
-    assert client.refresh()
+    assert client._fetch_once()
     release.set()
     thread.join(5)
     assert client.document["version"] == 12
     assert client._delay(True) == 120
-    assert not client.refresh()
+    assert not client._fetch_once()
     assert len(sent) == 2
 
 
@@ -1140,8 +1140,8 @@ def test_reinstalling_the_same_empty_document_is_a_new_entry(overlapping_answers
     answers.extend([(200, 300, 11), (200, 30, 5), (200, 30, 0)])
     thread.start()
     assert entered.wait(5)
-    assert client.refresh()
-    assert client.refresh()
+    assert client._fetch_once()
+    assert client._fetch_once()
     held = client.loaded
     release.set()
     thread.join(5)
@@ -1170,7 +1170,7 @@ def test_refresh_rechecks_backoff_after_preparing_the_request(monkeypatch, overl
     thread.start()
     try:
         assert preparing.wait(5)
-        assert not client.refresh()
+        assert not client._fetch_once()
     finally:
         prepared.set()
     thread.join(5)
@@ -1182,7 +1182,7 @@ def test_refresh_rechecks_backoff_after_preparing_the_request(monkeypatch, overl
     assert skipped is None
     assert client._delay(skipped) == 1
     now[0] += 1
-    assert client.refresh()
+    assert client._fetch_once()
 
 
 def test_rules_logging_allows_a_handler_to_install_rules(caplog, overlapping_answers):
@@ -1203,9 +1203,9 @@ def test_rules_logging_allows_a_handler_to_install_rules(caplog, overlapping_ans
     _rules.logger.addHandler(handler)
 
     def refresh_twice():
-        client.refresh()
+        client._fetch_once()
         now[0] += 120
-        client.refresh()
+        client._fetch_once()
 
     worker = threading.Thread(target=refresh_twice, daemon=True)
     try:
@@ -1223,7 +1223,7 @@ def test_a_skipped_poll_only_finishes_the_existing_retry_wait(overlapping_answer
     client._interval = 3600
     answers.append((429, 120, 0))
     release.set()
-    assert not client.refresh()
+    assert not client._fetch_once()
     now[0] += 3599
     skipped = client._fetch()
     assert skipped is None
@@ -1253,14 +1253,57 @@ def test_request_uses_the_entry_held_at_dispatch(monkeypatch, overlapping_answer
     monkeypatch.setattr(_rules, "_opener", get_opener)
     answers.extend([(200, 30, 1), (200, 30, 2), (200, 30, 3)])
     release.set()
-    assert client.refresh()
+    assert client._fetch_once()
     thread.start()
     try:
         assert preparing.wait(5)
-        assert client.refresh()
+        assert client._fetch_once()
     finally:
         resume.set()
     thread.join(5)
     assert not thread.is_alive()
     assert tags == [None, '"v1"', '"v2"']
     assert client.document["version"] == 3
+
+
+def test_only_one_public_refresh_can_enter_the_transport(overlapping_answers):
+    client, answers, sent, now, entered, release, _ = overlapping_answers
+    answers.extend([(429, 120, 0), (200, 30, 12)])
+    active = threading.Thread(target=client.refresh)
+    active.start()
+    try:
+        assert entered.wait(5)  # urllib has started but has not returned headers
+        assert not client.refresh()
+        assert len(sent) == 1
+        assert client._delay(None) == 30  # a busy poll cannot spin
+    finally:
+        release.set()
+        active.join(5)
+    assert not active.is_alive()
+    assert not client.refresh()  # the admitted error now holds the retry wait
+    assert len(sent) == 1
+    now[0] += 120
+    assert client.refresh()
+    assert client.document["version"] == 12
+
+
+def test_a_logging_callback_can_refresh_without_blocking(monkeypatch, overlapping_answers):
+    from moda.experiments import _rules
+
+    client, answers, sent, now, entered, release, _ = overlapping_answers
+    answers.append((429, 120, 0))
+    release.set()
+    callbacks = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            callbacks.append(client.refresh())
+
+    handler = Handler()
+    _rules.logger.addHandler(handler)
+    try:
+        assert not client.refresh()
+    finally:
+        _rules.logger.removeHandler(handler)
+    assert callbacks == [False]
+    assert len(sent) == 1
