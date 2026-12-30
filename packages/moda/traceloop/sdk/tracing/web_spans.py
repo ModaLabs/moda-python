@@ -53,9 +53,10 @@ def _is_model_span(span: ReadableSpan) -> bool:
     return any(key.startswith(_MODEL_ATTRIBUTES) and key != GEN_AI_AGENT_NAME for key in span.attributes or {})
 
 
-def has_app_data(span: ReadableSpan) -> bool:
-    """Whether a web span got data of a model call or of Moda, which go on the span that is current: the framework's."""
-    return any(key.startswith((*_MODEL_ATTRIBUTES, "moda.", "traceloop.")) for key in span.attributes or {})
+def is_app_data(name: str) -> bool:
+    """Whether an attribute or event is of a model call or of Moda. An app can put those on the span that is current,
+    which in a request is the web framework's."""
+    return name.startswith((*_MODEL_ATTRIBUTES, "moda.", "traceloop."))
 
 
 class WebSpans:
@@ -79,8 +80,8 @@ class WebSpans:
     def leaves_out(self, span: ReadableSpan) -> bool:
         """Whether a span that starts now is left out."""
         scope = _scope(span)
-        if Instruments.WEB in self._instruments or _CLIENTS.get(scope) in self._instruments or not self.is_web(span):
+        if not self.is_web(span):
             return False
         if scope.startswith(_INSTRUMENTATIONS) and span.kind != SpanKind.CLIENT:
             self._servers.add(scope)
-        return True
+        return Instruments.WEB not in self._instruments and _CLIENTS.get(scope) not in self._instruments

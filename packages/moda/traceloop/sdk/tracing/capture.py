@@ -29,7 +29,7 @@ from opentelemetry.trace import SpanContext, Status
 from wrapt import wrap_function_wrapper
 
 from traceloop.sdk.instruments import Instruments
-from traceloop.sdk.tracing.web_spans import WebSpans, has_app_data
+from traceloop.sdk.tracing.web_spans import WebSpans, is_app_data
 
 _SCOPES = "opentelemetry.instrumentation."
 _EMBEDDING_SCOPES = tuple(_SCOPES + name for name in ("openai", "cohere", "mistralai", "ollama"))
@@ -195,15 +195,18 @@ def _is_url(value: Any) -> bool:
         return False
 
 
-def _names_url(key: str) -> bool:
-    return key in _URL_ATTRIBUTES or key in _QUERY_ATTRIBUTES or _URL_HEADER.search(key) is not None
+def _can_have_url(key: str) -> bool:
+    return (
+        key in _URL_ATTRIBUTES or key in _QUERY_ATTRIBUTES or key == "user_agent.original"
+        or (key.startswith("http.") and ".header." in key)
+    )
 
 
 def _without_url_secrets(span: ReadableSpan, is_web: bool) -> ReadableSpan:
-    """A copy without the query strings, fragments and `user:pass@` of its URL attributes. Those of a web span are also
-    removed from its other headers and its error. Other spans have texts of the app there, such as a prompt."""
+    """A copy without the query strings, fragments and `user:pass@` in its URLs and headers. Those of a web span are
+    also removed from its error. Other spans can have a text of the app there."""
     recorded = span.attributes or {}
-    if not is_web and not any(map(_names_url, recorded)):
+    if not is_web and not any(map(_can_have_url, recorded)):
         return span
     # A URL can contain spaces, so its query is also looked for as a whole in the texts.
     urls = [str(recorded[key]) for key in _URL_ATTRIBUTES if key in recorded]
@@ -233,7 +236,7 @@ def _without_url_secrets(span: ReadableSpan, is_web: bool) -> ReadableSpan:
         return clean(value)
 
     def can_be_sent(key: str, value: Any) -> bool:
-        if key not in _URL_ATTRIBUTES and ".header." not in key and key != "user_agent.original":
+        if key in _QUERY_ATTRIBUTES or not _can_have_url(key):
             return key not in _QUERY_ATTRIBUTES
         is_url = key in _URL_ATTRIBUTES or _URL_HEADER.search(key)
         return _is_whole(value, span._attributes) and (not is_url or _is_url(value))
@@ -251,8 +254,8 @@ def _without_url_secrets(span: ReadableSpan, is_web: bool) -> ReadableSpan:
 
     cleaned = copy.copy(span)
     cleaned._attributes = BoundedAttributes(attributes={
-        key: clean_attribute(key, value) if is_web or _names_url(key) else value
-        for key, value in recorded.items() if can_be_sent(key, value) or not (is_web or _names_url(key))})
+        key: clean_attribute(key, value) if is_web or _can_have_url(key) else value
+        for key, value in recorded.items() if can_be_sent(key, value)})
     cleaned._attributes.dropped = span.dropped_attributes
     if not is_web:
         return cleaned
@@ -275,17 +278,20 @@ class _HeldStart(NamedTuple):
     variables: contextvars.Context
 
 
-def _start_late(held: _HeldStart, ended: ReadableSpan, on_start: Callable) -> Optional[ReadableSpan]:
-    """Calls `on_start` as it would have been, with a copy: other processors already have the span. Returns that."""
-    span = held.span()
-    if span is None:
+def _only_app_data(held: _HeldStart, ended: ReadableSpan, on_start: Callable) -> Optional[ReadableSpan]:
+    """What the app or Moda put on a web span while it was the current one, such as `moda.decide`, or None.
+
+    It is a copy with nothing else of the request. It gets the `on_start` that the span would have had."""
+    span, recorded = held.span(), ended._attributes
+    attributes = {key: value for key, value in (ended.attributes or {}).items() if is_app_data(key)}
+    if span is None or not attributes:
         return None
     started = copy.copy(span)
-    recorded: Any = ended._attributes
     started._attributes = BoundedAttributes(
-        maxlen=getattr(recorded, "maxlen", None), attributes=recorded, immutable=False,
+        maxlen=getattr(recorded, "maxlen", None), attributes=attributes, immutable=False,
         max_value_len=getattr(recorded, "max_value_len", None))
-    started._attributes.dropped = ended.dropped_attributes
+    started._events = BoundedList.from_seq(None, [event for event in ended.events if is_app_data(event.name)])
+    started._status = Status(ended.status.status_code)
     started._end_time = None
     held.variables.run(on_start, started, held.parent_context)
     started._end_time = ended.end_time
@@ -321,12 +327,11 @@ def limit_capture(processor: SpanProcessor, instruments: AbstractSet[Instruments
     def limited_on_end(span: ReadableSpan) -> None:
         key = _key(span.get_span_context())
         if key in left_out:
-            # What the app or Moda put on a web span while it was the current one, such as `moda.decide`, is still sent.
-            started = _start_late(held[key], span, on_start) if key in held and has_app_data(span) else None
-            if started is None:
+            data = _only_app_data(held[key], span, on_start) if key in held else None
+            if data is None:
                 return
-            span = started
-        span = _without_url_secrets(span, key in left_out or web_spans.is_web(span))
+            span = data
+        span = _without_url_secrets(span, web_spans.is_web(span))
         if key in moved or key in left_out:
             # Other processors get the same object, so this one changes a copy.
             span = copy.copy(span)

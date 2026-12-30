@@ -50,8 +50,8 @@
 - **HTTP calls recorded by `REQUESTS` and `URLLIB3` no longer contain query strings,
   fragments or `user:pass@`**, in any URL attribute, captured header or error. Stack
   traces of failed calls keep files and line numbers, without the lines of source code.
-- **Query strings, fragments and `user:pass@` are removed from the URL attributes of every
-  span sent to Moda**, whichever library or app code recorded it.
+- **Query strings, fragments and `user:pass@` are removed from the URL and header
+  attributes of every span sent to Moda**, whichever library or app code recorded it.
 
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 

@@ -168,8 +168,7 @@ def test_web_spans_can_be_turned_on(run_app, framework):
 def test_an_experiment_decided_in_an_endpoint_is_still_reported(run_app):
     # The decision goes on the current span, which is one of FastAPI's.
     app = run_app("fastapi", ids="moda.decide('size', default='small'); return {}")
-    assert [span.name for span in app.spans if "moda.exposures" in span.attributes] == ["fastapi.endpoint"]
-    assert len(app.spans) == 1
+    assert [(span.name, list(span.attributes)) for span in app.spans] == [("fastapi.endpoint", ["moda.exposures"])]
 
 
 class Package:
@@ -258,6 +257,17 @@ def test_requests_and_urllib3_follow_their_own_instruments(library):
         assert len(moda.get_finished_spans()) == sent
 
 
+def test_steps_of_a_web_server_are_cleaned_when_they_are_recorded():
+    provider, moda, _ = pipeline({Instruments.WEB})
+    asgi = provider.get_tracer("opentelemetry.instrumentation.asgi")
+    with asgi.start_as_current_span("GET /x", kind=SpanKind.SERVER, attributes=SERVER):
+        step = asgi.start_span("GET /x http send")
+        step.record_exception(ValueError("https://user:S3CRET@host/x?token=S3CRET"))
+        step.end()
+    step, _ = moda.get_finished_spans()
+    assert step.events[0].attributes["exception.message"] == "https://host/x"
+
+
 def test_a_scope_is_not_taken_for_a_web_server_by_how_its_spans_end():
     provider, moda, _ = pipeline()
     agents = provider.get_tracer("opentelemetry.instrumentation.agents")
@@ -277,7 +287,8 @@ def test_what_the_app_puts_on_a_web_span_is_sent_without_changing_the_span(packa
             span.set_attribute("stamped", True)
 
         def on_end(self, span):
-            seen.append(("end", span.name, dict(span.attributes), span.parent, span.end_time))
+            events = [event.name for event in span.events]
+            seen.append(("end", span.name, dict(span.attributes), events, span.parent, span.end_time))
 
     provider, own, stamping = TracerProvider(), InMemorySpanExporter(), Stamping()
     limit_capture(stamping, DEFAULT_INSTRUMENTS)
@@ -286,28 +297,31 @@ def test_what_the_app_puts_on_a_web_span_is_sent_without_changing_the_span(packa
     web = provider.get_tracer("webby", "2.0")
     with web.start_as_current_span("GET /x", attributes={**SERVER, "url.query": "token=S3CRET"}):
         with web.start_as_current_span("endpoint") as endpoint:
-            endpoint.set_attribute("gen_ai.usage.input_tokens", 7)
+            endpoint.set_attributes({"gen_ai.usage.input_tokens": 7, "client.address": "S3CRET"})
+            endpoint.add_event("gen_ai.choice")
+            endpoint.record_exception(ValueError("S3CRET"))
     endpoint, server = own.get_finished_spans()
     # Neither callback for the request, and both for the step the app wrote on.
-    assert seen == [("start", "endpoint"),
-                    ("end", "endpoint", {"gen_ai.usage.input_tokens": 7, "stamped": True}, None, endpoint.end_time)]
-    assert dict(endpoint.attributes) == {"gen_ai.usage.input_tokens": 7}
-    assert endpoint.parent == server.context and server.attributes["url.query"] == "token=S3CRET"
+    data = {"gen_ai.usage.input_tokens": 7, "stamped": True}
+    assert seen == [("start", "endpoint"), ("end", "endpoint", data, ["gen_ai.choice"], None, endpoint.end_time)]
+    assert dict(endpoint.attributes) == {"gen_ai.usage.input_tokens": 7, "client.address": "S3CRET"}
+    assert len(endpoint.events) == 2 and endpoint.parent == server.context
+    assert server.attributes["url.query"] == "token=S3CRET"
 
 
 def test_urls_are_cleaned_on_every_span_and_nothing_else_is():
     provider, moda, own = pipeline()
     url = "https://user:S3CRET@host/x?token=S3CRET#S3CRET"
     urls = {"http.url": url, "http.target": "/x?token=S3CRET", "url.full": url, "url.original": url,
-            "url.query": "token=S3CRET", "url.fragment": "S3CRET", "http.request.header.referer": (url,)}
-    other = {"gen_ai.prompt.0.content": "What is https://a:b@host/?q=1", "http.request.header.x": ("a?b",),
-             "url": "a?b"}
+            "url.query": "token=S3CRET", "url.fragment": "S3CRET", "http.request.header.referer": (url,),
+            "user_agent.original": f"Bot (+{url})"}
+    other = {"gen_ai.prompt.0.content": "What is https://a:b@host/?q=1", "url": "a?b"}
     span = provider.get_tracer("app").start_span("fetch", attributes={**urls, **other})
     span.add_event("note", {"text": "a?b"})
     span.end()
     clean = "https://host/x"
     assert dict(moda.get_finished_spans()[0].attributes) == {
         "http.url": clean, "http.target": "/x", "url.full": clean, "url.original": clean,
-        "http.request.header.referer": (clean,), **other}
+        "http.request.header.referer": (clean,), "user_agent.original": f"Bot (+{clean})", **other}
     assert moda.get_finished_spans()[0].events[0].attributes["text"] == "a?b"
     assert dict(own.get_finished_spans()[0].attributes) == {**urls, **other}

@@ -103,9 +103,9 @@ moda.init("YOUR_MODA_API_KEY", block_instruments={Instruments.LANGCHAIN})
 - **Web requests are recognised by the library that records them:** a web framework or client,
   or OpenTelemetry's instrumentation of one. The model calls inside a request are sent as
   usual. If your app puts model or Moda data on a web span, such as the option of
-  `moda.decide`, that span is sent too.
-- **Query strings, fragments and `user:pass@` are removed from the URL attributes of every
-  span** sent to Moda, such as `url.query` and `http.url`. Your app's own exporters still
+  `moda.decide`, only that data is sent.
+- **Query strings, fragments and `user:pass@` are removed from the URL and header attributes
+  of every span** sent to Moda, such as `url.query` and `http.url`. Your app's own exporters still
   get every span as it was recorded.
 
 ## Experiments
