@@ -41,6 +41,7 @@ from moda.vapi.parser import (
     as_text,
     extract_analysis,
     extract_costs,
+    extract_plain_transcript,
     extract_timeline,
     extract_transfers,
     normalize_payload,
@@ -283,6 +284,8 @@ def _set_call_attributes(span: Span, call: dict[str, Any], send_content: bool) -
 
     analysis = as_dict(extract_analysis(call))
     if send_content:
+        # One text does not say reliably who spoke, so it is not split into messages.
+        attributes["vapi.call.transcript"] = extract_plain_transcript(call.get("artifact"))
         attributes["vapi.analysis.summary"] = as_text(analysis.get("summary")) or None
         if analysis.get("structuredData"):
             attributes["vapi.analysis.structured_data"] = json.dumps(analysis["structuredData"], default=str)

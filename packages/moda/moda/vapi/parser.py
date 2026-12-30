@@ -81,12 +81,8 @@ def as_json(value: Any) -> str:
 # A list is only as good as its records: one that Moda can read nothing from must
 # not hide a copy that it can.
 def _messages(value: Any) -> list[Any]:
-    return [
-        message
-        for message in _normalize_messages({"messages": value})
-        if message["role"] in ("user", "assistant", "tool", "tool_calls")
-        and (message["content"] or message["is_empty_result"] or _extract_calls(message, {}, 0))
-    ]
+    artifact: Any = {"messages": value}
+    return [entry for entry in extract_timeline(artifact) if entry["content"] or entry["kind"] == "tool_call"]
 
 
 def _latencies(value: Any) -> list[Any]:
@@ -115,6 +111,7 @@ _READERS: dict[str, Callable[[Any], Any]] = {
     "endedReason": as_identifier,
     "number": as_identifier,
     "summary": as_text,
+    "transcript": as_text,
 }
 
 
@@ -187,6 +184,13 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "type": report.get("type", payload.get("type")),
         "call": {key: value for key, value in call.items() if value is not None},
     }
+
+
+def extract_plain_transcript(artifact: Any) -> Optional[str]:
+    """The transcript as one text, if the artifact has no messages that can be read."""
+    if _messages(as_dict(artifact).get("messages")):
+        return None
+    return as_text(as_dict(artifact).get("transcript")) or None
 
 
 def extract_analysis(call: dict[str, Any]) -> Optional[VapiAnalysis]:

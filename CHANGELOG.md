@@ -14,6 +14,7 @@
 - `TRACELOOP_TRACE_CONTENT=false` now applies to Vapi calls too.
 - Vapi latencies are no longer shifted by one when the assistant speaks first.
 - A Vapi report whose only messages are in `artifact.messagesOpenAIFormatted` keeps them.
+  If it has only the text in `artifact.transcript`, that is in `vapi.call.transcript`.
 - Vapi's charge for voicemail detection is no longer added to the voice cost.
 - **`moda.init()` no longer raises `ModuleNotFoundError` when `boto3` is installed
   without `opentelemetry-instrumentation-bedrock`.** To record Bedrock calls,

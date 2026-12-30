@@ -105,7 +105,37 @@ def record(monkeypatch):
     return run
 
 
-@pytest.mark.parametrize("messages", [None, [], ["junk"], "junk", [{"junk": 1}], SYSTEM_ONLY])
+NOTHING_TO_RECORD = [
+    None,
+    [],
+    ["junk"],
+    "junk",
+    [{"junk": 1}],
+    SYSTEM_ONLY,
+    [{"role": "user", "toolCalls": [{}]}],
+    [{"role": "tool_call_result", "result": ""}],
+]
+
+
+@pytest.mark.parametrize("messages", NOTHING_TO_RECORD)
+def test_the_plain_transcript_is_kept_when_there_are_no_messages(record, messages, monkeypatch):
+    text = "AI: Hi\nUser: I need help"
+    report = {"artifact": {"messages": messages, "transcript": text}}
+    spans = record(report)
+    assert list(spans) == ["vapi.call"]
+    assert spans["vapi.call"].attributes["vapi.call.transcript"] == text
+
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    assert "vapi.call.transcript" not in record(report)["vapi.call"].attributes
+
+
+def test_the_plain_transcript_is_not_sent_next_to_the_messages(record):
+    spans = record({"artifact": {"messages": [{"role": "user", "message": "Hi"}], "transcript": "User: Hi"}})
+    assert "vapi.user.0" in spans
+    assert "vapi.call.transcript" not in spans["vapi.call"].attributes
+
+
+@pytest.mark.parametrize("messages", NOTHING_TO_RECORD)
 def test_openai_formatted_messages_are_used_when_there_are_no_others(record, messages):
     formatted = [
         {"role": "system", "content": "Be brief"},
