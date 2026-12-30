@@ -293,9 +293,9 @@ they are refused with a 404, which is logged.
   your users share the row. For state that they do share, pass `shared=True`,
   which ignores the span and `moda.user_id`. A write with both `shared=True` and
   a `user_id` is dropped and reported, and so is one whose user ID is not text.
-  - To report a write of another turn, pass its `trace_id` and also `user_id` or
-    `shared=True`. The current user may not be the right one, so without them
-    the write is dropped and reported.
+  - If you pass a `trace_id` other than the current one, to report a write of
+    another turn, also pass `user_id` or `shared=True`. The current user may not
+    be that turn's, so without them the write is dropped and reported.
   - Set the user before you report the write. One that you add to the span
     afterwards does not count.
   - `moda.user_id` does not reach threads that you start yourself, and a span

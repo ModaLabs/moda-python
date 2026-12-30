@@ -33,6 +33,7 @@ from traceloop.sdk.conversation import (
     get_conversation_id,
     get_user_id,
 )
+from traceloop.sdk.tracing.tracing import TracerWrapper
 from moda.openclaw import (
     get_openclaw_env,
     get_openclaw_otel_config,
@@ -168,6 +169,7 @@ def init(
         endpoint or kwargs.get("api_endpoint"),
         kwargs.get("enabled", True),
         _rules_headers(kwargs.get("headers")),
+        getattr(TracerWrapper, "instance", None),
     )
 
     # The rules used are those of the environment the spans carry. The tracer's

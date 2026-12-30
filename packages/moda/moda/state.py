@@ -313,16 +313,15 @@ def _fill_ids(write: Dict[str, Any]) -> None:
     # Only a link, so a bad one is left out. Ingest counts as JavaScript does, in UTF-16 units.
     if not isinstance(conversation, str) or len(conversation.encode("utf-16-le", "surrogatepass")) > 2 * _MAX_ID_LENGTH:
         conversation = None
-    if context.is_valid:
-        named, current = write.get("trace_id"), trace.format_trace_id(context.trace_id)
-        if named is None:
-            write["trace_id"] = current
-        elif named != context.trace_id and str(named).lower() != current:
-            # Made in another turn, which can be another user's.
-            conversation = None
-            if not write.get("shared") and _first(write.get("user_id")) is None and user is not None:
-                message = "Moda state write names another trace, but no user: pass user_id or shared=True; dropped"
-                raise StateWriteError(message)
+    named, current = write.get("trace_id"), trace.format_trace_id(context.trace_id) if context.is_valid else None
+    if named is None:
+        write["trace_id"] = current
+    elif named != context.trace_id and str(named).lower() != current:
+        # Made in another turn, which can be another user's.
+        user = conversation = None
+        if not write.get("shared") and _first(write.get("user_id")) is None:
+            message = "Moda state write names another trace, but no user: pass user_id or shared=True; dropped"
+            raise StateWriteError(message)
     if not write.get("shared"):
         write["user_id"] = _first(write.get("user_id"), user)
     write["conversation_id"] = _first(write.get("conversation_id"), conversation)
@@ -393,19 +392,27 @@ _init_settings: Dict[str, Any] = {}
 
 
 def _use_init_settings(
-    api_key: Optional[str], endpoint: Optional[str], enabled: bool, headers: Optional[Mapping[str, str]] = None
+    api_key: Optional[str],
+    endpoint: Optional[str],
+    enabled: bool,
+    headers: Optional[Mapping[str, str]] = None,
+    tracer: Any = None,
 ) -> None:
+    _init_settings["enabled"] = enabled
+    if tracer is not None and tracer is _init_settings.get("tracer"):
+        return  # traces keep the destination of the first moda.init, so state does too
     # Headers given to moda.init replace the key for traces, so they do here too. Of names that differ in case,
     # a request carries the last.
     found = [value for name, value in (headers or {}).items() if name.lower() == "authorization"]
-    authorization = found[-1] if found else None
-    # Read from the environment now, as moda.init does: the key must never go to an endpoint that is set later.
-    _init_settings.update(
-        api_key=api_key or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY"),
-        endpoint=os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL") or endpoint or DEFAULT_ENDPOINT,
-        enabled=enabled,
-        authorization=authorization,
-    )
+    _init_settings.update(_destination(api_key, endpoint), authorization=found[-1] if found else None, tracer=tracer)
+
+
+def _destination(api_key: Optional[str] = None, endpoint: Optional[str] = None) -> Dict[str, Any]:
+    """The key and endpoint that moda.init uses for these. Read together, so a key never goes to another's endpoint."""
+    return {
+        "api_key": api_key or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY"),
+        "endpoint": os.getenv("MODA_BASE_URL") or os.getenv("TRACELOOP_BASE_URL") or endpoint or DEFAULT_ENDPOINT,
+    }
 
 
 def _state_writes_url(endpoint: str) -> str:
@@ -505,21 +512,17 @@ class StateWriter:
         self._authorization = ""
         # A writer with no key of its own is off whenever moda.init is.
         self._follows_init = not api_key
-        # What the writer is given wins, then what moda.init uses, then the environment.
-        key = api_key or _init_settings.get("api_key") or os.getenv("MODA_API_KEY") or os.getenv("TRACELOOP_API_KEY")
-        target = (
-            endpoint
-            or _init_settings.get("endpoint")
-            or os.getenv("MODA_BASE_URL")
-            or os.getenv("TRACELOOP_BASE_URL")
-            or DEFAULT_ENDPOINT
-        )
+        # What the writer is given wins, then what moda.init used. The environment counts only without moda.init.
+        settings = _init_settings if "endpoint" in _init_settings else _destination()
+        key, target = api_key or settings["api_key"], endpoint or settings["endpoint"]
         if self._is_off():
             return
         try:
-            inherited = None if api_key else _init_settings.get("authorization")
+            inherited = None if api_key else settings.get("authorization")
             if not inherited and (not isinstance(key, str) or not key.strip()):
-                raise StateWriteError("Moda state writes need an API key: call moda.init first, or pass api_key", 0)
+                raise StateWriteError(
+                    "Moda state writes need an API key: give one to moda.init first, or pass api_key", 0
+                )
             self._authorization = inherited or f"Bearer {str(key).strip()}"
             self._url = _state_writes_url(target)
         except Exception as error:
@@ -617,6 +620,7 @@ class StateWriter:
         """Wait until every write reported so far has been sent, or dropped and reported to `on_error`.
 
         Never raises. False when `timeout` seconds pass first; sending goes on in the background.
+        If no thread can start, it sends from here, and a slow answer can take it past `timeout`.
         """
         deadline = None if timeout is None else time.monotonic() + _number(timeout, _FLUSH_TIMEOUT, 0, 86400)
         with self._changed:

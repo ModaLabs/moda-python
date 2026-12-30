@@ -625,13 +625,13 @@ def test_a_write_of_another_turn_does_not_take_the_current_user(ingest, make_wri
         writer.record_state_write(other, shared=True)
     with in_span():
         writer.record_state_write(other)
-        moda.user_id = "ambient user"
-        writer.record_state_write(other)
     writer.record_state_write(other)
+    moda.user_id, moda.conversation_id = "ambient user", "ambient conversation"
+    writer.record_state_write(other)
+    writer.record_state_write(other, user_id="u1")
     assert writer.flush(10)
-    assert errors == ["Moda state write names another trace, but no user: pass user_id or shared=True; dropped"] * 2
-    # Without a current trace, `moda.user_id` is not another turn's.
-    assert [write.get("userId") for write in ingest.writes] == ["u1", None, None, "ambient user"]
+    assert errors == ["Moda state write names another trace, but no user: pass user_id or shared=True; dropped"] * 4
+    assert [write.get("userId") for write in ingest.writes] == ["u1", None, "u1"]
     assert not any("conversationId" in write for write in ingest.writes)
 
 
@@ -768,7 +768,7 @@ def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
 
     default = "https://moda-ingest.modas.workers.dev/v1/state-writes"
     assert resolved() == ("", None)
-    assert errors == ["Moda state writes need an API key: call moda.init first, or pass api_key"]
+    assert errors == ["Moda state writes need an API key: give one to moda.init first, or pass api_key"]
     monkeypatch.setenv("MODA_API_KEY", "env-key")
     assert resolved() == ("env-key", default)
     state._use_init_settings("init-key", "https://proxy.example/moda/v1/traces", True)
@@ -790,6 +790,41 @@ def test_settings_come_from_init_then_the_environment(monkeypatch, errors):
     assert resolved() == ("", None)
     assert resolved(api_key="own")[0] == "own"
     assert len(errors) == 1
+
+
+def test_a_key_set_after_init_does_not_go_to_its_endpoint(monkeypatch, errors):
+    state._use_init_settings(None, "https://first.example", True)
+    monkeypatch.setenv("MODA_API_KEY", "later-key")
+    monkeypatch.setenv("MODA_BASE_URL", "https://later.example")
+    writer = state.StateWriter(on_error=lambda error: errors.append(str(error)))
+    assert writer._url is None
+    assert errors == ["Moda state writes need an API key: give one to moda.init first, or pass api_key"]
+
+
+def test_a_second_init_does_not_move_state_away_from_the_traces():
+    """moda.init keeps its first exporter for the life of the process. In a new process, for a first init."""
+    script = """
+import moda
+from moda import state
+from traceloop.sdk.tracing.tracing import TracerWrapper
+
+def init(name, **options):
+    moda.init(name, endpoint=f"http://127.0.0.1:9/{name}", experiments=False, disable_batch=True, **options)
+    writer = state.StateWriter()
+    return writer._url and (writer._authorization, writer._url)
+
+assert init("off", enabled=False) is None
+a = ("Bearer a", "http://127.0.0.1:9/a/v1/state-writes")
+assert init("a") == a
+assert init("b") == a
+assert TracerWrapper.instance._TracerWrapper__spans_processor.span_exporter._endpoint.endswith("/a/v1/traces")
+assert init("off", enabled=False) is None
+assert init("b") == a
+print("ok")
+"""
+    environment = {**os.environ, "TRACELOOP_METRICS_ENABLED": "false"}
+    result = subprocess.run([sys.executable, "-c", script], env=environment, capture_output=True, text=True, timeout=60)
+    assert result.stdout.endswith("ok\n"), result.stderr
 
 
 def test_headers_given_to_init_replace_its_key(ingest):
