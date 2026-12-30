@@ -42,6 +42,8 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 TRACER_NAME = "traceloop.tracer"
 EXCLUDED_URLS = """
     iam.cloud.ibm.com,
@@ -615,6 +617,24 @@ def init_instrumentations(
     return instrument_set
 
 
+def _log_init_failure(provider: str, error: Exception, level: int = logging.ERROR) -> None:
+    """Log why a provider with an optional instrumentation package is not instrumented.
+
+    Having the provider's library without that package is normal (most apps with boto3
+    never call Bedrock), so it is only a debug message. Any other failure is logged at
+    `level`, including an installed instrumentation that cannot be imported.
+    """
+    if (
+        isinstance(error, ModuleNotFoundError)
+        and error.name
+        and error.name.rpartition(".")[0] == "opentelemetry.instrumentation"
+    ):
+        # logging.debug() would add a handler to the app's root logger.
+        logger.debug(f"{provider} is not instrumented: {error.name} is not installed")
+    else:
+        logging.log(level, f"Error initializing {provider} instrumentor: {error}")
+
+
 def init_openai_instrumentor(
     should_enrich_metrics: bool,
     base64_image_uploader: Callable[[str, str, str, str], str],
@@ -672,7 +692,7 @@ def init_cohere_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Cohere instrumentor: {e}")
+        _log_init_failure("Cohere", e)
     return False
 
 
@@ -686,7 +706,7 @@ def init_pinecone_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Pinecone instrumentor: {e}")
+        _log_init_failure("Pinecone", e)
     return False
 
 
@@ -702,7 +722,7 @@ def init_qdrant_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Qdrant instrumentor: {e}")
+        _log_init_failure("Qdrant", e)
     return False
 
 
@@ -716,7 +736,7 @@ def init_chroma_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Chroma instrumentor: {e}")
+        _log_init_failure("Chroma", e)
     return False
 
 
@@ -739,13 +759,13 @@ def init_google_generativeai_instrumentor(
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Gemini instrumentor: {e}")
+        _log_init_failure("Gemini", e)
     return False
 
 
 def init_haystack_instrumentor():
     try:
-        if is_package_installed("haystack"):
+        if is_package_installed("haystack-ai"):
             from opentelemetry.instrumentation.haystack import HaystackInstrumentor
 
             instrumentor = HaystackInstrumentor()
@@ -753,7 +773,7 @@ def init_haystack_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Haystack instrumentor: {e}")
+        _log_init_failure("Haystack", e)
     return False
 
 
@@ -767,7 +787,7 @@ def init_langchain_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing LangChain instrumentor: {e}")
+        _log_init_failure("LangChain", e)
     return False
 
 
@@ -781,7 +801,7 @@ def init_mistralai_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing MistralAI instrumentor: {e}")
+        _log_init_failure("MistralAI", e)
     return False
 
 
@@ -795,7 +815,7 @@ def init_ollama_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Ollama instrumentor: {e}")
+        _log_init_failure("Ollama", e)
     return False
 
 
@@ -811,7 +831,7 @@ def init_transformers_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Transformers instrumentor: {e}")
+        _log_init_failure("Transformers", e)
     return False
 
 
@@ -825,7 +845,7 @@ def init_together_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing TogetherAI instrumentor: {e}")
+        _log_init_failure("TogetherAI", e)
     return False
 
 
@@ -839,7 +859,7 @@ def init_llama_index_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing LlamaIndex instrumentor: {e}")
+        _log_init_failure("LlamaIndex", e)
     return False
 
 
@@ -853,7 +873,7 @@ def init_milvus_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Milvus instrumentor: {e}")
+        _log_init_failure("Milvus", e)
     return False
 
 
@@ -900,15 +920,18 @@ def init_pymysql_instrumentor():
 
 
 def init_bedrock_instrumentor(should_enrich_metrics: bool):
-    if is_package_installed("boto3"):
-        from opentelemetry.instrumentation.bedrock import BedrockInstrumentor
+    try:
+        if is_package_installed("boto3"):
+            from opentelemetry.instrumentation.bedrock import BedrockInstrumentor
 
-        instrumentor = BedrockInstrumentor(
-            enrich_token_usage=should_enrich_metrics,
-        )
-        if not instrumentor.is_instrumented_by_opentelemetry:
-            instrumentor.instrument()
-        return True
+            instrumentor = BedrockInstrumentor(
+                enrich_token_usage=should_enrich_metrics,
+            )
+            if not instrumentor.is_instrumented_by_opentelemetry:
+                instrumentor.instrument()
+            return True
+    except Exception as e:
+        _log_init_failure("Bedrock", e)
     return False
 
 
@@ -922,7 +945,7 @@ def init_sagemaker_instrumentor(should_enrich_metrics: bool):
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing SageMaker instrumentor: {e}")
+        _log_init_failure("SageMaker", e)
     return False
 
 
@@ -936,7 +959,7 @@ def init_replicate_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Replicate instrumentor: {e}")
+        _log_init_failure("Replicate", e)
     return False
 
 
@@ -955,7 +978,7 @@ def init_vertexai_instrumentor(
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.warning(f"Error initializing Vertex AI instrumentor: {e}")
+        _log_init_failure("Vertex AI", e, logging.WARNING)
     return False
 
 
@@ -971,13 +994,13 @@ def init_watsonx_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.warning(f"Error initializing Watsonx instrumentor: {e}")
+        _log_init_failure("Watsonx", e, logging.WARNING)
     return False
 
 
 def init_weaviate_instrumentor():
     try:
-        if is_package_installed("weaviate"):
+        if is_package_installed("weaviate-client"):
             from opentelemetry.instrumentation.weaviate import WeaviateInstrumentor
 
             instrumentor = WeaviateInstrumentor()
@@ -985,7 +1008,7 @@ def init_weaviate_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.warning(f"Error initializing Weaviate instrumentor: {e}")
+        _log_init_failure("Weaviate", e, logging.WARNING)
     return False
 
 
@@ -999,7 +1022,7 @@ def init_writer_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Writer instrumentor: {e}")
+        _log_init_failure("Writer", e)
     return False
 
 
@@ -1013,7 +1036,7 @@ def init_agno_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Agno instrumentor: {e}")
+        _log_init_failure("Agno", e)
     return False
 
 
@@ -1027,7 +1050,7 @@ def init_alephalpha_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Aleph Alpha instrumentor: {e}")
+        _log_init_failure("Aleph Alpha", e)
     return False
 
 
@@ -1041,7 +1064,7 @@ def init_marqo_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing marqo instrumentor: {e}")
+        _log_init_failure("marqo", e)
     return False
 
 
@@ -1055,7 +1078,7 @@ def init_lancedb_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing LanceDB instrumentor: {e}")
+        _log_init_failure("LanceDB", e)
     return False
 
 
@@ -1083,7 +1106,7 @@ def init_groq_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Groq instrumentor: {e}")
+        _log_init_failure("Groq", e)
     return False
 
 
@@ -1098,7 +1121,7 @@ def init_crewai_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing CrewAI instrumentor: {e}")
+        _log_init_failure("CrewAI", e)
     return False
 
 
@@ -1112,7 +1135,7 @@ def init_mcp_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing MCP instrumentor: {e}")
+        _log_init_failure("MCP", e)
     return False
 
 
@@ -1128,7 +1151,7 @@ def init_openai_agents_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing OpenAI Agents instrumentor: {e}")
+        _log_init_failure("OpenAI Agents", e)
     return False
 
 
@@ -1144,7 +1167,7 @@ def init_claude_agent_sdk_instrumentor():
                 instrumentor.instrument()
             return True
     except Exception as e:
-        logging.error(f"Error initializing Claude Agent SDK instrumentor: {e}")
+        _log_init_failure("Claude Agent SDK", e)
     return False
 
 
