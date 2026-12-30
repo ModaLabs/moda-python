@@ -313,7 +313,6 @@ class RulesClient:
         with self._lock:
             if time.monotonic() < self._retry_deadline:
                 return None
-            loaded = self._loaded
         status = None
         retry_after = None
         try:
@@ -322,14 +321,15 @@ class RulesClient:
             # Python's own "Python-urllib/3.x" is refused by Cloudflare, in front
             # of Moda's ingest, before the request reaches the rules endpoint.
             headers.setdefault("User-Agent", USER_AGENT)
-            if loaded.etag:
-                headers["If-None-Match"] = loaded.etag
             request = urllib.request.Request(self.url or "", headers=headers, method="GET")
             opener = _opener()
             try:
                 with self._lock:
                     if time.monotonic() < self._retry_deadline:
                         return None
+                    loaded = self._loaded
+                    if loaded.etag:
+                        request.add_header("If-None-Match", loaded.etag)
                     self._request_number += 1
                     request_number = self._request_number
                 with opener.open(request, timeout=self._timeout) as response:
@@ -362,7 +362,9 @@ class RulesClient:
                 self._retry_deadline = max(self._retry_deadline, arrived + self._backoff(False))
                 if self._stop.is_set():
                     return False
-                kept = "keeping the last good rules" if loaded.document is not None else "using the defaults in code"
+                kept = (
+                    "keeping the last good rules" if self._loaded.document is not None else "using the defaults in code"
+                )
                 level = logging.DEBUG if self._warned else logging.WARNING
                 self._warned = True
             logger.log(level, "Moda experiments: could not download rules (%s); %s", _describe(error), kept)

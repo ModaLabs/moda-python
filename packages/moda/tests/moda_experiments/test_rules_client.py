@@ -1229,3 +1229,38 @@ def test_a_skipped_poll_only_finishes_the_existing_retry_wait(overlapping_answer
     assert skipped is None
     assert client._delay(skipped) == 1
     assert len(sent) == 1
+
+
+def test_request_uses_the_entry_held_at_dispatch(monkeypatch, overlapping_answers):
+    from moda.experiments import _rules
+
+    client, answers, sent, now, entered, release, thread = overlapping_answers
+    opener_factory = _rules._opener
+    preparing, resume = threading.Event(), threading.Event()
+    tags = []
+
+    class Opener:
+        def open(self, request, **kwargs):
+            tags.append(request.get_header("If-none-match"))
+            return opener_factory().open(request, **kwargs)
+
+    def get_opener():
+        if threading.current_thread() is thread:
+            preparing.set()
+            assert resume.wait(5)
+        return Opener()
+
+    monkeypatch.setattr(_rules, "_opener", get_opener)
+    answers.extend([(200, 30, 1), (200, 30, 2), (200, 30, 3)])
+    release.set()
+    assert client.refresh()
+    thread.start()
+    try:
+        assert preparing.wait(5)
+        assert client.refresh()
+    finally:
+        resume.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert tags == [None, '"v1"', '"v2"']
+    assert client.document["version"] == 3
