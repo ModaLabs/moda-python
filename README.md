@@ -264,6 +264,19 @@ A runnable walkthrough of all of this, offline, is in
 [`packages/moda/examples/experiments.py`](https://github.com/ModaLabs/moda-python/blob/main/packages/moda/examples/experiments.py):
 `cd packages/moda && uv run python examples/experiments.py`.
 
+## Reported State Writes
+
+Tell Moda when your agent changes its own stored state, such as a memory or a
+file, so a replay can rebuild it exactly:
+
+```python
+moda.configure_state_writes()  # once, after moda.init
+moda.record_state_write(store="memories", op="upsert", key="m_1", value={"text": "Likes tea"}, user_id="u_42")
+```
+
+Fields, redaction, limits and delivery are in the
+[package README](https://github.com/ModaLabs/moda-python/blob/main/packages/moda/README.md#reported-state-writes).
+
 ## Supported Providers
 
 - **OpenAI** (via `moda-openai`)
@@ -342,7 +355,7 @@ with moda.set_user_id("user-456"):
 
 ### `moda.flush()`
 
-Force flush all pending spans.
+Force flush all pending spans and reported state writes.
 
 ```python
 moda.flush()  # Ensure traces are sent before exit

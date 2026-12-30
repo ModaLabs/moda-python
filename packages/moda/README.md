@@ -249,6 +249,106 @@ A runnable walkthrough of all of this, offline, is in
 [`examples/experiments.py`](https://github.com/ModaLabs/moda-python/blob/main/packages/moda/examples/experiments.py):
 `cd packages/moda && uv run python examples/experiments.py`.
 
+## Reported State Writes
+
+A replay runs a past turn of your agent again, with the state it had then: its
+memories, files, calendar, settings. Moda can infer that state from traces, but
+it is exact when you report each write yourself. Do it in the code that every
+write goes through, after the write has landed:
+
+```python
+import moda
+
+moda.init("YOUR_MODA_API_KEY")
+moda.configure_state_writes(stores=["memories", "posts", "files", "config"])  # once; `stores` is optional
+
+moda.record_state_write(store="memories", op="upsert", key="m_1", value={"text": "Likes tea"}, user_id="u_42")
+moda.record_state_write(store="posts", op="update", key="p_7", fields={"status": "scheduled"}, user_id="u_42")
+moda.record_state_write(store="files", op="upsert", key="/USER.md", value="# Me", user_id="u_42")
+moda.record_state_write(store="config", op="update", key="tenant", fields={"plan": "pro"}, shared=True)  # all users
+moda.record_state_write(store="memories", op="delete", key="m_1", user_id="u_42")
+
+moda.flush()  # before a script or a sandbox ends
+```
+
+State writes are enabled per workspace. Ask Moda to turn them on. Until then,
+they are refused with a 404, which is logged.
+
+| Field | |
+|---|---|
+| `store`, `key` | The collection, and the row's ID in it, as text. Use the names your replay seed expects. |
+| `op` | `create` or `upsert` (the whole row in `value`), `update` (the changed `fields`), or `delete`. |
+| `before` | Optional, on an `update`: the row before it, so a replay can fill in fields the update did not touch. |
+| `user_id` | The end user the row belongs to, the same ID as on your traces. If you leave it out, see "Whose state it is" below. |
+| `shared` | `True` for state that all your users share. |
+| `conversation_id`, `trace_id` | Links to the turn. They default to the current ones. |
+| `at` | When the write landed: a `datetime`, ISO 8601 text or a Unix time. Defaults to now. |
+| `write_id` | Identifies the write; generated. To report a write again, use the same `write_id`, `at` and `user_id` or `shared=True`, and it is stored once. |
+
+- **It returns at once and never raises**, from any thread or asyncio task. A
+  background thread sends writes in batches and tries each batch three times.
+  Failures are logged by the `moda.state` logger, or go to `on_error`.
+- **Whose state it is.** A write belongs to its `user_id`. Without one, it gets
+  the user of the current span, then `moda.user_id`. If none of them is set, all
+  your users share the row. For state that they do share, pass `shared=True`,
+  which ignores the span and `moda.user_id`. A write with both `shared=True` and
+  a `user_id` is dropped and reported, and so is one whose user ID is not text.
+  - If you pass a `trace_id` other than the current one, to report a write of
+    another turn, also pass `user_id` or `shared=True`. The current user may not
+    be that turn's, so without them the write is dropped and reported.
+  - Set the user before you report the write. One that you add to the span
+    afterwards does not count.
+  - `moda.user_id` does not reach threads that you start yourself, and a span
+    that is not sampled has no user. Pass `user_id` there.
+- **The conversation** is found the same way: `conversation_id`, the current
+  span's, then `moda.conversation_id`. It records where a write came from. It
+  does not limit who sees the row, so a shared write keeps it too.
+- **Writes are sent apart from your traces**, over HTTP, with the ID of the
+  current trace. They are not on your spans, so your other exporters do not get
+  them, and sampling does not drop them.
+- **Before a process ends, call `moda.flush()`.** It sends finished spans and
+  waits up to 30 seconds for state writes. In asyncio code, use `await
+  asyncio.to_thread(moda.flush)`, which does not block the event loop.
+  `moda.state.flush_state_writes_async()` waits only for state writes, not for
+  spans. A normal interpreter exit flushes too, waiting about 10 seconds at most
+  for state writes, or longer if the server answers very slowly. `os._exit`, a
+  `multiprocessing` worker that ends and a killed sandbox do not flush. A flush
+  does not mean that every write was stored: failures go to `on_error`.
+- **Fields named like credentials are never sent.** A field is removed, at any
+  depth, if its name contains `token`, `secret`, `password`, `passwd`, `api_key`,
+  `authorization`, `cookie`, `refresh`, `access_key`, `private_key`,
+  `code_verifier`, `session_key` or `credential`, in any case, and with `_`, `-`
+  or nothing between the words. Other names, such as `pin` or `jwt`, and text
+  that holds a secret are sent. Set your own pattern with `drop_keys`.
+- **`redact` has the last look.** It gets a copy of each write and returns it,
+  changed or not, or `None` to drop it. If it raises, the write is not sent. It
+  sees the IDs that Moda filled in, so it can hash them. If it removes the user,
+  it must set `shared` to `True`:
+
+  ```python
+  def redact(write):
+      if write["store"] == "memories":
+          write["value"] = {"text": mask(write["value"]["text"])}
+      return write
+
+  moda.configure_state_writes(redact=redact)
+  ```
+- **Turning content tracing off does not stop state writes.** With
+  `TRACELOOP_TRACE_CONTENT=false`, Moda leaves prompts and output out of your
+  traces, but each write you report is still sent with its content, because your
+  code reports it explicitly. `moda.init(enabled=False)` and
+  `TRACELOOP_TRACING_ENABLED=false` do stop them, unless you pass `api_key` to
+  the writer.
+- **Limits:** 64 KiB for `value`, `fields` and `before` together, and 32 levels
+  of nesting. At most 5,000 writes or 64 MiB wait to be sent. What does not fit
+  is dropped and reported.
+- **Values** can hold dataclasses, Pydantic models, datetimes, UUIDs, Decimals,
+  enums and NumPy arrays. Integers beyond 2^53 are sent as text, because JSON
+  readers round them. Convert anything else to a dict first.
+
+`moda.state.StateWriter(...)` takes the same options and gives you a writer to
+pass around instead of the process-wide one.
+
 ## OpenClaw Integration
 
 OpenClaw can export OpenTelemetry data via its `diagnostics-otel` plugin.
