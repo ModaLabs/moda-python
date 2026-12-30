@@ -42,6 +42,7 @@ def quick_retries(monkeypatch):
     """Retry after a failure at once, so a test does not sit out the backoff.
     The backoff itself is checked in `test_failures_back_off`."""
     monkeypatch.setattr(RulesClient, "_delay", lambda self, ok: 0.03)
+    monkeypatch.setattr(RulesClient, "_backoff", lambda self, ok: 0.03)
 
 
 def client_for(stub, **options):
@@ -261,7 +262,12 @@ def test_failures_back_off(stub):
         (429, "999999", 3600),
     ],
 )
-def test_after_an_error_the_sdk_waits_as_the_endpoint_asks(stub, example_rules, status, retry_after, at_least):
+def test_after_an_error_the_sdk_waits_as_the_endpoint_asks(
+    stub, example_rules, status, retry_after, at_least, monkeypatch
+):
+    from moda.experiments import _rules
+    now = [100.0]
+    monkeypatch.setattr(_rules.time, "monotonic", lambda: now[0])
     stub.cache_control = "max-age=10"
     client = client_for(stub)
     assert client.refresh() is True
@@ -272,6 +278,8 @@ def test_after_an_error_the_sdk_waits_as_the_endpoint_asks(stub, example_rules, 
     assert client.document == example_rules  # and the rules held stay in use throughout
 
     stub.status = 200
+    assert client.refresh() is False  # explicit refresh also respects the deadline
+    now[0] += at_least
     assert client.refresh() is True
     assert 10 <= client._delay(True) <= 11
 
@@ -926,3 +934,211 @@ def test_rules_follow_a_preexisting_tracer_provider(stub, entry, host_environmen
     assert {request["path"] for request in stub.requests} == {
         f"/v1/rules?environment={expected}&schemaVersion=1"
     }
+
+
+# Deterministic overlapping requests; no live API or timing-dependent sleeps.
+@pytest.mark.parametrize("answer", [200, 304, "http304"])
+def test_a_late_answer_cannot_change_a_replaced_entry(monkeypatch, answer):
+    from email.message import Message
+    from urllib.error import HTTPError
+    from moda.experiments import _rules
+
+    client = RulesClient("https://rules.example/v1/rules")
+    entered, release = threading.Event(), threading.Event()
+
+    class Response:
+        status = 304 if answer in (304, "http304") else 200
+        headers = {"ETag": '"v11"', "Cache-Control": "max-age=300"}
+
+        def __enter__(self):
+            entered.set()
+            assert release.wait(5)
+            if answer == "http304":
+                headers = Message()
+                headers["Cache-Control"] = "max-age=300"
+                raise HTTPError(client.url, 304, "unchanged", headers, None)
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, limit):
+            return b'{"schemaVersion":1,"version":11,"experiments":{}}'
+
+    class Opener:
+        def open(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(_rules, "_opener", Opener)
+    thread = threading.Thread(target=client.refresh)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        client.set_document({"schemaVersion": 1, "version": 12, "experiments": {}})
+        client._max_age = 30
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert client.document["version"] == 12
+    assert client._max_age == 30
+
+
+def test_the_entry_check_and_install_are_atomic(monkeypatch):
+    from moda.experiments import _rules
+
+    client = RulesClient("https://rules.example/v1/rules")
+    constructing, release, replacing = threading.Event(), threading.Event(), threading.Event()
+    real_loaded = _rules.Loaded
+
+    def paused_loaded(document, etag=None):
+        if etag == '"v11"':
+            constructing.set()
+            assert release.wait(5)
+        return real_loaded(document, etag)
+
+    class Response:
+        status = 200
+        headers = {"ETag": '"v11"', "Cache-Control": "max-age=300"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self, limit):
+            return b'{"schemaVersion":1,"version":11,"experiments":{}}'
+
+    class Opener:
+        def open(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(_rules, "Loaded", paused_loaded)
+    monkeypatch.setattr(_rules, "_opener", Opener)
+    fetch = threading.Thread(target=client.refresh)
+    def replace():
+        replacing.set()
+        client.set_document({"schemaVersion": 1, "version": 12, "experiments": {}})
+    setter = threading.Thread(target=replace)
+    fetch.start()
+    try:
+        assert constructing.wait(5)
+        setter.start()
+        assert replacing.wait(5)
+        setter.join(0.1)  # blocked by the atomic install, or completes before it
+    finally:
+        release.set()
+        fetch.join(5)
+        setter.join(5)
+    assert not fetch.is_alive() and not setter.is_alive()
+    assert client.document["version"] == 12
+
+
+@pytest.fixture
+def overlapping_answers(monkeypatch):
+    """Hold the first request while later requests finish on the caller."""
+    from email.message import Message
+    from urllib.error import HTTPError
+    from moda.experiments import _rules
+
+    entered, release = threading.Event(), threading.Event()
+    answers = []
+    sent = []
+    now = [100.0]
+    monkeypatch.setattr(_rules.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(_rules.random, "uniform", lambda *args: 1.0)
+
+    class Response:
+        def __init__(self, status, interval, version):
+            self.status = status
+            self.version = version
+            self.headers = Message()
+            self.headers["Cache-Control"] = f"max-age={interval}"
+            self.headers["Retry-After"] = str(interval)
+            self.headers["ETag"] = f'"v{version}"'
+        def __enter__(self):
+            if self is sent[0]:
+                entered.set()
+                assert release.wait(5)
+            if self.status >= 400:
+                raise HTTPError("https://rules.example", self.status, "error", self.headers, None)
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self, limit):
+            return json.dumps({"schemaVersion": 1, "version": self.version, "experiments": {}}).encode()
+
+    class Opener:
+        def open(self, *args, **kwargs):
+            response = Response(*answers.pop(0))
+            sent.append(response)
+            return response
+
+    monkeypatch.setattr(_rules, "_opener", Opener)
+    client = RulesClient("https://rules.example/v1/rules")
+    thread = threading.Thread(target=client.refresh)
+    yield client, answers, sent, now, entered, release, thread
+    release.set()
+    if thread.ident is not None:
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+def test_304_intervals_follow_request_order(overlapping_answers):
+    client, answers, sent, now, entered, release, thread = overlapping_answers
+    answers.extend([(304, 300, 0), (304, 30, 0)])
+    thread.start()
+    assert entered.wait(5)
+    entry = client.loaded
+    assert client.refresh()
+    release.set()
+    thread.join(5)
+    assert client.loaded is entry
+    assert client._max_age == 30
+
+
+@pytest.mark.parametrize("late_status", [200, 304])
+def test_an_inflight_success_cannot_cancel_an_errors_wait(overlapping_answers, late_status):
+    client, answers, sent, now, entered, release, thread = overlapping_answers
+    answers.extend([(late_status, 30, 11), (429, 120, 0), (200, 30, 12)])
+    thread.start()
+    assert entered.wait(5)
+    assert not client.refresh()
+    release.set()
+    thread.join(5)
+    assert client._delay(True) == 120
+    now[0] += 119
+    assert not client.refresh()
+    assert len(sent) == 2
+    now[0] += 1
+    assert client.refresh()
+    assert client.document["version"] == 12
+
+
+def test_a_late_error_counts_for_the_replacement_document(overlapping_answers):
+    client, answers, sent, now, entered, release, thread = overlapping_answers
+    answers.extend([(429, 120, 0), (200, 30, 12)])
+    thread.start()
+    assert entered.wait(5)
+    assert client.refresh()
+    release.set()
+    thread.join(5)
+    assert client.document["version"] == 12
+    assert client._delay(True) == 120
+    assert not client.refresh()
+    assert len(sent) == 2
+
+
+def test_reinstalling_the_same_empty_document_is_a_new_entry(overlapping_answers):
+    client, answers, sent, now, entered, release, thread = overlapping_answers
+    empty = {"schemaVersion": 1, "version": 0, "experiments": {}}
+    client.set_document(empty)
+    answers.extend([(200, 300, 11), (200, 30, 5), (200, 30, 0)])
+    thread.start()
+    assert entered.wait(5)
+    assert client.refresh()
+    assert client.refresh()
+    held = client.loaded
+    release.set()
+    thread.join(5)
+    assert client.loaded is held
+    assert client.document == empty
+    assert client._max_age == 30

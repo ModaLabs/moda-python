@@ -19,6 +19,7 @@ import logging
 import os
 import random
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -157,6 +158,9 @@ class RulesClient:
         self._max_age: Optional[float] = None
         self._retry_after: Optional[float] = None
         self._status: Optional[int] = None
+        self._retry_deadline = 0.0
+        self._request_number = 0
+        self._interval_request = 0
         self._headers = {str(name): str(value) for name, value in (headers or {}).items()}
         self._interval = float(refresh_interval) if refresh_interval else 0.0
         self._timeout = float(timeout)
@@ -189,7 +193,8 @@ class RulesClient:
 
     def set_document(self, document: Optional[Dict[str, Any]]) -> None:
         """Replace the document by hand. The next good download replaces it again."""
-        self._loaded = Loaded(document, None)
+        with self._lock:
+            self._loaded = Loaded(document, None)
 
     # --------------------------------------------------------------- lifecycle
 
@@ -283,6 +288,10 @@ class RulesClient:
         a 404. Never earlier; up to a tenth later, so a fleet started together
         does not ask together.
         """
+        with self._lock:
+            return max(self._backoff(ok) * random.uniform(1.0, 1.1), self._retry_deadline - time.monotonic())
+
+    def _backoff(self, ok: bool) -> float:
         interval = self._max_age if self._max_age is not None else (self._interval or DEFAULT_REFRESH_INTERVAL)
         if not ok:
             ceiling = max(interval, MAX_BACKOFF)
@@ -291,12 +300,18 @@ class RulesClient:
                 interval = max(interval, self._retry_after)
             if self._status in (401, 404):
                 interval = max(interval, SLOW_RETRY)
-        return interval * random.uniform(1.0, 1.1)
+        return interval
 
     def _fetch(self) -> bool:
         """One request. True when the rules are now known to be current."""
-        loaded = self._loaded
-        self._retry_after = self._status = None
+        with self._lock:
+            if time.monotonic() < self._retry_deadline:
+                return False
+            loaded = self._loaded
+            self._request_number += 1
+            request_number = self._request_number
+        status = None
+        retry_after = None
         try:
             headers = dict(self._headers)
             headers.setdefault("Accept", "application/json")
@@ -314,14 +329,13 @@ class RulesClient:
                     body = response.read(MAX_DOCUMENT_BYTES + 1)
             except urllib.error.HTTPError as error:
                 if error.code == 304:
-                    self._max_age = _max_age(error.headers.get("Cache-Control")) if error.headers else None
-                    return self._succeeded()
-                self._status = error.code
-                self._retry_after = _seconds(error.headers.get("Retry-After")) if error.headers else None
+                    max_age = _max_age(error.headers.get("Cache-Control")) if error.headers else None
+                    return self._accept(loaded, request_number, max_age)
+                status = error.code
+                retry_after = _seconds(error.headers.get("Retry-After")) if error.headers else None
                 raise
             if status == 304:
-                self._max_age = max_age
-                return self._succeeded()
+                return self._accept(loaded, request_number, max_age)
             if status != 200:
                 raise ValueError(f"status {status}")
             if len(body) > MAX_DOCUMENT_BYTES:
@@ -329,31 +343,43 @@ class RulesClient:
             document = json.loads(body)
             if not usable_document(document):
                 raise ValueError(f"the response is not a schemaVersion {SCHEMA_VERSION} rules document")
-            # A good answer always replaces what is held, whatever its version:
-            # the server decides what is current. Skip the swap only if somebody
-            # set the document by hand while this request ran.
-            if self._loaded is loaded:
-                self._loaded = Loaded(document, etag)
-            self._max_age = max_age
-            return self._succeeded()
+            return self._accept(loaded, request_number, max_age, document, etag)
         except Exception as error:
-            self._failures += 1
-            if self._stop.is_set():
+            arrived = time.monotonic()
+            with self._lock:
+                self._failures += 1
+                self._status, self._retry_after = status, retry_after
+                self._retry_deadline = max(self._retry_deadline, arrived + self._backoff(False))
+                if self._stop.is_set():
+                    return False
+                kept = "keeping the last good rules" if loaded.document is not None else "using the defaults in code"
+                if not self._warned:
+                    self._warned = True
+                    logger.warning("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
+                else:
+                    logger.debug("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
                 return False
-            kept = "keeping the last good rules" if loaded.document is not None else "using the defaults in code"
-            if not self._warned:
-                self._warned = True
-                logger.warning("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
-            else:
-                logger.debug("Moda experiments: could not download rules (%s); %s", _describe(error), kept)
-            return False
 
-    def _succeeded(self) -> bool:
-        if self._warned:
-            logger.info("Moda experiments: rules download recovered")
-        self._failures = 0
-        self._warned = False
-        return True
+    def _accept(
+        self, loaded: Loaded, request_number: int, max_age: Optional[float],
+        document: Optional[Dict[str, Any]] = None, etag: Optional[str] = None,
+    ) -> bool:
+        # An answer belongs to one installed entry, never a version or tag.
+        with self._lock:
+            if self._loaded is not loaded:
+                return True
+            if document is not None:
+                self._loaded = Loaded(document, etag)
+            elif request_number < self._interval_request:
+                return True
+            self._max_age = max_age
+            self._interval_request = request_number
+            if self._warned:
+                logger.info("Moda experiments: rules download recovered")
+            self._failures = 0
+            self._warned = False
+            # In-flight successes cannot cancel an error's absolute deadline.
+            return True
 
     def _after_fork_in_child(self) -> None:
         # Threads do not survive a fork, and a lock may have been held by one.
