@@ -56,6 +56,27 @@ def embeddings():
     asyncio.run(openai.AsyncOpenAI(api_key="x", base_url=BASE).embeddings.create(model="embed-test", input="S3CRET"))
     try: openai.OpenAI(api_key="x", base_url=DOWN, max_retries=0).embeddings.create(model="embed-test", input="S3CRET")
     except openai.APIConnectionError: pass
+def bedrock_client():
+    import boto3
+    return boto3.client("bedrock-runtime", region_name="us-east-1", endpoint_url=BASE,
+                        aws_access_key_id="x", aws_secret_access_key="x")
+def bedrock():
+    from opentelemetry import trace
+    client = bedrock_client()
+    with trace.get_tracer("app").start_as_current_span("app"):
+        for model in ("amazon.titan-embed-text-v2:0", "cohere.embed-invalid-v3"):
+            try: client.invoke_model(modelId=model, body='{"inputText": "S3CRET"}')
+            except client.exceptions.ValidationException: pass
+def bedrock_chat():
+    bedrock_client().invoke_model(modelId="amazon.titan-text-lite-v1", body='{"inputText": "Hi"}')
+def llama_index():
+    from llama_index.core import MockEmbedding
+    from llama_index.core.llms import MockLLM
+    class Vectorizer(MockEmbedding): pass
+    Vectorizer(embed_dim=2).get_query_embedding("S3CRET")
+    MockLLM().complete("Hi")
+def http_user_agent():
+    requests.get(BASE + "/ok", headers={"user-agent": "Client/1.0 (+https://user:S3CRET@host/help?token=S3CRET)"})
 def http_requests():
     requests.get(AUTH + "/ok?token=S3CRET#S3CRET")
     requests.get(BASE + "/redirect", params={"token": "S3CRET"})
@@ -85,12 +106,12 @@ for kind in "CALLS".split():
     globals()[kind]()
 moda.flush()
 '''
-EVERYTHING = "openai_chat anthropic_chat langchain embeddings http_requests http_urllib3 sql redis"
+EVERYTHING = "openai_chat anthropic_chat langchain embeddings bedrock http_requests http_urllib3 sql redis"
 
 
 @pytest.fixture
 def run_app():
-    exports, traceparents = [], {}
+    exports, metrics, traceparents = [], [], {}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -101,13 +122,20 @@ def run_app():
             path = self.path.split("?")[0]
             if path.startswith("/v1/traces"):
                 exports.append(body)
+            elif path.startswith("/v1/metrics"):
+                metrics.append(body)
             else:
                 traceparents[path] = self.headers.get("traceparent")
             answer = {"/chat/completions": CHAT, "/v1/messages": MESSAGE, "/embeddings": EMBEDDING}.get(path, {})
-            body = b"" if path.startswith("/v1/traces") else json.dumps(answer).encode()
-            self.send_response(302 if path == "/redirect" else 200)
+            invalid = "embed-invalid" in path
+            if invalid:
+                answer = {"message": "Malformed input: S3CRET"}
+            body = b"" if path.startswith(("/v1/traces", "/v1/metrics")) else json.dumps(answer).encode()
+            self.send_response(302 if path == "/redirect" else 400 if invalid else 200)
+            if invalid:
+                self.send_header("x-amzn-errortype", "ValidationException")
             if path == "/redirect":
-                self.send_header("location", "/landed?token=S3CRET")
+                self.send_header("location", f"//user:S3CRET@{self.headers['host']}/landed?token=S3CRET")
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
@@ -134,9 +162,10 @@ def run_app():
                     attributes = {item.key: item.value.string_value or item.value.int_value for item in span.attributes}
                     spans.append(SimpleNamespace(
                         name=span.name, scope=scope.scope.name, attributes=attributes, trace_id=span.trace_id.hex(),
-                        span_id=span.span_id.hex(), status=span.status, events=span.events))
+                        span_id=span.span_id.hex(), parent=span.parent_span_id.hex(), status=span.status,
+                        events=span.events))
         return SimpleNamespace(
-            spans=spans, names=sorted(span.name for span in spans), sent=b"".join(exports),
+            spans=spans, names=sorted(span.name for span in spans), sent=b"".join(exports), metrics=b"".join(metrics),
             traceparents=traceparents, output=result.stdout)
 
     yield run
@@ -146,9 +175,9 @@ def run_app():
 
 def test_the_default_records_model_calls_and_nothing_else(run_app):
     app = run_app(EVERYTHING)
-    assert app.names == ["anthropic.chat", "openai.chat", "openai.chat"]
+    assert app.names == ["anthropic.chat", "app", "openai.chat", "openai.chat"]
     assert b"S3CRET" not in app.sent
-    for span in app.spans:
+    for span in (span for span in app.spans if span.name != "app"):
         assert span.attributes["moda.conversation_id"] == "conv?1"
         assert span.attributes["gen_ai.prompt.0.content"] == "Hi"
         assert span.attributes["gen_ai.completion.0.content"] == "Hello"
@@ -202,6 +231,43 @@ def test_embeddings_need_their_own_name(run_app):
     assert run_app("openai_chat embeddings", "instruments={Instruments.OPENAI}").names == ["openai.chat"]
 
 
+def test_embedding_metrics_follow_the_same_switch(run_app):
+    default = run_app("openai_chat embeddings bedrock", TRACELOOP_METRICS_ENABLED="true").metrics
+    assert b"gpt-test" in default
+    assert b"embed" not in default
+    chosen = run_app("embeddings", "instruments={Instruments.OPENAI, Instruments.EMBEDDINGS}",
+                     TRACELOOP_METRICS_ENABLED="true").metrics
+    assert b"embed-test" in chosen
+
+
+def test_bedrock_embeddings_leave_no_span_and_keep_the_trace(run_app):
+    app = run_app("bedrock bedrock_chat", "instruments={Instruments.BEDROCK, Instruments.URLLIB3}")
+    assert app.names == ["POST"] * 3 + ["app", "bedrock.completion"]
+    assert b"S3CRET" not in app.sent
+    ids = {span.name: span.span_id for span in app.spans}
+    assert sorted(span.parent for span in app.spans if span.name == "POST") == sorted(
+        [ids["app"], ids["app"], ids["bedrock.completion"]])
+
+
+def test_bedrock_embeddings_can_be_recorded(run_app):
+    app = run_app("bedrock", "instruments={Instruments.BEDROCK, Instruments.EMBEDDINGS}")
+    assert app.names == ["app", "bedrock.completion", "bedrock.completion"]
+
+
+@pytest.mark.parametrize("extra,recorded", [("", False), (", Instruments.EMBEDDINGS", True)])
+def test_llama_index_embeddings_are_found_by_type(run_app, extra, recorded):
+    app = run_app("llama_index", "instruments={Instruments.LLAMA_INDEX%s}" % extra)
+    assert any(name.startswith("MockLLM.") for name in app.names)
+    assert any(name.startswith("Vectorizer.") for name in app.names) == recorded
+    assert (b"S3CRET" in app.sent) == recorded
+
+
+def test_the_user_agent_is_sent_without_url_secrets(run_app):
+    app = run_app("http_user_agent", "instruments={Instruments.REQUESTS}", OTEL_SEMCONV_STABILITY_OPT_IN="http")
+    assert app.names == ["GET"]
+    assert app.spans[0].attributes["user_agent.original"] == "Client/1.0 (+https://host/help"
+
+
 def test_blocking_still_removes_from_the_defaults(run_app):
     app = run_app("openai_chat anthropic_chat", "block_instruments={Instruments.OPENAI, Instruments.REQUESTS}")
     assert app.names == ["anthropic.chat"]
@@ -227,11 +293,7 @@ def pipeline(record_embeddings=False):
     ("openai.v1", "openai.embeddings", {"llm.request.type": "embedding"}, True),
     ("cohere", "cohere.embed", {"llm.request.type": "embedding"}, True),
     ("mistralai", "embeddings", {"gen_ai.operation.name": "embeddings"}, True),
-    ("bedrock", "bedrock.completion", {"gen_ai.request.model": "titan-embed-text-v2:0"}, True),
-    ("bedrock", "bedrock.completion", {"gen_ai.request.model": "embed-english-v3"}, True),
-    ("bedrock", "chat", {"gen_ai.request.model": "nova-2-multimodal-embeddings-v1:0"}, True),
-    ("bedrock", "chat", {"gen_ai.request.model": "acme-embedded-assistant"}, False),
-    ("llamaindex", "OpenAIEmbedding.task", {}, True),
+    ("llamaindex", "get_query_embedding.task", {}, True),
     ("llamaindex", "OpenAI.task", {}, False),
     ("cohere", "cohere.rerank", {"llm.request.type": "rerank"}, False),
     ("openai_v2", "an app's own instrumentation", {"gen_ai.operation.name": "embeddings"}, False),
@@ -264,9 +326,12 @@ def test_spans_inside_an_embedding_call_move_to_its_parent():
 
 def test_the_app_still_exports_the_whole_url():
     provider, moda, own = pipeline()
-    url = "http://user:pass@host/x?q=1"
-    attributes = {"http.target": "/x?q=1", "url.query": "q=1", "url.full": url, "moda.conversation_id": "a?b"}
+    url, redirect = "http://user:pass@host/x?q=1", ("//user:pass@host/x?q=1",)
+    attributes = {"http.response.header.location": redirect, "http.target": "/x?q=1",
+                  "url.query": "q=1", "url.full": url,
+                  "moda.conversation_id": "a?b"}
     provider.get_tracer("opentelemetry.instrumentation.requests").start_span("GET", attributes=attributes).end()
     assert dict(own.get_finished_spans()[0].attributes) == attributes
     assert dict(moda.get_finished_spans()[0].attributes) == {
-        "http.target": "/x", "url.full": "http://host/x", "moda.conversation_id": "a?b"}
+        "http.response.header.location": ("//host/x",), "http.target": "/x", "url.full": "http://host/x",
+        "moda.conversation_id": "a?b"}

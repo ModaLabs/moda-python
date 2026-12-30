@@ -68,6 +68,8 @@ test = [
   "langchain-openai>=0.1.0",
   "redis>=5",
   "sqlalchemy>=2,<2.1",
+  "opentelemetry-instrumentation-llamaindex>=0.52.1",
+  "llama-index>=0.12",
 ]
 
 [build-system]

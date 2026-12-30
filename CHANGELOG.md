@@ -8,7 +8,7 @@
   - `REQUESTS`, `URLLIB3`
   - `PYMYSQL` (SQLAlchemy), `REDIS`
   - `CHROMA`, `LANCEDB`, `MARQO`, `MILVUS`, `PINECONE`, `QDRANT`, `WEAVIATE`
-  - Embedding calls, with the new `EMBEDDINGS`. This one also applies if you
+  - Embedding calls and their metrics, with the new `EMBEDDINGS`. This one also applies if you
     already pass `instruments`: `{Instruments.OPENAI}` no longer includes them.
 
   To turn some back on, add them to the new `moda.DEFAULT_INSTRUMENTS`. A set

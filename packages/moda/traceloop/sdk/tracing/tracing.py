@@ -32,7 +32,13 @@ from opentelemetry.semconv_ai import SpanAttributes
 from traceloop.sdk.exposures import stamp_exposures, stamp_prompt_version
 from traceloop.sdk.images.image_uploader import ImageUploader
 from traceloop.sdk.instruments import DEFAULT_INSTRUMENTS, Instruments
-from traceloop.sdk.tracing.capture import limit_capture
+from traceloop.sdk.tracing.capture import (
+    limit_capture,
+    mark_llama_index_embeddings,
+    skip_bedrock_embeddings,
+    skip_ollama_embeddings,
+    skip_openai_embeddings,
+)
 from traceloop.sdk.tracing.content_allow_list import ContentAllowList
 from traceloop.sdk.tracing.native_spans import NativeDuplicates
 from traceloop.sdk.utils import is_notebook
@@ -489,8 +495,10 @@ def init_instrumentations(
     file_uploader: Optional[Callable[[bytes, str, Optional[str]], Optional[dict]]] = None,
 ):
     instrument_set = False
-    # EMBEDDINGS has no instrumentor: it selects calls of the others (limit_capture).
-    for instrument in select_instruments(instruments, block_instruments) - {Instruments.EMBEDDINGS}:
+    selected = select_instruments(instruments, block_instruments)
+    record_embeddings = Instruments.EMBEDDINGS in selected
+    # EMBEDDINGS has no instrumentor: it selects calls of the others.
+    for instrument in selected - {Instruments.EMBEDDINGS}:
         if instrument == Instruments.AGNO:
             if init_agno_instrumentor():
                 instrument_set = True
@@ -503,7 +511,7 @@ def init_instrumentations(
             ):
                 instrument_set = True
         elif instrument == Instruments.BEDROCK:
-            if init_bedrock_instrumentor(should_enrich_metrics):
+            if init_bedrock_instrumentor(should_enrich_metrics, record_embeddings):
                 instrument_set = True
         elif instrument == Instruments.CHROMA:
             if init_chroma_instrumentor():
@@ -535,7 +543,7 @@ def init_instrumentations(
             if init_langchain_instrumentor():
                 instrument_set = True
         elif instrument == Instruments.LLAMA_INDEX:
-            if init_llama_index_instrumentor():
+            if init_llama_index_instrumentor(record_embeddings):
                 instrument_set = True
         elif instrument == Instruments.MARQO:
             if init_marqo_instrumentor():
@@ -550,10 +558,12 @@ def init_instrumentations(
             if init_mistralai_instrumentor():
                 instrument_set = True
         elif instrument == Instruments.OLLAMA:
-            if init_ollama_instrumentor():
+            if init_ollama_instrumentor(record_embeddings):
                 instrument_set = True
         elif instrument == Instruments.OPENAI:
-            if init_openai_instrumentor(should_enrich_metrics, base64_image_uploader, file_uploader):
+            if init_openai_instrumentor(
+                should_enrich_metrics, base64_image_uploader, file_uploader, record_embeddings
+            ):
                 instrument_set = True
         elif instrument == Instruments.OPENAI_AGENTS:
             if init_openai_agents_instrumentor():
@@ -626,6 +636,7 @@ def init_openai_instrumentor(
     should_enrich_metrics: bool,
     base64_image_uploader: Callable[[str, str, str, str], str],
     file_uploader: Optional[Callable[[bytes, str, Optional[str]], Optional[dict]]] = None,
+    record_embeddings: bool = True,
 ):
     try:
         if is_package_installed("openai"):
@@ -639,6 +650,8 @@ def init_openai_instrumentor(
             )
             if not instrumentor.is_instrumented_by_opentelemetry:
                 instrumentor.instrument()
+                if not record_embeddings:
+                    skip_openai_embeddings()
             return True
 
     except Exception as e:
@@ -792,13 +805,15 @@ def init_mistralai_instrumentor():
     return False
 
 
-def init_ollama_instrumentor():
+def init_ollama_instrumentor(record_embeddings: bool = True):
     try:
         if is_package_installed("ollama"):
             from opentelemetry.instrumentation.ollama import OllamaInstrumentor
 
             instrumentor = OllamaInstrumentor()
             if not instrumentor.is_instrumented_by_opentelemetry:
+                if not record_embeddings:
+                    skip_ollama_embeddings()
                 instrumentor.instrument()
             return True
     except Exception as e:
@@ -836,13 +851,15 @@ def init_together_instrumentor():
     return False
 
 
-def init_llama_index_instrumentor():
+def init_llama_index_instrumentor(record_embeddings: bool = True):
     try:
         if is_package_installed("llama-index") or is_package_installed("llama_index"):
             from opentelemetry.instrumentation.llamaindex import LlamaIndexInstrumentor
 
             instrumentor = LlamaIndexInstrumentor()
             if not instrumentor.is_instrumented_by_opentelemetry:
+                if not record_embeddings:
+                    mark_llama_index_embeddings()
                 instrumentor.instrument()
             return True
     except Exception as e:
@@ -906,7 +923,7 @@ def init_pymysql_instrumentor():
     return False
 
 
-def init_bedrock_instrumentor(should_enrich_metrics: bool):
+def init_bedrock_instrumentor(should_enrich_metrics: bool, record_embeddings: bool = True):
     if is_package_installed("boto3"):
         from opentelemetry.instrumentation.bedrock import BedrockInstrumentor
 
@@ -915,6 +932,8 @@ def init_bedrock_instrumentor(should_enrich_metrics: bool):
         )
         if not instrumentor.is_instrumented_by_opentelemetry:
             instrumentor.instrument()
+            if not record_embeddings:
+                skip_bedrock_embeddings()
         return True
     return False
 
