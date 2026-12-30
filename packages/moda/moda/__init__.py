@@ -67,6 +67,10 @@ from moda.experiments._rules import RulesSource
 from moda.experiments._runtime import runtime as _experiments_runtime
 from moda.experiments._runtime import trace_environment as _trace_environment
 
+# Turn snapshots: what an agent's turn started from, for replays
+from moda.turn_snapshot import TurnSnapshots
+from moda.turn_snapshot import flush as _flush_turn_snapshots
+
 # Module-level instance for convenience
 _moda_instance: Moda | None = None
 
@@ -205,8 +209,11 @@ def _rules_headers(headers: Any) -> dict[str, str] | None:
 
 def flush() -> None:
     """Flush all pending telemetry data."""
-    if _moda_instance:
-        _moda_instance.flush()
+    try:
+        if _moda_instance:
+            _moda_instance.flush()
+    finally:
+        _flush_turn_snapshots()
 
 
 # ============================================================
@@ -301,4 +308,6 @@ __all__ = [
     "PromptDecision",
     "ExperimentDefinition",
     "ExperimentRunner",
+    # Turn snapshots
+    "TurnSnapshots",
 ]

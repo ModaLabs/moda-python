@@ -249,6 +249,101 @@ A runnable walkthrough of all of this, offline, is in
 [`examples/experiments.py`](https://github.com/ModaLabs/moda-python/blob/main/packages/moda/examples/experiments.py):
 `cd packages/moda && uv run python examples/experiments.py`.
 
+## Turn Snapshots
+
+A turn snapshot records what an agent's turn started from: the tools the model
+was offered, the state your code reads, and the version of the agent. Moda uses
+it to replay the turn later. It works with any Python agent, sync or async.
+Moda turns it on per account; until then the SDK reports `HTTP 404`.
+
+A code review agent recording its starting point:
+
+```python
+import os
+import moda
+
+moda.init()  # reads MODA_API_KEY
+
+snapshots = moda.TurnSnapshots(
+    "code-review",
+    commit=os.environ["GIT_SHA"],  # the agent's own version, not the reviewed code
+)
+
+def review(run_id, pr, tools):
+    moda.conversation_id = f"{pr.repo}#{pr.number}"
+    snapshots.capture(
+        run_id,
+        tools=tools,  # the list you pass to OpenAI or Anthropic
+        state={
+            "review": {
+                "repo": pr.repo,
+                "pr": pr.number,
+                "baseSha": pr.base_sha,
+                "headSha": pr.head_sha,
+            }
+        },
+    )
+    ...  # run the agent
+    moda.flush()  # before a script or sandbox exits
+```
+
+Create one `TurnSnapshots` per agent and keep it. Call `capture` once per turn,
+before the first model call.
+
+| `capture` argument | |
+|---|---|
+| `turn_id` | Your own ID for the turn |
+| `conversation_id` | Defaults to `moda.conversation_id`. Must match the turn's traces |
+| `tools` | OpenAI, Anthropic or MCP tool definitions, as a list or a dict by name |
+| `state` | Whatever the agent's behavior depends on, by name. Moda stores it as it is, even with content tracing off, so leave secrets out |
+| `continuation` | `True` for a later step of a turn that already has a snapshot |
+| `trace_id`, `span_id` | Hex IDs of the turn's trace in Moda. Leave them out if it has not started |
+
+Two more things a turn can depend on:
+
+```python
+# Everything an MCP server or toolkit offers, when the model is not given all of it directly.
+# Goes with every later capture of this TurnSnapshots.
+snapshots.record_tool_list("mcp", "github", tools)
+
+# A memory lookup, with one score per ID. Goes with the conversation's next capture only.
+snapshots.record_recall("user goals", ids=["mem_1"], scores=[0.82])
+```
+
+A file that goes through a traced model call is captured already. For any other
+file, upload it and put the returned block in the message it belongs to:
+
+```python
+block = snapshots.upload_media(image_bytes, "image/png", file_name="chart.png")
+if block:
+    message["content"].append(block)
+```
+
+- **Your app is not affected.** Inputs are copied, never changed, and sent from
+  background threads. Failures go to `on_error` (default: a log warning), usually
+  on one of those threads.
+- **Flush before a short-lived process exits.** `moda.flush()` waits up to 30
+  seconds and tries failed files once more. It blocks, so in asyncio use
+  `await asyncio.to_thread(moda.flush)`. Without it, exit waits up to 5 seconds.
+- **Large content is sent once.** Tool lists, `state` fields over 8 KB and those
+  named in `state_artifact_keys` are uploaded as files, once per content, and
+  referenced by hash.
+- **A snapshot is at most 64 KB.** Beyond that the SDK drops the memory lookup,
+  then moves `state` fields to files, largest first, then shortens the tools and
+  tool lists. `state["$truncated"]` says what was left out.
+- **State must have a JSON form.** Dataclasses, pydantic models, dates, enums,
+  UUIDs and sets work. Any other field is replaced by an error marker and
+  reported. Send integers beyond 2^53 as text to keep them exact.
+- **Failed requests are tried once more.** A file that still fails is kept in
+  memory for up to 24 hours and sent by a later `capture`, `retry_pending()` or
+  flush. A snapshot that still fails is lost.
+- **Nothing is sent when Moda is disabled**, with `moda.init(enabled=False)` or
+  `TRACELOOP_TRACING_ENABLED=false`.
+
+`TurnSnapshots` also takes `api_key` and `endpoint` (by default the ones
+`moda.init` uses), `timeout` in seconds, and `tool_source`, a function that names
+where an offered tool comes from.
+
 ## OpenClaw Integration
 
 OpenClaw can export OpenTelemetry data via its `diagnostics-otel` plugin.

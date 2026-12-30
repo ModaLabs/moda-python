@@ -1,3 +1,13 @@
+## Unreleased
+
+### Added
+
+- **Turn snapshots.** `moda.TurnSnapshots` records what an agent's turn started
+  from (its tools, state, memory lookup and version) so Moda can replay it. It
+  works with any Python agent, sends in the background, and `moda.flush()` waits
+  for it. The format and hashes are the Node SDK's. See "Turn Snapshots" in the
+  `moda-ai` README.
+
 ## moda-ai 0.1.8 and moda-anthropic 0.1.4
 
 Upgrade both packages together: `pip install -U moda-ai`. With `moda-ai` 0.1.7
