@@ -118,9 +118,8 @@ def extract_turns(artifact: Optional[VapiCallArtifact]) -> list[ExtractedTurn]:
         return []
 
     turns: list[ExtractedTurn] = []
-    turn_latencies = (
-        artifact.get("performanceMetrics", {}).get("turnLatencies") or []
-    )
+    performance_metrics = artifact.get("performanceMetrics") or {}
+    turn_latencies = performance_metrics.get("turnLatencies") or []
     turn_index = 0
 
     for i, message in enumerate(messages):
